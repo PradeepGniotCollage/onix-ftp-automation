@@ -75,7 +75,7 @@ class DbConfig:
     migration_lock_timeout: int
 
     @classmethod
-    def from_env(cls) -> DbConfig:
+    def from_env(cls, *, prefer_migrator: bool = False) -> DbConfig:
         """Load and validate tracking database configuration from environment."""
         host = os.getenv("DB_HOST", "").strip()
         if not host:
@@ -83,10 +83,14 @@ class DbConfig:
         database = os.getenv("DB_NAME", "").strip()
         if not database:
             raise ConfigError("DB_NAME is required")
-        user = os.getenv("DB_USER", "").strip()
+        if prefer_migrator and os.getenv("DB_MIGRATOR_USER", "").strip():
+            user = os.getenv("DB_MIGRATOR_USER", "").strip()
+            password = os.getenv("DB_MIGRATOR_PASSWORD", "")
+        else:
+            user = os.getenv("DB_USER", "").strip()
+            password = os.getenv("DB_PASSWORD", "")
         if not user:
             raise ConfigError("DB_USER is required")
-        password = os.getenv("DB_PASSWORD", "")
         if not password:
             raise ConfigError("DB_PASSWORD is required")
 
@@ -130,6 +134,7 @@ class FtpConfig:
     timeout: int
     time_source: str
     list_timezone: str | None
+    clock_offset_seconds: int = 0
 
     @classmethod
     def from_env(cls) -> FtpConfig:
@@ -176,6 +181,10 @@ class FtpConfig:
             timeout=_parse_int(os.getenv("FTP_TIMEOUT", "30"), "FTP_TIMEOUT", minimum=1),
             time_source=time_source,
             list_timezone=list_tz,
+            clock_offset_seconds=_parse_int(
+                os.getenv("FTP_CLOCK_OFFSET_SECONDS", "0"),
+                "FTP_CLOCK_OFFSET_SECONDS",
+            ),
         )
 
 
@@ -439,6 +448,7 @@ class OperationalConfig:
     log_level: str
     log_format: str
     cleanup_interval_seconds: int = 86400
+    health_max_failed_scans: int = 5
 
     @classmethod
     def from_env(cls) -> OperationalConfig:
@@ -470,6 +480,11 @@ class OperationalConfig:
                 os.getenv("CLEANUP_INTERVAL_SECONDS", "86400"),
                 "CLEANUP_INTERVAL_SECONDS",
                 minimum=0,
+            ),
+            health_max_failed_scans=_parse_int(
+                os.getenv("HEALTH_MAX_FAILED_SCANS", "5"),
+                "HEALTH_MAX_FAILED_SCANS",
+                minimum=1,
             ),
             clean_extracted_on_success=_parse_bool(
                 os.getenv("CLEAN_EXTRACTED_ON_SUCCESS", "true"),
@@ -518,6 +533,49 @@ class BusinessDbConfig:
         )
 
 
+_KNOWN_DB_FTP_LEASE_ENV_KEYS = {
+    "DB_HOST",
+    "DB_PORT",
+    "DB_NAME",
+    "DB_USER",
+    "DB_PASSWORD",
+    "DB_MIGRATOR_USER",
+    "DB_MIGRATOR_PASSWORD",
+    "DB_POOL_SIZE",
+    "DB_CONNECT_TIMEOUT",
+    "DB_LOCK_RETRY_ATTEMPTS",
+    "DB_LOCK_RETRY_BASE_SECONDS",
+    "DB_MIGRATION_LOCK_TIMEOUT",
+    "DB_ALLOWED_HOST",
+    "FTP_HOST",
+    "FTP_PORT",
+    "FTP_USER",
+    "FTP_PASSWORD",
+    "FTP_REMOTE_DIR",
+    "FTP_PASSIVE",
+    "FTP_USE_FTPS",
+    "FTP_TLS_VERIFY",
+    "FTP_TLS_CA_FILE",
+    "FTP_TIMEOUT",
+    "FTP_TIME_SOURCE",
+    "FTP_LIST_TIMEZONE",
+    "FTP_CLOCK_OFFSET_SECONDS",
+    "FTP_WARN_FILE_COUNT",
+    "FTP_SCAN_MAX_SECONDS",
+    "LEASE_TIMEOUT_SECONDS",
+}
+
+
+def warn_unknown_env_vars() -> list[str]:
+    """Warn if any DB_*, FTP_*, or LEASE_* env var is set but unrecognized."""
+    unknown: list[str] = []
+    for key in sorted(os.environ):
+        if key.startswith(("DB_", "FTP_", "LEASE_")) and key not in _KNOWN_DB_FTP_LEASE_ENV_KEYS:
+            unknown.append(key)
+            logger.warning("Unknown/possibly misspelled environment variable set: %s", key)
+    return unknown
+
+
 @dataclass(frozen=True)
 class AppConfig:
     """Full validated application configuration."""
@@ -548,17 +606,44 @@ class AppConfig:
             raise ConfigError(
                 f"APP_ENV must be development|staging|production|test, got {app_env!r}"
             )
+        warn_unknown_env_vars()
         if app_env == "production":
             validate_production_config(cfg)
         return cfg
 
 
+_WEAK_PASSWORDS = {
+    "root_secret",
+    "onix_app_password",
+    "onix_secret",
+    "password",
+    "secret",
+}
+
+
+def _is_weak_password(pw: str) -> bool:
+    low = pw.strip().lower()
+    return len(pw) < 12 or low in _WEAK_PASSWORDS or low.startswith("change_me")
+
+
 def validate_production_config(cfg: AppConfig) -> None:
-    """Enforce production safety invariants (no root DB user, no stub adapters, TLS verify)."""
+    """Enforce production safety invariants."""
+    if os.getenv("ONIX_SKIP_DOTENV", "").strip().lower() in {"1", "true", "yes", "on"}:
+        raise ConfigError("ONIX_SKIP_DOTENV cannot be enabled when APP_ENV=production")
     if cfg.db.user.strip().lower() == "root":
         raise ConfigError(
             "DB_USER='root' is not allowed when APP_ENV=production; "
             "use a least-privilege account such as 'onix_app'"
+        )
+    if _is_weak_password(cfg.db.password):
+        raise ConfigError(
+            "DB_PASSWORD is weak or uses a default placeholder; "
+            "production requires a strong password (>= 12 chars)"
+        )
+    if _is_weak_password(cfg.ftp.password):
+        raise ConfigError(
+            "FTP_PASSWORD is weak or uses a default placeholder; "
+            "production requires a strong password (>= 12 chars)"
         )
     for label, adapter_path in (
         ("CODE_UPDATER_ADAPTER", cfg.components.code_updater_adapter),
@@ -575,7 +660,7 @@ def validate_production_config(cfg: AppConfig) -> None:
     if cfg.ftp.use_ftps and not cfg.ftp.tls_verify:
         raise ConfigError("FTP_TLS_VERIFY must be true when FTP_USE_FTPS=true in production")
     if cfg.ops.alert_webhook_url is None:
-        logger.warning("ALERT_WEBHOOK_URL is unset in production; HOLD/WORKER_LOST alerts disabled")
+        logger.error("ALERT_WEBHOOK_URL is unset in production; HOLD/WORKER_LOST alerts disabled")
 
 
 @dataclass(frozen=True)

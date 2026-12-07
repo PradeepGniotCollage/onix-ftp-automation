@@ -60,7 +60,7 @@ def test_db_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_discover_and_order_migrations(tmp_path: Path) -> None:
     real_migs = discover_migrations(MIGRATIONS_DIR)
-    assert [m.version for m in real_migs] == [1, 2, 3, 4, 5, 6]
+    assert [m.version for m in real_migs] == [1, 2, 3, 4, 5, 6, 7]
 
     (tmp_path / "V010__tenth.sql").write_text("SELECT 1;", encoding="utf-8")
     (tmp_path / "V002__second.sql").write_text("SELECT 1;", encoding="utf-8")
@@ -475,6 +475,7 @@ def test_mysql_integration_migrations_and_schema() -> None:
                 (4, "APPLIED"),
                 (5, "APPLIED"),
                 (6, "APPLIED"),
+                (7, "APPLIED"),
             ]
 
             cur.execute(

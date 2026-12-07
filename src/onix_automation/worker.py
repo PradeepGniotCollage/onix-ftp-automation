@@ -944,6 +944,7 @@ class Worker:
                     ftp_client,
                     run_id=run_id,
                     orch_cfg=self.app_cfg.orch,
+                    ftp_clock_offset_seconds=self.app_cfg.ftp.clock_offset_seconds,
                 )
 
                 processed = 0

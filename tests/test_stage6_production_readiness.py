@@ -264,13 +264,14 @@ def test_production_config_validation_blocks_root_stubs_and_unverified_ftps(
 ) -> None:
     """APP_ENV=production rejects root DB user, stub adapters, and unverified FTPS."""
     monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("ONIX_SKIP_DOTENV", "0")
     monkeypatch.setenv("DB_HOST", "db.internal")
     monkeypatch.setenv("DB_NAME", "onix_tracking")
     monkeypatch.setenv("DB_USER", "onix_app")
-    monkeypatch.setenv("DB_PASSWORD", "strong_pass")
+    monkeypatch.setenv("DB_PASSWORD", "StrongProdDbPass#2026")
     monkeypatch.setenv("FTP_HOST", "ftp.partner.com")
     monkeypatch.setenv("FTP_USER", "onix")
-    monkeypatch.setenv("FTP_PASSWORD", "ftp_pass")
+    monkeypatch.setenv("FTP_PASSWORD", "StrongProdFtpPass#2026")
     monkeypatch.setenv("FTP_USE_FTPS", "true")
     monkeypatch.setenv("FTP_TLS_VERIFY", "true")
     monkeypatch.setenv("CODE_UPDATER_ADAPTER", "onix_automation.adapters.cli.CliAdapter")

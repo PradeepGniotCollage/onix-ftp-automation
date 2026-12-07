@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import shutil
 import sys
 import threading
@@ -256,12 +257,13 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
         with db.connection() as conn:
             cur = conn.cursor()
             try:
-                # 1. Stale lock beyond lease
+                # 1. Stale lock beyond lease (configured LEASE_TIMEOUT_SECONDS is source of truth)
                 cur.execute(
                     "SELECT worker_id, process_id FROM automation_lock "
                     "WHERE lock_name = 'ONIX_GLOBAL_LOCK' AND lock_status = 'LOCKED' "
                     "AND COALESCE(heartbeat_at, locked_at) < "
-                    "DATE_SUB(UTC_TIMESTAMP(), INTERVAL lease_timeout_seconds SECOND)"
+                    "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
+                    (app_cfg.orch.lease_timeout_seconds,),
                 )
                 if cur.fetchone() is not None:
                     criticals.append("stale_lock_beyond_lease")
@@ -318,6 +320,78 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                     )
                     if int(cur.fetchone()[0]) == 0:
                         warnings.append("no_recent_success_while_queued")
+
+                # 6. Consecutive failed scans
+                cur.execute(
+                    "SELECT run_status FROM automation_runs " "ORDER BY run_id DESC LIMIT %s",
+                    (app_cfg.ops.health_max_failed_scans,),
+                )
+                recent_statuses = [str(r[0]) for r in cur.fetchall()]
+                if len(recent_statuses) == app_cfg.ops.health_max_failed_scans and all(
+                    s == "FAILED" for s in recent_statuses
+                ):
+                    criticals.append("consecutive_failed_scans")
+
+                # 7. Latest scan clock skew & scan_sees_nothing
+                cur.execute(
+                    "SELECT ftp_entries_seen, files_discovered, clock_skew_count "
+                    "FROM automation_runs ORDER BY run_id DESC LIMIT 1"
+                )
+                latest_run = cur.fetchone()
+                if latest_run is not None:
+                    entries_seen, discovered, skew_cnt = latest_run
+                    if skew_cnt and int(skew_cnt) > 0:
+                        warnings.append("ftp_clock_skew_suspected")
+                    if (
+                        entries_seen is not None
+                        and int(entries_seen) > 0
+                        and int(discovered or 0) == 0
+                    ):
+                        cur.execute(
+                            "SELECT COUNT(*) FROM process_manager pm "
+                            "JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
+                            "WHERE pm.process_status IN ('QUEUED', 'FAILED') "
+                            "AND fr.discovered_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
+                            (app_cfg.ops.health_max_idle_hours,),
+                        )
+                        if int(cur.fetchone()[0]) > 0:
+                            warnings.append("scan_sees_nothing")
+
+                # 6. Consecutive failed scans
+                cur.execute(
+                    "SELECT run_status FROM automation_runs " "ORDER BY run_id DESC LIMIT %s",
+                    (app_cfg.ops.health_max_failed_scans,),
+                )
+                recent_statuses = [str(r[0]) for r in cur.fetchall()]
+                if len(recent_statuses) == app_cfg.ops.health_max_failed_scans and all(
+                    s == "FAILED" for s in recent_statuses
+                ):
+                    criticals.append("consecutive_failed_scans")
+
+                # 7. Latest scan clock skew & scan_sees_nothing
+                cur.execute(
+                    "SELECT ftp_entries_seen, files_discovered, clock_skew_count "
+                    "FROM automation_runs ORDER BY run_id DESC LIMIT 1"
+                )
+                latest_run = cur.fetchone()
+                if latest_run is not None:
+                    entries_seen, discovered, skew_cnt = latest_run
+                    if skew_cnt and int(skew_cnt) > 0:
+                        warnings.append("ftp_clock_skew_suspected")
+                    if (
+                        entries_seen is not None
+                        and int(entries_seen) > 0
+                        and int(discovered or 0) == 0
+                    ):
+                        cur.execute(
+                            "SELECT COUNT(*) FROM process_manager pm "
+                            "JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
+                            "WHERE pm.process_status IN ('QUEUED', 'FAILED') "
+                            "AND fr.discovered_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
+                            (app_cfg.ops.health_max_idle_hours,),
+                        )
+                        if int(cur.fetchone()[0]) > 0:
+                            warnings.append("scan_sees_nothing")
             finally:
                 cur.close()
     except Exception as exc:
@@ -428,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "migrate":
         try:
-            db_cfg = DbConfig.from_env()
+            db_cfg = DbConfig.from_env(prefer_migrator=True)
         except ConfigError as exc:
             print(f"Configuration error: {exc}", file=sys.stderr)
             return 2
@@ -436,6 +510,14 @@ def main(argv: list[str] | None = None) -> int:
         applied = MigrationRunner(db_cfg=db_cfg, migrations_dir=migrations_dir).run()
         print(f"Migrations complete. Newly applied versions: {applied}")
         return 0
+
+    if args.command in {"run-once", "daemon"} and not os.getenv("APP_ENV", "").strip():
+        print(
+            "Configuration error: APP_ENV must be explicitly set "
+            "(development|staging|production|test)",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         app_cfg = AppConfig.from_env()
@@ -491,6 +573,22 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
+
+    if args.command in {"run-once", "daemon"}:
+        try:
+            with db.connection() as conn:
+                cur = conn.cursor()
+                try:
+                    cur.execute(
+                        "UPDATE automation_lock SET lease_timeout_seconds = %s "
+                        "WHERE lock_name = 'ONIX_GLOBAL_LOCK'",
+                        (app_cfg.orch.lease_timeout_seconds,),
+                    )
+                    conn.commit()
+                finally:
+                    cur.close()
+        except Exception as exc:
+            logger.warning("Could not sync automation_lock.lease_timeout_seconds: %s", exc)
 
     if args.command == "run-once":
         try:

@@ -1,7 +1,8 @@
-FROM python:3.12-slim
+FROM python:3.12.10-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONHASHSEED=0 \
     PYTHONPATH=/app/src
 
 WORKDIR /app
@@ -14,7 +15,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY pyproject.toml .
 COPY src/ ./src/
-COPY scripts/ ./scripts/
 COPY db/ ./db/
 
 RUN mkdir -p /app/storage/downloads /app/storage/extracted /app/storage/archive /app/storage/logs && \

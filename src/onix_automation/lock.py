@@ -204,10 +204,10 @@ class LockManager:
                     "SELECT process_id, worker_id, fencing_token, lock_status, "
                     "lease_timeout_seconds, "
                     "(COALESCE(heartbeat_at, locked_at) < "
-                    "DATE_SUB(UTC_TIMESTAMP(), INTERVAL lease_timeout_seconds SECOND)) AS is_stale "
+                    "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)) AS is_stale "
                     "FROM automation_lock "
                     "WHERE lock_name = %s FOR UPDATE",
-                    (GLOBAL_LOCK_NAME,),
+                    (self.orch_cfg.lease_timeout_seconds, GLOBAL_LOCK_NAME),
                 )
                 lock_row = cur.fetchone()
                 if lock_row is None:
@@ -242,7 +242,7 @@ class LockManager:
                         )
 
                 # Recover any orphan RUNNING processes not holding the lock
-                effective_lease = int(lease_timeout or self.orch_cfg.lease_timeout_seconds)
+                effective_lease = self.orch_cfg.lease_timeout_seconds
                 cur.execute(
                     "SELECT process_id, file_id FROM process_manager "
                     "WHERE process_status = 'RUNNING' "

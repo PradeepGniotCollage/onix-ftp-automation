@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from onix_automation.config import OrchestratorConfig
 from onix_automation.db import DatabaseManager
@@ -26,6 +26,8 @@ class ScanResult:
     newly_registered: int
     skipped_unstable: int
     already_registered: int
+    total_entries_seen: int = 0
+    clock_skew_count: int = 0
 
 
 def compute_dedupe_key(
@@ -73,13 +75,15 @@ def _is_stable(
     *,
     now_utc: datetime,
     stable_age_seconds: int,
+    clock_offset_seconds: int = 0,
 ) -> bool:
     if first.size != second.size:
         return False
     if first.modified_at != second.modified_at:
         return False
     if second.modified_at is not None:
-        age = (now_utc - second.modified_at).total_seconds()
+        effective_mtime = second.modified_at + timedelta(seconds=clock_offset_seconds)
+        age = (now_utc - effective_mtime).total_seconds()
         if age < stable_age_seconds:
             return False
     return True
@@ -91,11 +95,14 @@ def scan_and_register(
     *,
     run_id: int,
     orch_cfg: OrchestratorConfig,
+    ftp_clock_offset_seconds: int = 0,
 ) -> ScanResult:
     """Scan FTP twice for stable ZIP files and register new files idempotently."""
-    first_snapshot = _filter_zips(ftp_client.list_files())
+    first_entries = ftp_client.list_files()
+    first_snapshot = _filter_zips(first_entries)
     if not first_snapshot:
-        return ScanResult(0, 0, 0, 0, 0)
+        _record_scan_telemetry(db, run_id, len(first_entries), 0)
+        return ScanResult(0, 0, 0, 0, 0, total_entries_seen=len(first_entries), clock_skew_count=0)
 
     has_missing_mtime = any(f.modified_at is None for f in first_snapshot.values())
     wait_seconds = (
@@ -104,22 +111,35 @@ def scan_and_register(
     if wait_seconds > 0:
         time.sleep(wait_seconds)
 
-    second_snapshot = _filter_zips(ftp_client.list_files())
+    second_entries = ftp_client.list_files()
+    second_snapshot = _filter_zips(second_entries)
     now_utc = datetime.now(UTC)
 
     stable_files: list[RemoteFileInfo] = []
     skipped_unstable = 0
+    clock_skew_count = 0
     for path, second_info in second_snapshot.items():
         first_info = first_snapshot.get(path)
         if first_info is None:
             skipped_unstable += 1
             logger.info("Skipping %s: appeared mid-scan (unstable)", second_info.name)
             continue
+        if second_info.modified_at is not None:
+            effective_mtime = second_info.modified_at + timedelta(seconds=ftp_clock_offset_seconds)
+            skew = (effective_mtime - now_utc).total_seconds()
+            if skew > 60:
+                clock_skew_count += 1
+                logger.warning(
+                    "FTP clock skew suspected for %s: remote mtime is %ds ahead of UTC",
+                    second_info.name,
+                    int(skew),
+                )
         if not _is_stable(
             first_info,
             second_info,
             now_utc=now_utc,
             stable_age_seconds=orch_cfg.stable_age_seconds,
+            clock_offset_seconds=ftp_clock_offset_seconds,
         ):
             skipped_unstable += 1
             logger.info("Skipping %s: size/mtime unstable or too fresh", second_info.name)
@@ -200,10 +220,37 @@ def scan_and_register(
         else:
             already_registered += 1
 
+    _record_scan_telemetry(db, run_id, len(second_entries), clock_skew_count)
     return ScanResult(
         total_zip_seen=len(second_snapshot),
         stable_count=len(stable_files),
         newly_registered=newly_registered,
         skipped_unstable=skipped_unstable,
         already_registered=already_registered,
+        total_entries_seen=len(second_entries),
+        clock_skew_count=clock_skew_count,
     )
+
+
+def _record_scan_telemetry(
+    db: DatabaseManager,
+    run_id: int,
+    ftp_entries_seen: int,
+    clock_skew_count: int,
+) -> None:
+    def _op(conn: object) -> None:
+        cur = conn.cursor()  # type: ignore[attr-defined]
+        try:
+            cur.execute(
+                "UPDATE automation_runs "
+                "SET ftp_entries_seen = %s, clock_skew_count = %s "
+                "WHERE run_id = %s",
+                (ftp_entries_seen, clock_skew_count, run_id),
+            )
+        finally:
+            cur.close()
+
+    try:
+        db.run_with_retry(_op, operation_name="record_scan_telemetry")
+    except Exception as exc:
+        logger.debug("Could not record scan telemetry for run_id=%s: %s", run_id, exc)

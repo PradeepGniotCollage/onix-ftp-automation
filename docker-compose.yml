@@ -4,10 +4,10 @@ services:
     container_name: onix-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_secret}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
       MYSQL_DATABASE: ${DB_NAME:-onix_tracking}
       MYSQL_USER: ${DB_USER:-onix_app}
-      MYSQL_PASSWORD: ${DB_PASSWORD:-onix_app_password}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
@@ -23,6 +23,7 @@ services:
       retries: 20
 
   ftp:
+    profiles: ["dev"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -49,18 +50,24 @@ services:
       dockerfile: Dockerfile
     container_name: onix-automation-app
     restart: unless-stopped
+    stop_grace_period: 120s
     depends_on:
       mysql:
         condition: service_healthy
-      ftp:
-        condition: service_started
     env_file:
       - .env
     environment:
       PYTHONPATH: /app/src
     volumes:
       - ./storage:/app/storage
+    healthcheck:
+      test: ["CMD", "python", "-m", "onix_automation.main", "healthcheck"]
+      interval: 60s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
     command: ["python", "-m", "onix_automation.main", "daemon", "--interval", "300"]
 
 volumes:
+  # Persistent MySQL 8 data directory (back up daily via mysqldump --single-transaction)
   mysql_data:
