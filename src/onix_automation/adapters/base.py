@@ -32,6 +32,7 @@ class ItemResult:
     records_processed: int | None = None
     error_message: str | None = None
 
+    # Validate field values right after dataclass creation.
     def __post_init__(self) -> None:
         if self.status not in {"SUCCESS", "FAILED", "PARTIAL"}:
             raise ValueError(f"Invalid ItemResult status: {self.status!r}")
@@ -51,6 +52,7 @@ class ItemContext:
     business_db_conn_factory: Callable[[], Any] | None
 
 
+# Compute a deterministic SHA-256 idempotency key independent of mutable DB IDs.
 def compute_idempotency_key(
     *,
     source_zip_checksum: str,
@@ -69,6 +71,7 @@ class ComponentAdapter(ABC):
     name: str
     accepted_item_types: set[str]
 
+    # Initialize the object with its configuration and state.
     def __init__(
         self,
         *,
@@ -82,15 +85,18 @@ class ComponentAdapter(ABC):
         self.item_timeout_seconds = item_timeout_seconds
         self.business_db_cfg = business_db_cfg
 
+    # Process one item and return ItemResult.
     @abstractmethod
     def process_item(self, ctx: ItemContext) -> ItemResult:
         """Process one item and return ItemResult."""
 
+    # Best-effort hook to terminate any active child process on self-fence or SIGTERM.
     def abort_active(self) -> None:
         """Best-effort hook to terminate any active child process on self-fence or SIGTERM."""
         return None
 
 
+# Import and instantiate a ComponentAdapter from its dotted class path.
 def load_adapter(
     dotted_path: str,
     *,

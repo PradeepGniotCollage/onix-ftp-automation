@@ -11,9 +11,11 @@ _CORE_PRIOR_STEPS = ("DOWNLOAD", "ZIP_VALIDATE", "EXTRACT")
 _COMPONENT_STEPS = ("CODE_UPDATER", "ONIX_ENGINE")
 
 
+# Verify all required steps, accepted items, and latest update logs succeeded.
 def run_verify(ctx: StepContext) -> int | None:
     """Verify all required steps, accepted items, and latest update logs succeeded."""
 
+    # Verify.
     def _verify(conn: Any) -> int:
         cur = conn.cursor()
         try:
@@ -115,10 +117,10 @@ def run_verify(ctx: StepContext) -> int | None:
                         (item_id, comp_name, item_id, comp_name),
                     )
                     log_rows = cur.fetchall()
-                    if log_rows and not any(r[0] in allowed_log_statuses for r in log_rows):
+                    if not log_rows or not any(r[0] in allowed_log_statuses for r in log_rows):
                         raise RetryableError(
-                            f"VERIFY failed: item_id={item_id} latest {comp_name} "
-                            f"update_log status not in {allowed_log_statuses}"
+                            f"VERIFY failed: item_id={item_id} missing or invalid {comp_name} "
+                            f"update_log status (expected {allowed_log_statuses})"
                         )
 
             if total_verified_items < 1:

@@ -18,6 +18,7 @@ from onix_automation.steps import SkipComponentStepOutcome, StepContext
 logger = logging.getLogger(__name__)
 
 
+# Execute CODE_UPDATER or ONIX_ENGINE across matching extracted_file_items.
 def run_component_step(
     ctx: StepContext,
     *,
@@ -38,6 +39,7 @@ def run_component_step(
         type_placeholders = ", ".join(["%s"] * len(accepted_types_order))
         type_rank = {t: idx for idx, t in enumerate(accepted_types_order)}
 
+        # Prepare items.
         def _prepare_items(conn: Any) -> list[tuple[int, str, str, str, str, str]]:
             cur = conn.cursor()
             try:
@@ -136,6 +138,7 @@ def run_component_step(
             if ctx.lock_lost_event.is_set():
                 raise LockLostError(f"Lock lost before {component_name} item_id={item_id}")
 
+            # Mark processing.
             def _mark_processing(conn: Any, _iid: int = item_id) -> None:
                 cur = conn.cursor()
                 try:
@@ -184,6 +187,7 @@ def run_component_step(
             if result.records_processed is not None:
                 total_records = (total_records or 0) + result.records_processed
 
+            # Record item result.
             def _record_item_result(
                 conn: Any,
                 _iid: int = item_id,
@@ -200,6 +204,11 @@ def run_component_step(
                         "SET item_status = %s, error_message = %s "
                         "WHERE item_id = %s",
                         (_status, _err, _iid),
+                    )
+                    cur.execute(
+                        "DELETE FROM file_update_log "
+                        "WHERE step_attempt_id = %s AND item_id = %s AND component_name = %s",
+                        (ctx.step_attempt_id, _iid, component_name),
                     )
                     if _res.counts is None:
                         logger.warning(
@@ -226,10 +235,25 @@ def run_component_step(
                         )
                     elif len(_res.counts) == 0:
                         logger.info(
-                            "%s reported 0 count entries for item_id=%s (%s)",
+                            "%s reported 0 count entries for item_id=%s (%s); writing summary row",
                             component_name,
                             _iid,
                             _iname,
+                        )
+                        cur.execute(
+                            "INSERT INTO file_update_log "
+                            "(process_id, file_id, step_attempt_id, item_id, component_name, "
+                            "target_table, records_inserted, records_updated, records_skipped, "
+                            "update_status, created_at) "
+                            "VALUES (%s, %s, %s, %s, %s, NULL, 0, 0, 0, %s, UTC_TIMESTAMP())",
+                            (
+                                ctx.process_id,
+                                ctx.file_id,
+                                ctx.step_attempt_id,
+                                _iid,
+                                component_name,
+                                _res.status,
+                            ),
                         )
                     else:
                         for cnt in _res.counts:

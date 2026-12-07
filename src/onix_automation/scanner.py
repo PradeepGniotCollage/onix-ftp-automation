@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 from onix_automation.config import OrchestratorConfig
 from onix_automation.db import DatabaseManager
+from onix_automation.errors import RetryableError
 from onix_automation.events import record_event
 from onix_automation.ftp_client import FtpClient, RemoteFileInfo
 
@@ -30,6 +31,7 @@ class ScanResult:
     clock_skew_count: int = 0
 
 
+# Compute SHA-256 dedupe_key using whole-second UTC mtime (or '' if None).
 def compute_dedupe_key(
     remote_file_path: str,
     remote_file_name: str,
@@ -46,10 +48,12 @@ def compute_dedupe_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+# Create a new RUNNING row in automation_runs using SQL UTC_TIMESTAMP().
 def create_automation_run(db: DatabaseManager) -> tuple[int, str]:
     """Create a new RUNNING row in automation_runs using SQL UTC_TIMESTAMP()."""
     run_ref = f"RUN-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
 
+    # Run this database operation inside a retryable transaction.
     def _op(conn: object) -> tuple[int, str]:
         cur = conn.cursor()  # type: ignore[attr-defined]
         try:
@@ -65,10 +69,12 @@ def create_automation_run(db: DatabaseManager) -> tuple[int, str]:
     return db.run_with_retry(_op, operation_name="create_automation_run")
 
 
+# Filter zips.
 def _filter_zips(entries: list[RemoteFileInfo]) -> dict[str, RemoteFileInfo]:
     return {e.remote_path: e for e in entries if e.name.lower().endswith(".zip")}
 
 
+# Is stable.
 def _is_stable(
     first: RemoteFileInfo,
     second: RemoteFileInfo,
@@ -89,6 +95,38 @@ def _is_stable(
     return True
 
 
+# Query existing dedupe_keys in bounded chunks of 500 to avoid per-file transactions.
+def _lookup_known_dedupe_keys(
+    db: DatabaseManager,
+    dedupe_keys: list[str],
+    *,
+    chunk_size: int = 500,
+) -> set[str]:
+    """Query existing dedupe_keys in bounded chunks of 500 to avoid per-file transactions."""
+    known: set[str] = set()
+    for i in range(0, len(dedupe_keys), chunk_size):
+        chunk = dedupe_keys[i : i + chunk_size]
+        placeholders = ", ".join(["%s"] * len(chunk))
+
+        # Run this read-only SQL query inside a retryable transaction.
+        def _query(conn: object, _chunk: list[str] = chunk, _ph: str = placeholders) -> list[str]:
+            cur = conn.cursor()  # type: ignore[attr-defined]
+            try:
+                cur.execute(
+                    f"SELECT dedupe_key FROM ftp_file_registry WHERE dedupe_key IN ({_ph})",
+                    tuple(_chunk),
+                )
+                return [str(r[0]) for r in cur.fetchall()]
+            finally:
+                cur.close()
+
+        res = db.run_with_retry(_query, operation_name="lookup_known_dedupe_keys")
+        if isinstance(res, list | set | tuple):
+            known.update(res)
+    return known
+
+
+# Scan FTP twice for stable ZIP files and register new files idempotently.
 def scan_and_register(
     db: DatabaseManager,
     ftp_client: FtpClient,
@@ -96,9 +134,19 @@ def scan_and_register(
     run_id: int,
     orch_cfg: OrchestratorConfig,
     ftp_clock_offset_seconds: int = 0,
+    ftp_scan_max_seconds: int = 120,
+    ftp_warn_file_count: int = 5000,
 ) -> ScanResult:
     """Scan FTP twice for stable ZIP files and register new files idempotently."""
+    scan_deadline = time.monotonic() + ftp_scan_max_seconds
     first_entries = ftp_client.list_files()
+    if len(first_entries) > ftp_warn_file_count:
+        logger.warning(
+            "FTP directory contains %d entries (exceeds FTP_WARN_FILE_COUNT=%d); "
+            "consider enabling REMOTE_ACTION=move",
+            len(first_entries),
+            ftp_warn_file_count,
+        )
     first_snapshot = _filter_zips(first_entries)
     if not first_snapshot:
         _record_scan_telemetry(db, run_id, len(first_entries), 0)
@@ -109,9 +157,19 @@ def scan_and_register(
         orch_cfg.stable_check_seconds * 2 if has_missing_mtime else orch_cfg.stable_check_seconds
     )
     if wait_seconds > 0:
+        if time.monotonic() + wait_seconds > scan_deadline:
+            raise RetryableError(
+                f"FTP scan would exceed FTP_SCAN_MAX_SECONDS={ftp_scan_max_seconds}s"
+            )
         time.sleep(wait_seconds)
 
+    if time.monotonic() > scan_deadline:
+        raise RetryableError(f"FTP scan exceeded FTP_SCAN_MAX_SECONDS={ftp_scan_max_seconds}s")
+
+    ftp_client.ensure_connected()
     second_entries = ftp_client.list_files()
+    if time.monotonic() > scan_deadline:
+        raise RetryableError(f"FTP scan exceeded FTP_SCAN_MAX_SECONDS={ftp_scan_max_seconds}s")
     second_snapshot = _filter_zips(second_entries)
     now_utc = datetime.now(UTC)
 
@@ -146,8 +204,7 @@ def scan_and_register(
             continue
         stable_files.append(second_info)
 
-    newly_registered = 0
-    already_registered = 0
+    candidates: list[tuple[RemoteFileInfo, str, str | None]] = []
     for info in stable_files:
         dedupe_key = compute_dedupe_key(
             info.remote_path,
@@ -160,7 +217,20 @@ def scan_and_register(
             if info.modified_at is not None
             else None
         )
+        candidates.append((info, dedupe_key, mtime_sql))
 
+    known_keys = _lookup_known_dedupe_keys(db, [c[1] for c in candidates]) if candidates else set()
+
+    newly_registered = 0
+    already_registered = 0
+    for info, dedupe_key, mtime_sql in candidates:
+        if dedupe_key in known_keys:
+            already_registered += 1
+            continue
+        if time.monotonic() > scan_deadline:
+            raise RetryableError(f"FTP scan exceeded FTP_SCAN_MAX_SECONDS={ftp_scan_max_seconds}s")
+
+        # Register one.
         def _register_one(
             conn: object,
             _info: RemoteFileInfo = info,
@@ -232,12 +302,14 @@ def scan_and_register(
     )
 
 
+# Record scan telemetry.
 def _record_scan_telemetry(
     db: DatabaseManager,
     run_id: int,
     ftp_entries_seen: int,
     clock_skew_count: int,
 ) -> None:
+    # Run this database operation inside a retryable transaction.
     def _op(conn: object) -> None:
         cur = conn.cursor()  # type: ignore[attr-defined]
         try:

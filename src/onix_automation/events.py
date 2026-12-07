@@ -17,6 +17,7 @@ _log_process_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
 )
 
 
+# Bind run_reference, file_id, and process_id to the current execution context.
 def set_log_context(
     *,
     run_reference: str | None = None,
@@ -29,6 +30,7 @@ def set_log_context(
     _log_process_id.set(process_id)
 
 
+# Return current run_reference, file_id, and process_id context values.
 def get_log_context() -> dict[str, Any]:
     """Return current run_reference, file_id, and process_id context values."""
     return {
@@ -41,6 +43,7 @@ def get_log_context() -> dict[str, Any]:
 class LogContextFilter(logging.Filter):
     """Injects run_reference, file_id, and process_id onto every LogRecord."""
 
+    # Attach run, file, and process IDs to each log record.
     def filter(self, record: logging.LogRecord) -> bool:
         record.run_reference = _log_run_ref.get()
         record.file_id = _log_file_id.get()
@@ -48,6 +51,7 @@ class LogContextFilter(logging.Filter):
         return True
 
 
+# Insert an immutable event row using the database UTC_TIMESTAMP().
 def record_event(
     cur: Any,
     *,

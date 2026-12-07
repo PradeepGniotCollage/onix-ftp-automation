@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 GLOBAL_LOCK_NAME = "ONIX_GLOBAL_LOCK"
 
 
+# Generate a unique worker identifier (hostname-pid-uuid).
 def make_worker_id() -> str:
     """Generate a unique worker identifier (hostname-pid-uuid)."""
     return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"[:100]
@@ -47,6 +48,7 @@ class LockAcquisition:
     max_retries: int
 
 
+# Transition a failed/lost/interrupted process to FAILED (retry scheduled) or HOLD.
 def apply_process_failure_in_tx(
     cur: Any,
     *,
@@ -146,6 +148,7 @@ def apply_process_failure_in_tx(
     return "HOLD"
 
 
+# Recover lost process.
 def _recover_lost_process(
     cur: Any,
     *,
@@ -184,6 +187,7 @@ def _recover_lost_process(
 class LockManager:
     """Manages ONIX_GLOBAL_LOCK acquisition, stale takeover, fencing, and release."""
 
+    # Initialize the object with its configuration and state.
     def __init__(
         self,
         db: DatabaseManager,
@@ -194,9 +198,11 @@ class LockManager:
         self.orch_cfg = orch_cfg
         self.worker_id = worker_id or make_worker_id()
 
+    # Acquire ONIX_GLOBAL_LOCK (or take over stale lock) and pick next file in one tx.
     def acquire_and_pick(self, *, run_id: int) -> LockAcquisition | None:
         """Acquire ONIX_GLOBAL_LOCK (or take over stale lock) and pick next file in one tx."""
 
+        # Run this database operation inside a retryable transaction.
         def _op(conn: Any) -> LockAcquisition | None:
             cur = conn.cursor()
             try:
@@ -316,6 +322,7 @@ class LockManager:
 
         return self.db.run_with_retry(_op, operation_name="acquire_and_pick")
 
+    # Verify lock ownership and fencing_token inside the active transaction.
     def assert_fenced(self, conn: Any, fencing_token: int) -> None:
         """Verify lock ownership and fencing_token inside the active transaction."""
         cur = conn.cursor()
@@ -334,6 +341,7 @@ class LockManager:
         finally:
             cur.close()
 
+    # Release ONIX_GLOBAL_LOCK only if still owned by this worker and token.
     def release_lock(self, conn: Any, fencing_token: int) -> bool:
         """Release ONIX_GLOBAL_LOCK only if still owned by this worker and token."""
         cur = conn.cursor()
@@ -354,6 +362,7 @@ class LockManager:
 class HeartbeatThread:
     """Dedicated-connection heartbeat updater with self-fencing on continuous DB failure."""
 
+    # Initialize the object with its configuration and state.
     def __init__(
         self,
         *,
@@ -377,6 +386,7 @@ class HeartbeatThread:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
+    # Start the background thread.
     def start(self) -> None:
         """Start the background heartbeat thread."""
         self._thread = threading.Thread(
@@ -386,12 +396,14 @@ class HeartbeatThread:
         )
         self._thread.start()
 
+    # Signal the background thread to stop and wait for exit.
     def stop(self, timeout: float = 5.0) -> None:
         """Signal the heartbeat thread to stop and wait for exit."""
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=timeout)
 
+    # Trigger self fence.
     def _trigger_self_fence(self, reason: str) -> None:
         logger.error("Self-fencing triggered: %s", reason)
         self.lock_lost.set()
@@ -401,6 +413,7 @@ class HeartbeatThread:
             except Exception as exc:
                 logger.warning("on_self_fence callback failed: %s", exc)
 
+    # Run.
     def _run(self) -> None:
         conn = None
         first_fail_at: float | None = None

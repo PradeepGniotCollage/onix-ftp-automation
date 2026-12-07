@@ -19,10 +19,12 @@ _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _FORBIDDEN_PASSWORD_TOKENS = ("CHANGE_ME", "PLACEHOLDER", "EXAMPLE")
 
 
+# Sql escape literal.
 def _sql_escape_literal(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "''")
 
 
+# Render db/grants.sql after validating required provisioning variables.
 def render_grants_sql(template_path: Path, env: dict[str, str] | None = None) -> str:
     """Render db/grants.sql after validating required provisioning variables."""
     source = env if env is not None else dict(os.environ)
@@ -80,6 +82,7 @@ def render_grants_sql(template_path: Path, env: dict[str, str] | None = None) ->
     return rendered
 
 
+# Main command-line entry point for running this tool.
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render db/grants.sql from environment variables.")
     parser.add_argument(

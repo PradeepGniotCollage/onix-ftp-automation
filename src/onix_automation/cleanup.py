@@ -24,6 +24,7 @@ class CleanupReport:
     events_pruned: int = 0
 
 
+# Extract file id prefix.
 def _extract_file_id_prefix(name: str) -> int | None:
     head = name.split("_", 1)[0].split(".", 1)[0]
     if head.isdigit():
@@ -31,6 +32,7 @@ def _extract_file_id_prefix(name: str) -> int | None:
     return None
 
 
+# Clean finished artifacts, expired archives, orphan temp dirs, and old events.
 def run_cleanup(
     app_cfg: AppConfig,
     db: DatabaseManager,
@@ -40,6 +42,7 @@ def run_cleanup(
     """Clean finished artifacts, expired archives, orphan temp dirs, and old events."""
     report = CleanupReport(dry_run=dry_run)
 
+    # Fetch file sets.
     def _fetch_file_sets(conn: Any) -> tuple[set[int], set[int]]:
         cur = conn.cursor()
         try:
@@ -62,6 +65,7 @@ def run_cleanup(
     now = time.time()
     archive_cutoff = now - (app_cfg.ops.archive_retention_days * 86400)
 
+    # Remove path.
     def _remove_path(p: Path) -> None:
         report.deleted_paths.append(str(p))
         if dry_run:
@@ -125,6 +129,7 @@ def run_cleanup(
     # 5. Optional event pruning for COMPLETED files
     if app_cfg.ops.event_retention_days > 0:
 
+        # Prune events.
         def _prune_events(conn: Any) -> int:
             cur = conn.cursor()
             try:

@@ -214,9 +214,10 @@ def test_adapter_result_semantics_none_empty_and_partial(tmp_path: Path) -> None
     assert len(none_inserts) == 1
     assert "NULL, NULL, NULL, NULL" in none_inserts[0][0]
 
-    # counts=[] writes 0 rows
+    # counts=[] writes 1 summary row with 0, 0, 0
     empty_inserts = _run_with(_EmptyCountsAdapter, allow_partial=False)
-    assert len(empty_inserts) == 0
+    assert len(empty_inserts) == 1
+    assert "NULL, 0, 0, 0" in empty_inserts[0][0]
 
     # PARTIAL fails when ALLOW_PARTIAL=false, succeeds when ALLOW_PARTIAL=true
     with pytest.raises(RetryableError, match="partial err"):

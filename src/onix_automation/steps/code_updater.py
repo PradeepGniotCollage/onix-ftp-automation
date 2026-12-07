@@ -6,6 +6,7 @@ from onix_automation.steps import StepContext
 from onix_automation.steps._component_runner import run_component_step
 
 
+# Run CODE_UPDATER across configured CODE_UPDATER_ITEM_TYPES.
 def run_code_updater(ctx: StepContext) -> int | None:
     """Run CODE_UPDATER across configured CODE_UPDATER_ITEM_TYPES."""
     return run_component_step(

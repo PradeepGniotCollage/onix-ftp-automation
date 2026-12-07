@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import shlex
 import signal
@@ -19,7 +20,10 @@ from onix_automation.adapters.base import (
 )
 from onix_automation.errors import ConfigError
 
+logger = logging.getLogger(__name__)
 
+
+# Kill process group.
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -34,12 +38,30 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
 
 
-def parse_cli_json_output(stdout: str) -> ItemResult:
+# Validate CLI JSON stdout against the documented response schema.
+def parse_cli_json_output(stdout: str, *, json_mode: str = "last_line") -> ItemResult:
     """Validate CLI JSON stdout against the documented response schema."""
+    text = (stdout or "").strip()
+    if not text:
+        return ItemResult(status="FAILED", error_message="CLI produced empty stdout")
+
+    data: Any
     try:
-        data = json.loads(stdout)
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
-        return ItemResult(status="FAILED", error_message=f"Invalid JSON from CLI: {exc}")
+        if json_mode == "strict":
+            return ItemResult(status="FAILED", error_message=f"Invalid JSON from CLI: {exc}")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return ItemResult(status="FAILED", error_message=f"Invalid JSON from CLI: {exc}")
+        try:
+            data = json.loads(lines[-1])
+        except json.JSONDecodeError as exc2:
+            logger.warning("CLI JSON parse failed (mode=%s): %s", json_mode, exc2)
+            return ItemResult(
+                status="FAILED",
+                error_message=f"Invalid JSON from CLI: {exc2} | tail={lines[-1][:200]}",
+            )
 
     if not isinstance(data, dict):
         return ItemResult(status="FAILED", error_message="CLI JSON output must be an object")
@@ -87,6 +109,8 @@ def parse_cli_json_output(stdout: str) -> ItemResult:
     error_message = data.get("error_message")
     if error_message is not None and not isinstance(error_message, str):
         error_message = str(error_message)
+    if error_message is not None and len(error_message) > 4000:
+        error_message = error_message[:4000]
 
     return ItemResult(
         status=status,
@@ -99,6 +123,7 @@ def parse_cli_json_output(stdout: str) -> ItemResult:
 class CliAdapter(ComponentAdapter):
     """Runs an external CLI parser as a subprocess in its own process group."""
 
+    # Initialize the object with its configuration and state.
     def __init__(
         self,
         *,
@@ -118,15 +143,21 @@ class CliAdapter(ComponentAdapter):
         if not raw_cmd:
             raise ConfigError(f"{env_key} (or CLI_ADAPTER_CMD) is required for CliAdapter")
         self.base_cmd = shlex.split(raw_cmd)
+        raw_mode = os.getenv("CLI_JSON_MODE", "last_line").strip().lower()
+        if raw_mode not in {"strict", "last_line"}:
+            raise ConfigError(f"CLI_JSON_MODE must be strict|last_line, got {raw_mode!r}")
+        self.json_mode = raw_mode
         self._lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
 
+    # Abort active.
     def abort_active(self) -> None:
         with self._lock:
             proc = self._active_proc
         if proc is not None:
             _kill_process_group(proc)
 
+    # Process item.
     def process_item(self, ctx: ItemContext) -> ItemResult:
         cmd = [*self.base_cmd, str(ctx.item_path)]
         env = dict(os.environ)
@@ -163,14 +194,15 @@ class CliAdapter(ComponentAdapter):
                     error_message=(f"{self.name} CLI timed out after {self.item_timeout_seconds}s"),
                 )
             if proc.returncode != 0:
+                err_tail = (stderr or stdout or "").strip()[:500]
+                logger.warning(
+                    "%s CLI exited with code %s: %s", self.name, proc.returncode, err_tail
+                )
                 return ItemResult(
                     status="FAILED",
-                    error_message=(
-                        f"CLI exited with code {proc.returncode}: "
-                        f"{(stderr or stdout).strip()[:500]}"
-                    ),
+                    error_message=f"CLI exited with code {proc.returncode}: {err_tail}"[:4000],
                 )
-            return parse_cli_json_output(stdout)
+            return parse_cli_json_output(stdout, json_mode=self.json_mode)
         finally:
             with self._lock:
                 self._active_proc = None

@@ -36,6 +36,7 @@ class NormalizedZipEntry:
     file_size: int
 
 
+# Validate and normalize a ZIP entry path.
 def normalize_zip_entry_path(raw_name: str) -> tuple[str, str, str]:
     """Validate and normalize a ZIP entry path.
 
@@ -66,6 +67,10 @@ def normalize_zip_entry_path(raw_name: str) -> tuple[str, str, str]:
             continue
         if seg == "..":
             raise NonRetryableError(f"Path traversal '..' not allowed in ZIP: {raw_name!r}")
+        if ":" in seg:
+            raise NonRetryableError(
+                f"Colon / alternate data stream not allowed in ZIP: {raw_name!r}"
+            )
 
         cleaned = seg.rstrip(". ")
         if not cleaned:
@@ -92,6 +97,7 @@ def normalize_zip_entry_path(raw_name: str) -> tuple[str, str, str]:
     return safe_rel, norm_path, path_hash
 
 
+# Perform all ZIP_VALIDATE checks and return validated file entries.
 def validate_zip_archive(zip_path: Path, cfg: ZipValidationConfig) -> list[NormalizedZipEntry]:
     """Perform all ZIP_VALIDATE checks and return validated file entries."""
     if not zip_path.exists():
@@ -102,6 +108,7 @@ def validate_zip_archive(zip_path: Path, cfg: ZipValidationConfig) -> list[Norma
             infos = zf.infolist()
             seen_raw: set[str] = set()
             seen_norm: set[str] = set()
+            dir_prefixes: set[str] = set()
             validated: list[NormalizedZipEntry] = []
             total_uncompressed = 0
             total_compressed = 0
@@ -140,6 +147,18 @@ def validate_zip_archive(zip_path: Path, cfg: ZipValidationConfig) -> list[Norma
                     raise NonRetryableError(
                         f"Normalized path collision in ZIP: {raw_name!r} -> {norm_path!r}"
                     )
+                if norm_path in dir_prefixes:
+                    raise NonRetryableError(
+                        f"ZIP file-vs-directory prefix conflict: {raw_name!r} ({norm_path!r})"
+                    )
+                parts = norm_path.split("/")
+                for idx in range(1, len(parts)):
+                    prefix = "/".join(parts[:idx])
+                    if prefix in seen_norm:
+                        raise NonRetryableError(
+                            f"ZIP file-vs-directory prefix conflict: {raw_name!r} ({prefix!r})"
+                        )
+                    dir_prefixes.add(prefix)
                 seen_norm.add(norm_path)
 
                 if info.file_size > cfg.max_file_bytes:
@@ -197,6 +216,7 @@ def validate_zip_archive(zip_path: Path, cfg: ZipValidationConfig) -> list[Norma
         raise NonRetryableError(f"Corrupt or invalid ZIP archive: {exc}") from exc
 
 
+# Execute ZIP_VALIDATE step. Returns number of validated entries.
 def run_zip_validate(ctx: StepContext) -> int | None:
     """Execute ZIP_VALIDATE step. Returns number of validated entries."""
     if ctx.local_zip_path is None:

@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 class StubAdapter(ComponentAdapter):
     """Logs the item received and returns deterministic fake counts."""
 
+    # Process item.
     def process_item(self, ctx: ItemContext) -> ItemResult:
         logger.info(
             "[STUB/FAKE] %s processing item_id=%s (%s, type=%s, key=%s)",

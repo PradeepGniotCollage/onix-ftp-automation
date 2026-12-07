@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY pyproject.toml .
 COPY src/ ./src/
+COPY scripts/ ./scripts/
 COPY db/ ./db/
 
 RUN mkdir -p /app/storage/downloads /app/storage/extracted /app/storage/archive /app/storage/logs && \

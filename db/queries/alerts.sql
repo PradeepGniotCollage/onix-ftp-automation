@@ -112,3 +112,44 @@ SELECT
 FROM automation_lock
 WHERE lock_name = 'ONIX_GLOBAL_LOCK'
 HAVING COUNT(*) <> 1 OR MIN(lease_timeout_seconds) <= 0 OR MIN(lease_timeout_seconds) IS NULL;
+
+-- 9. Automation runs stuck in RUNNING state (> 15 minutes)
+SELECT
+    run_id,
+    run_reference,
+    started_at,
+    TIMESTAMPDIFF(SECOND, started_at, UTC_TIMESTAMP()) AS runtime_seconds,
+    ftp_entries_seen
+FROM automation_runs
+WHERE run_status = 'RUNNING'
+  AND started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND)
+ORDER BY started_at ASC;
+
+-- 10. Queue items waiting while no processing is happening (no COMPLETED in 24h)
+SELECT
+    COUNT(*) AS queued_or_failed_count,
+    MIN(fr.discovered_at) AS oldest_waiting_utc
+FROM process_manager pm
+JOIN ftp_file_registry fr ON fr.file_id = pm.file_id
+WHERE pm.process_status IN ('QUEUED', 'FAILED')
+  AND NOT EXISTS (
+      SELECT 1 FROM process_manager p2
+      WHERE p2.process_status = 'RUNNING'
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM process_manager p3
+      WHERE p3.process_status = 'COMPLETED'
+        AND p3.completed_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
+  )
+HAVING COUNT(*) > 0;
+
+-- 11. FTP clock-skew suspicion detected in recent runs
+SELECT
+    run_id,
+    run_reference,
+    started_at,
+    clock_skew_count
+FROM automation_runs
+WHERE clock_skew_count > 0
+ORDER BY run_id DESC
+LIMIT 10;

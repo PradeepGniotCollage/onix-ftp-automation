@@ -24,6 +24,7 @@ from onix_automation.config import DummyFtpConfig, load_env  # noqa: E402
 logger = logging.getLogger("dummy_ftp_server")
 
 
+# Generate a self-signed TLS certificate and private key for dev FTPS if missing.
 def ensure_self_signed_cert(cert_file: Path, key_file: Path) -> None:
     """Generate a self-signed TLS certificate and private key for dev FTPS if missing."""
     if cert_file.exists() and key_file.exists():
@@ -51,6 +52,7 @@ def ensure_self_signed_cert(cert_file: Path, key_file: Path) -> None:
     logger.info("Generated self-signed FTPS certificate at %s", cert_file)
 
 
+# Create and configure a pyftpdlib FTPServer instance.
 def build_ftp_server(cfg: DummyFtpConfig) -> FTPServer:
     """Create and configure a pyftpdlib FTPServer instance."""
     cfg.root_dir.mkdir(parents=True, exist_ok=True)
@@ -78,6 +80,7 @@ def build_ftp_server(cfg: DummyFtpConfig) -> FTPServer:
     return server
 
 
+# Main command-line entry point for running this tool.
 def main() -> None:
     """Entry point for running the dummy FTP server."""
     logging.basicConfig(

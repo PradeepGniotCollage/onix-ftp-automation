@@ -25,6 +25,7 @@ PIPELINE_STEPS: tuple[str, ...] = (
 class SkipProcessOutcome(Exception):
     """Raised when DOWNLOAD determines the file should be SKIPPED (SUPERSEDED / DUPLICATE)."""
 
+    # Initialize the object with its configuration and state.
     def __init__(
         self,
         *,
@@ -41,6 +42,7 @@ class SkipProcessOutcome(Exception):
 class SkipComponentStepOutcome(Exception):
     """Raised when a component step has 0 matching items and is optional."""
 
+    # Initialize the object with its configuration and state.
     def __init__(self, reason: str = "no matching items") -> None:
         super().__init__(reason)
         self.reason = reason
@@ -69,6 +71,7 @@ class StepContext:
     active_adapters: list[object] = field(default_factory=list)
 
 
+# Compute hex SHA-256 digest of a file in 1 MiB chunks.
 def sha256_file(path: Path) -> str:
     """Compute hex SHA-256 digest of a file in 1 MiB chunks."""
     h = hashlib.sha256()

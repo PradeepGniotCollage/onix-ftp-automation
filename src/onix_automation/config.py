@@ -7,6 +7,7 @@ Database, locking, validation, and component settings will be expanded in later 
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from onix_automation.errors import ConfigError
 logger = logging.getLogger(__name__)
 
 
+# Parse bool.
 def _parse_bool(value: str, name: str) -> bool:
     normalized = value.strip().lower()
     if normalized in {"1", "true", "yes", "on"}:
@@ -28,6 +30,7 @@ def _parse_bool(value: str, name: str) -> bool:
     raise ConfigError(f"Invalid boolean for {name}: {value!r}")
 
 
+# Parse int.
 def _parse_int(value: str, name: str, minimum: int | None = None) -> int:
     try:
         parsed = int(value.strip())
@@ -38,6 +41,7 @@ def _parse_int(value: str, name: str, minimum: int | None = None) -> int:
     return parsed
 
 
+# Parse port range.
 def _parse_port_range(value: str, name: str) -> tuple[int, int]:
     parts = value.strip().split("-")
     if len(parts) != 2:
@@ -49,11 +53,14 @@ def _parse_port_range(value: str, name: str) -> tuple[int, int]:
     return start, end
 
 
+# Parse float.
 def _parse_float(value: str, name: str, minimum: float | None = None) -> float:
     try:
         parsed = float(value.strip())
     except ValueError as exc:
         raise ConfigError(f"Invalid float for {name}: {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ConfigError(f"Invalid non-finite float for {name}: {value!r}")
     if minimum is not None and parsed < minimum:
         raise ConfigError(f"{name} must be >= {minimum}, got {parsed}")
     return parsed
@@ -74,6 +81,7 @@ class DbConfig:
     lock_retry_base_seconds: float
     migration_lock_timeout: int
 
+    # Load and validate tracking database configuration from environment.
     @classmethod
     def from_env(cls, *, prefer_migrator: bool = False) -> DbConfig:
         """Load and validate tracking database configuration from environment."""
@@ -135,7 +143,10 @@ class FtpConfig:
     time_source: str
     list_timezone: str | None
     clock_offset_seconds: int = 0
+    warn_file_count: int = 5000
+    scan_max_seconds: int = 120
 
+    # Load and validate FTP configuration from environment variables.
     @classmethod
     def from_env(cls) -> FtpConfig:
         """Load and validate FTP configuration from environment variables."""
@@ -185,6 +196,16 @@ class FtpConfig:
                 os.getenv("FTP_CLOCK_OFFSET_SECONDS", "0"),
                 "FTP_CLOCK_OFFSET_SECONDS",
             ),
+            warn_file_count=_parse_int(
+                os.getenv("FTP_WARN_FILE_COUNT", "5000"),
+                "FTP_WARN_FILE_COUNT",
+                minimum=1,
+            ),
+            scan_max_seconds=_parse_int(
+                os.getenv("FTP_SCAN_MAX_SECONDS", "120"),
+                "FTP_SCAN_MAX_SECONDS",
+                minimum=1,
+            ),
         )
 
 
@@ -202,6 +223,7 @@ class OrchestratorConfig:
     stable_age_seconds: int
     ordering_mode: str
 
+    # Load and validate Stage 3 orchestrator settings from environment.
     @classmethod
     def from_env(cls) -> OrchestratorConfig:
         """Load and validate Stage 3 orchestrator settings from environment."""
@@ -273,10 +295,12 @@ class OrchestratorConfig:
 ALLOWED_ITEM_TYPES = {"ADD", "XML", "DD", "UPD", "OTHER"}
 
 
+# Parse csv.
 def _parse_csv(value: str) -> tuple[str, ...]:
     return tuple(p.strip() for p in value.split(",") if p.strip())
 
 
+# Parse item types.
 def _parse_item_types(value: str, name: str) -> tuple[str, ...]:
     items = tuple(p.strip().upper() for p in value.split(",") if p.strip())
     if not items:
@@ -298,6 +322,7 @@ class StorageConfig:
     log_dir: Path
     min_free_disk_bytes: int
 
+    # From env.
     @classmethod
     def from_env(cls) -> StorageConfig:
         return cls(
@@ -325,6 +350,7 @@ class ZipValidationConfig:
     max_compression_ratio: float
     min_ratio_check_bytes: int
 
+    # From env.
     @classmethod
     def from_env(cls) -> ZipValidationConfig:
         return cls(
@@ -375,6 +401,7 @@ class ComponentConfig:
     stop_on_item_failure: bool
     allow_partial: bool
 
+    # From env.
     @classmethod
     def from_env(cls) -> ComponentConfig:
         cu_types = _parse_item_types(
@@ -450,6 +477,7 @@ class OperationalConfig:
     cleanup_interval_seconds: int = 86400
     health_max_failed_scans: int = 5
 
+    # From env.
     @classmethod
     def from_env(cls) -> OperationalConfig:
         remote_action = os.getenv("REMOTE_ACTION", "none").strip().lower()
@@ -511,6 +539,7 @@ class BusinessDbConfig:
     user: str
     password: str
 
+    # From env optional.
     @classmethod
     def from_env_optional(cls) -> BusinessDbConfig | None:
         host = os.getenv("BUSINESS_DB_HOST", "").strip()
@@ -566,6 +595,7 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
 }
 
 
+# Warn if any DB_*, FTP_*, or LEASE_* env var is set but unrecognized.
 def warn_unknown_env_vars() -> list[str]:
     """Warn if any DB_*, FTP_*, or LEASE_* env var is set but unrecognized."""
     unknown: list[str] = []
@@ -589,6 +619,7 @@ class AppConfig:
     ops: OperationalConfig
     business_db: BusinessDbConfig | None
 
+    # From env.
     @classmethod
     def from_env(cls) -> AppConfig:
         cfg = cls(
@@ -621,11 +652,13 @@ _WEAK_PASSWORDS = {
 }
 
 
+# Is weak password.
 def _is_weak_password(pw: str) -> bool:
     low = pw.strip().lower()
     return len(pw) < 12 or low in _WEAK_PASSWORDS or low.startswith("change_me")
 
 
+# Enforce production safety invariants.
 def validate_production_config(cfg: AppConfig) -> None:
     """Enforce production safety invariants."""
     if os.getenv("ONIX_SKIP_DOTENV", "").strip().lower() in {"1", "true", "yes", "on"}:
@@ -657,8 +690,10 @@ def validate_production_config(cfg: AppConfig) -> None:
             raise ConfigError(
                 f"{label}={adapter_path!r} is a stub adapter and cannot be used in production"
             )
-    if cfg.ftp.use_ftps and not cfg.ftp.tls_verify:
-        raise ConfigError("FTP_TLS_VERIFY must be true when FTP_USE_FTPS=true in production")
+    if not cfg.ftp.use_ftps:
+        raise ConfigError("FTP_USE_FTPS must be true when APP_ENV=production")
+    if not cfg.ftp.tls_verify:
+        raise ConfigError("FTP_TLS_VERIFY must be true when APP_ENV=production")
     if cfg.ops.alert_webhook_url is None:
         logger.error("ALERT_WEBHOOK_URL is unset in production; HOLD/WORKER_LOST alerts disabled")
 
@@ -678,6 +713,7 @@ class DummyFtpConfig:
     cert_file: Path
     key_file: Path
 
+    # Load dummy FTP server settings from environment variables.
     @classmethod
     def from_env(cls) -> DummyFtpConfig:
         """Load dummy FTP server settings from environment variables."""
@@ -705,6 +741,7 @@ class DummyFtpConfig:
         )
 
 
+# Load environment variables from a .env file if present.
 def load_env(env_file: str | Path | None = None) -> None:
     """Load environment variables from a .env file if present."""
     if os.getenv("ONIX_SKIP_DOTENV", "").strip().lower() in {"1", "true", "yes"}:

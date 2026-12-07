@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import logging
 import shutil
@@ -17,6 +18,7 @@ from onix_automation.steps.zip_validate import validate_zip_archive
 logger = logging.getLogger(__name__)
 
 
+# Classify an extracted item deterministically into ADD, XML, DD, UPD, or OTHER.
 def classify_item(
     rel_path: str,
     *,
@@ -38,6 +40,41 @@ def classify_item(
     return "OTHER"
 
 
+# Return True for POSIX ENOSPC or Windows ERROR_DISK_FULL (WinError 112).
+def _is_disk_full_os_error(exc: OSError) -> bool:
+    """Return True for POSIX ENOSPC or Windows ERROR_DISK_FULL (WinError 112)."""
+    return exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+
+
+# Remove a directory tree and log any cleanup failures with path and file_id.
+def _safe_rmtree(path: Path, *, file_id: int) -> None:
+    """Remove a directory tree and log any cleanup failures with path and file_id."""
+    if not path.exists():
+        return
+
+    # Log any file or folder deletion errors during cleanup.
+    def _on_error(_func: Any, failed_path: str, exc_info: Any) -> None:
+        err = exc_info[1] if isinstance(exc_info, tuple) and len(exc_info) > 1 else exc_info
+        logger.warning(
+            "Failed to clean extract directory %s (path=%s) for file_id=%s: %s",
+            path,
+            failed_path,
+            file_id,
+            err,
+        )
+
+    try:
+        shutil.rmtree(path, onerror=_on_error)
+    except Exception as exc:
+        logger.warning(
+            "Failed to clean extract directory %s for file_id=%s: %s",
+            path,
+            file_id,
+            exc,
+        )
+
+
+# Recover from interrupted publish (.old-*) and clean orphan .staging-* dirs.
 def recover_extract_dirs(extracted_root: Path, file_id: int) -> None:
     """Recover from interrupted publish (.old-*) and clean orphan .staging-* dirs."""
     extracted_root.mkdir(parents=True, exist_ok=True)
@@ -50,13 +87,14 @@ def recover_extract_dirs(extracted_root: Path, file_id: int) -> None:
 
     for stale_old in old_dirs:
         if stale_old.is_dir():
-            shutil.rmtree(stale_old, ignore_errors=True)
+            _safe_rmtree(stale_old, file_id=file_id)
 
     for orphan_staging in extracted_root.glob(f"{file_id}.staging-*"):
         if orphan_staging.is_dir():
-            shutil.rmtree(orphan_staging, ignore_errors=True)
+            _safe_rmtree(orphan_staging, file_id=file_id)
 
 
+# Publish staging_dir to target_dir using a reversible .old backup protocol.
 def publish_staging_with_rollback(
     *,
     staging_dir: Path,
@@ -80,9 +118,19 @@ def publish_staging_with_rollback(
         raise RetryableError(f"Failed to publish extracted directory {target_dir}: {exc}") from exc
 
     if old_dir is not None and old_dir.exists():
-        shutil.rmtree(old_dir, ignore_errors=True)
+        _safe_rmtree(old_dir, file_id=file_id)
+        if old_dir.exists():
+            logger.error(
+                "Backup directory cleanup failed for file_id=%s: %s still exists",
+                file_id,
+                old_dir,
+            )
+            raise RetryableError(
+                f"Failed to clean up backup directory {old_dir} for file_id={file_id}"
+            )
 
 
+# Copy stream in 64 KiB chunks, enforcing actual decompressed byte limits.
 def _copy_bounded(
     src: Any,
     dst: Any,
@@ -109,6 +157,7 @@ def _copy_bounded(
     return written
 
 
+# Execute EXTRACT step and return count of extracted items.
 def run_extract(ctx: StepContext) -> int | None:
     """Execute EXTRACT step and return count of extracted items."""
     if ctx.local_zip_path is None:
@@ -179,6 +228,7 @@ def run_extract(ctx: StepContext) -> int | None:
 
         target_dir = extracted_root / str(ctx.file_id)
 
+        # Upsert items.
         def _upsert_items(conn: Any) -> None:
             cur = conn.cursor()
             try:
@@ -260,6 +310,13 @@ def run_extract(ctx: StepContext) -> int | None:
             file_id=ctx.file_id,
         )
         return len(extracted_records)
+    except OSError as os_exc:
+        _safe_rmtree(staging_dir, file_id=ctx.file_id)
+        if _is_disk_full_os_error(os_exc):
+            raise RetryableError(
+                f"Disk full during EXTRACT for file_id={ctx.file_id} in {staging_dir}: {os_exc}"
+            ) from os_exc
+        raise
     except Exception:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        _safe_rmtree(staging_dir, file_id=ctx.file_id)
         raise

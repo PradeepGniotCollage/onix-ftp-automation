@@ -24,12 +24,14 @@ class QueuedCandidate:
     checksum: str | None
 
 
+# Compute bounded exponential backoff in seconds for retry_count (>= 1).
 def compute_backoff_seconds(retry_count: int, backoff_base: int, backoff_cap: int) -> int:
     """Compute bounded exponential backoff in seconds for retry_count (>= 1)."""
     exponent = max(0, retry_count - 1)
     return min(backoff_cap, backoff_base * (2**exponent))
 
 
+# Build the SQL query for picking the next process under FOR UPDATE SKIP LOCKED.
 def build_pick_query(ordering_mode: str) -> str:
     """Build the SQL query for picking the next process under FOR UPDATE SKIP LOCKED.
 
@@ -93,6 +95,7 @@ def build_pick_query(ordering_mode: str) -> str:
     raise ValueError(f"Unsupported ORDERING_MODE: {ordering_mode!r}")
 
 
+# Execute queue selection inside an active lock transaction.
 def pick_next_candidate(cur: Any, ordering_mode: str) -> QueuedCandidate | None:
     """Execute queue selection inside an active lock transaction."""
     sql = build_pick_query(ordering_mode)

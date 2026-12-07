@@ -26,6 +26,7 @@ RETRYABLE_LOCK_ERRNOS = {1205, 1213}  # lock wait timeout, deadlock
 DISCONNECT_ERRNOS = {2006, 2013, 2055}  # server gone away, lost connection
 
 
+# Conn kwargs.
 def _conn_kwargs(cfg: DbConfig) -> dict[str, Any]:
     return {
         "host": cfg.host,
@@ -41,6 +42,7 @@ def _conn_kwargs(cfg: DbConfig) -> dict[str, Any]:
     }
 
 
+# Create a standalone MySQL connection (not pooled) with UTC session timezone.
 def create_direct_connection(cfg: DbConfig) -> mysql.connector.MySQLConnection:
     """Create a standalone MySQL connection (not pooled) with UTC session timezone."""
     conn = mysql.connector.connect(**_conn_kwargs(cfg))
@@ -55,6 +57,7 @@ def create_direct_connection(cfg: DbConfig) -> mysql.connector.MySQLConnection:
 class DatabaseManager:
     """Manages a MySQLConnectionPool with UTC timezone enforcement and retry logic."""
 
+    # Initialize the object with its configuration and state.
     def __init__(self, cfg: DbConfig, pool_name: str | None = None) -> None:
         self.cfg = cfg
         resolved_pool_name = pool_name or f"onix_pool_{next(_POOL_COUNTER)}"
@@ -65,6 +68,7 @@ class DatabaseManager:
             **_conn_kwargs(cfg),
         )
 
+    # Borrow a pooled connection, ensure it is healthy, and set UTC timezone.
     @contextmanager
     def connection(self) -> Iterator[mysql.connector.MySQLConnection]:
         """Borrow a pooled connection, ensure it is healthy, and set UTC timezone."""
@@ -86,6 +90,7 @@ class DatabaseManager:
                 pass
             conn.close()
 
+    # Check if the database is reachable with SELECT 1.
     def ping(self) -> bool:
         """Check whether the database is reachable and responds to SELECT 1."""
         with self.connection() as conn:
@@ -97,6 +102,7 @@ class DatabaseManager:
             finally:
                 cur.close()
 
+    # Execute a transactional operation with bounded retry on deadlocks/timeouts.
     def run_with_retry(
         self,
         operation: Callable[[mysql.connector.MySQLConnection], T],

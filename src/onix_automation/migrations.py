@@ -47,12 +47,14 @@ class MigrationFile:
     sql_text: str
 
 
+# Compute SHA-256 hex digest with normalized LF line endings.
 def compute_sql_checksum(sql_text: str) -> str:
     """Compute SHA-256 hex digest with normalized LF line endings."""
     normalized = sql_text.replace("\r\n", "\n").replace("\r", "\n")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+# Discover and numerically sort V<num>__<desc>.sql files in migrations_dir.
 def discover_migrations(migrations_dir: Path) -> list[MigrationFile]:
     """Discover and numerically sort V<num>__<desc>.sql files in migrations_dir."""
     if not migrations_dir.exists() or not migrations_dir.is_dir():
@@ -93,6 +95,7 @@ def discover_migrations(migrations_dir: Path) -> list[MigrationFile]:
     return discovered
 
 
+# Split a SQL script into statements, respecting quotes and comments.
 def split_sql_statements(sql_text: str) -> list[str]:
     """Split a SQL script into statements, respecting quotes and comments.
 
@@ -179,10 +182,12 @@ def split_sql_statements(sql_text: str) -> list[str]:
 class MigrationRunner:
     """Applies versioned SQL migrations safely under a MySQL advisory lock."""
 
+    # Initialize the object with its configuration and state.
     def __init__(self, db_cfg: DbConfig, migrations_dir: Path) -> None:
         self.db_cfg = db_cfg
         self.migrations_dir = migrations_dir
 
+    # Execute the main workflow for this runner.
     def run(self) -> list[int]:
         """Acquire advisory lock, validate applied history, and apply pending migrations.
 
@@ -232,6 +237,7 @@ class MigrationRunner:
         finally:
             conn.close()
 
+    # Fetch applied rows.
     @staticmethod
     def _fetch_applied_rows(cur: Any) -> dict[int, dict[str, Any]]:
         cur.execute(
@@ -249,6 +255,7 @@ class MigrationRunner:
             }
         return rows
 
+    # Validate history.
     @staticmethod
     def _validate_history(
         migrations: list[MigrationFile],
@@ -274,6 +281,7 @@ class MigrationRunner:
                     f"disk has {mig.checksum}."
                 )
 
+    # Apply single.
     @staticmethod
     def _apply_single(conn: Any, cur: Any, mig: MigrationFile) -> None:
         statements = split_sql_statements(mig.sql_text)
@@ -315,6 +323,7 @@ class MigrationRunner:
             ) from exc
 
 
+# Main command-line entry point for running this tool.
 def main() -> int:
     """CLI entry point for running migrations directly."""
     logging.basicConfig(

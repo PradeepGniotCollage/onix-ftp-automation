@@ -15,6 +15,7 @@ from onix_automation.steps import SkipProcessOutcome, StepContext, sha256_file
 logger = logging.getLogger(__name__)
 
 
+# Check disk space.
 def _check_disk_space(target_dir: Path, required_bytes: int) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     free_bytes = shutil.disk_usage(target_dir).free
@@ -24,6 +25,7 @@ def _check_disk_space(target_dir: Path, required_bytes: int) -> None:
         )
 
 
+# Execute DOWNLOAD step. Returns records_processed (1) or raises.
 def run_download(ctx: StepContext) -> int | None:
     """Execute DOWNLOAD step. Returns records_processed (1) or raises."""
     download_dir = ctx.app_cfg.storage.download_dir
@@ -84,6 +86,29 @@ def run_download(ctx: StepContext) -> int | None:
             raise RetryableError(
                 f"Downloaded size mismatch for {ctx.remote_file_name}: "
                 f"expected={reg_size}, actual={actual_size}"
+            )
+        post_stat = ctx.ftp_client.stat_file(ctx.remote_file_path)
+        if post_stat is None:
+            logger.warning(
+                "Remote file %s disappeared during download (file_id=%s)",
+                ctx.remote_file_path,
+                ctx.file_id,
+            )
+            raise RetryableError(f"Remote file disappeared during download: {ctx.remote_file_path}")
+        post_mtime_naive = (
+            post_stat.modified_at.astimezone(UTC).replace(tzinfo=None, microsecond=0)
+            if post_stat.modified_at is not None
+            else None
+        )
+        if post_stat.size != reg_size or post_mtime_naive != reg_mtime:
+            raise SkipProcessOutcome(
+                reason=(
+                    f"Remote file changed during download "
+                    f"(size {reg_size}->{post_stat.size}, "
+                    f"mtime {reg_mtime}->{post_mtime_naive})"
+                ),
+                event_type="SUPERSEDED",
+                registry_status="FAILED",
             )
         digest = sha256_file(part_path)
         if reg_checksum is not None and digest != reg_checksum:

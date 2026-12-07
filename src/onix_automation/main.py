@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 class _JsonFormatter(logging.Formatter):
+    # Format.
     def format(self, record: logging.LogRecord) -> str:
         payload = {
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
@@ -40,6 +41,7 @@ class _JsonFormatter(logging.Formatter):
         return json.dumps(payload)
 
 
+# Configure root logging with console + rotating file handler.
 def configure_logging(log_dir: Path, level: str, fmt: str) -> None:
     """Configure root logging with console + rotating file handler."""
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -73,6 +75,7 @@ def configure_logging(log_dir: Path, level: str, fmt: str) -> None:
     root.addHandler(rotating)
 
 
+# Requeue a file ONLY if process_status='HOLD'. Returns True if updated.
 def requeue_hold_file(
     app_cfg: AppConfig,
     db: DatabaseManager,
@@ -82,6 +85,7 @@ def requeue_hold_file(
 ) -> bool:
     """Requeue a file ONLY if process_status='HOLD'. Returns True if updated."""
 
+    # Run this database operation inside a retryable transaction.
     def _op(conn: Any) -> bool:
         cur = conn.cursor()
         try:
@@ -141,6 +145,7 @@ def requeue_hold_file(
     return updated
 
 
+# Skip a HOLD file permanently ONLY if process_status='HOLD'.
 def skip_hold_file(
     db: DatabaseManager,
     *,
@@ -149,6 +154,7 @@ def skip_hold_file(
 ) -> bool:
     """Skip a HOLD file permanently ONLY if process_status='HOLD'."""
 
+    # Run this database operation inside a retryable transaction.
     def _op(conn: Any) -> bool:
         cur = conn.cursor()
         try:
@@ -180,8 +186,14 @@ def skip_hold_file(
     return db.run_with_retry(_op, operation_name="skip_hold_file")
 
 
-def get_status_snapshot(db: DatabaseManager) -> dict[str, Any]:
-    """Read-only status summary (active file, queue length, HOLD files, last run)."""
+# Read-only status summary (active file, queue length, HOLD files, last run, health).
+def get_status_snapshot(
+    db: DatabaseManager,
+    *,
+    lease_timeout_seconds: int = 300,
+) -> dict[str, Any]:
+    """Read-only status summary (active file, queue length, HOLD files, last run, health)."""
+    stuck_threshold = max(2 * lease_timeout_seconds, 900)
     with db.connection() as conn:
         cur = conn.cursor()
         try:
@@ -195,10 +207,30 @@ def get_status_snapshot(db: DatabaseManager) -> dict[str, Any]:
             )
             lock_row = cur.fetchone()
             cur.execute(
-                "SELECT COUNT(*) FROM process_manager "
-                "WHERE process_status IN ('QUEUED', 'FAILED')"
+                "SELECT COUNT(*), TIMESTAMPDIFF(SECOND, MIN(fr.discovered_at), UTC_TIMESTAMP()) "
+                "FROM process_manager pm "
+                "JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
+                "WHERE pm.process_status IN ('QUEUED', 'FAILED')"
             )
-            queue_len = int(cur.fetchone()[0])
+            q_row = cur.fetchone()
+            queue_len = int(q_row[0]) if q_row else 0
+            oldest_queued_age_seconds = int(q_row[1]) if q_row and q_row[1] is not None else None
+            cur.execute(
+                "SELECT COUNT(*) FROM automation_runs "
+                "WHERE run_status = 'RUNNING' "
+                "AND started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
+                (stuck_threshold,),
+            )
+            stuck_running_runs = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT MAX(completed_at) FROM process_manager WHERE process_status = 'COMPLETED'"
+            )
+            last_completed_row = cur.fetchone()
+            last_completed_at = (
+                str(last_completed_row[0])
+                if last_completed_row and last_completed_row[0] is not None
+                else None
+            )
             cur.execute(
                 "SELECT pm.file_id, fr.remote_file_name, pm.error_message "
                 "FROM process_manager pm "
@@ -210,10 +242,12 @@ def get_status_snapshot(db: DatabaseManager) -> dict[str, Any]:
             ]
             cur.execute(
                 "SELECT run_reference, run_status, started_at, completed_at, "
-                "files_discovered, files_queued, files_completed, files_failed "
+                "files_discovered, files_queued, files_completed, files_failed, "
+                "clock_skew_count "
                 "FROM automation_runs ORDER BY run_id DESC LIMIT 1"
             )
             lr = cur.fetchone()
+            ftp_clock_skew_suspected = bool(lr and lr[8] and int(lr[8]) > 0)
             last_run = (
                 {
                     "run_reference": lr[0],
@@ -238,6 +272,10 @@ def get_status_snapshot(db: DatabaseManager) -> dict[str, Any]:
                     "current_step": lock_row[5] if lock_row else None,
                 },
                 "queue_length": queue_len,
+                "oldest_queued_age_seconds": oldest_queued_age_seconds,
+                "stuck_running_runs": stuck_running_runs,
+                "ftp_clock_skew_suspected": ftp_clock_skew_suspected,
+                "last_completed_at": last_completed_at,
                 "hold_files": hold_files,
                 "last_run": last_run,
             }
@@ -245,6 +283,7 @@ def get_status_snapshot(db: DatabaseManager) -> dict[str, Any]:
             cur.close()
 
 
+# Read-only healthcheck returning (exit_code, json_payload).
 def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, dict[str, Any]]:
     """Read-only healthcheck returning (exit_code, json_payload).
 
@@ -404,6 +443,7 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
     return 0, {"status": "ok", "criticals": [], "warnings": []}
 
 
+# Format status snapshot as concise human-readable text.
 def format_status_text(snap: dict[str, Any]) -> str:
     """Format status snapshot as concise human-readable text."""
     lock = snap["active_lock"]
@@ -435,6 +475,7 @@ def format_status_text(snap: dict[str, Any]) -> str:
 _CLEANUP_LOCK = threading.Lock()
 
 
+# Run retention cleanup if interval has elapsed, without overlapping or crashing.
 def maybe_run_daemon_cleanup(
     app_cfg: AppConfig,
     db: DatabaseManager,
@@ -467,6 +508,7 @@ def maybe_run_daemon_cleanup(
         _CLEANUP_LOCK.release()
 
 
+# Build parser.
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="onix_automation")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -495,6 +537,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Main command-line entry point for running this tool.
 def main(argv: list[str] | None = None) -> int:
     """Main CLI entry point returning POSIX exit codes."""
     load_env()
@@ -542,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         return code
 
     if args.command == "status":
-        snap = get_status_snapshot(db)
+        snap = get_status_snapshot(db, lease_timeout_seconds=app_cfg.orch.lease_timeout_seconds)
         if args.json:
             print(json.dumps(snap, indent=2))
         else:

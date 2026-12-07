@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib
 import multiprocessing
 import os
+import queue
 import threading
+import time
 from typing import Any
 
 from onix_automation.adapters.base import (
@@ -18,9 +20,11 @@ from onix_automation.config import BusinessDbConfig
 from onix_automation.errors import ConfigError
 
 
+# Make business db conn factory.
 def _make_business_db_conn_factory(bcfg: BusinessDbConfig) -> Any:
     import mysql.connector
 
+    # Create a new MySQL connection to the business database.
     def _factory() -> mysql.connector.MySQLConnection:
         return mysql.connector.connect(
             host=bcfg.host,
@@ -37,6 +41,7 @@ def _make_business_db_conn_factory(bcfg: BusinessDbConfig) -> Any:
     return _factory
 
 
+# Coerce item result.
 def _coerce_item_result(raw: Any) -> ItemResult:
     if isinstance(raw, ItemResult):
         return raw
@@ -72,6 +77,7 @@ def _coerce_item_result(raw: Any) -> ItemResult:
     )
 
 
+# Child worker.
 def _child_worker(
     target_path: str,
     item_path_str: str,
@@ -103,6 +109,7 @@ def _child_worker(
 class PythonServiceAdapter(ComponentAdapter):
     """Invokes a configured Python callable in an isolated multiprocessing 'spawn' child."""
 
+    # Initialize the object with its configuration and state.
     def __init__(
         self,
         *,
@@ -134,6 +141,7 @@ class PythonServiceAdapter(ComponentAdapter):
         self._lock = threading.Lock()
         self._active_proc: Any = None
 
+    # Abort active.
     def abort_active(self) -> None:
         with self._lock:
             proc = self._active_proc
@@ -143,6 +151,7 @@ class PythonServiceAdapter(ComponentAdapter):
             if proc.is_alive():
                 proc.kill()
 
+    # Process item.
     def process_item(self, ctx: ItemContext) -> ItemResult:
         mp_ctx = multiprocessing.get_context("spawn")
         q = mp_ctx.Queue(maxsize=1)
@@ -163,8 +172,27 @@ class PythonServiceAdapter(ComponentAdapter):
             self._active_proc = proc
         try:
             proc.start()
-            proc.join(timeout=self.item_timeout_seconds)
-            if proc.is_alive():
+            deadline = time.monotonic() + self.item_timeout_seconds
+            result_item: tuple[str, Any] | None = None
+
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                slice_timeout = min(0.25, remaining)
+                try:
+                    result_item = q.get(timeout=slice_timeout)
+                    break
+                except queue.Empty:
+                    if not proc.is_alive():
+                        # Drain once more in case feeder thread just flushed before exit
+                        try:
+                            result_item = q.get(timeout=0.5)
+                        except queue.Empty:
+                            result_item = None
+                        break
+
+            if result_item is None and proc.is_alive():
                 proc.terminate()
                 proc.join(timeout=2)
                 if proc.is_alive():
@@ -175,13 +203,24 @@ class PythonServiceAdapter(ComponentAdapter):
                     error_message=(
                         f"{self.name} timed out after {self.item_timeout_seconds}s "
                         f"on {ctx.item_path.name}"
-                    ),
+                    )[:4000],
                 )
-            if not q.empty():
-                kind, payload = q.get_nowait()
+
+            proc.join(timeout=2)
+            if result_item is not None:
+                kind, payload = result_item
                 if kind == "ok":
-                    return payload  # type: ignore[no-any-return]
-                return ItemResult(status="FAILED", error_message=str(payload))
+                    res: ItemResult = payload
+                    if res.error_message and len(res.error_message) > 4000:
+                        return ItemResult(
+                            status=res.status,
+                            counts=res.counts,
+                            records_processed=res.records_processed,
+                            error_message=res.error_message[:4000],
+                        )
+                    return res
+                return ItemResult(status="FAILED", error_message=str(payload)[:4000])
+
             return ItemResult(
                 status="FAILED",
                 error_message=f"{self.name} child exited with code {proc.exitcode} without result",

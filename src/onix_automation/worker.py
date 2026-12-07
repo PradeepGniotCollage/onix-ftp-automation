@@ -72,9 +72,11 @@ class RunSummary:
     interrupted: bool = False
 
 
+# Idempotently recompute automation_runs counters from file_processing_events.
 def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
     """Idempotently recompute automation_runs counters from file_processing_events."""
 
+    # Run this database operation inside a retryable transaction.
     def _op(conn: Any) -> RunSummary:
         cur = conn.cursor()
         try:
@@ -162,6 +164,7 @@ def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
     return db.run_with_retry(_op, operation_name="recompute_run_counters")
 
 
+# Ensure a crashed/failed automation_runs row is finalized as FAILED with error_mes...
 def finalize_failed_run(db: DatabaseManager, run_id: int, error_message: str) -> None:
     """Ensure a crashed/failed automation_runs row is finalized as FAILED with error_message."""
     try:
@@ -171,6 +174,7 @@ def finalize_failed_run(db: DatabaseManager, run_id: int, error_message: str) ->
 
     truncated = (error_message or "run failed")[:4000]
 
+    # Run this database operation inside a retryable transaction.
     def _op(conn: Any) -> None:
         cur = conn.cursor()
         try:
@@ -187,10 +191,12 @@ def finalize_failed_run(db: DatabaseManager, run_id: int, error_message: str) ->
     db.run_with_retry(_op, operation_name="finalize_failed_run")
 
 
+# Mark stale RUNNING automation_runs (not held by a live lock) as FAILED on startup.
 def cleanup_orphaned_runs(db: DatabaseManager, *, lease_timeout_seconds: int) -> int:
     """Mark stale RUNNING automation_runs (not held by a live lock) as FAILED on startup."""
     threshold_seconds = max(2 * lease_timeout_seconds, 900)
 
+    # Run this database operation inside a retryable transaction.
     def _op(conn: Any) -> int:
         cur = conn.cursor()
         try:
@@ -219,6 +225,7 @@ def cleanup_orphaned_runs(db: DatabaseManager, *, lease_timeout_seconds: int) ->
     return db.run_with_retry(_op, operation_name="cleanup_orphaned_runs")
 
 
+# Create a step attempt row under FOR UPDATE + fencing with duplicate-key retry.
 def _create_serialized_attempt(
     ctx: StepContext,
     step_name: str,
@@ -229,6 +236,7 @@ def _create_serialized_attempt(
     for try_idx in range(2):
         try:
 
+            # Run this database operation inside a retryable transaction.
             def _op(conn: Any) -> int:
                 cur = conn.cursor()
                 try:
@@ -292,6 +300,7 @@ def _create_serialized_attempt(
     raise LockLostError(f"Failed to create attempt for {step_name}")
 
 
+# Finish attempt.
 def _finish_attempt(
     ctx: StepContext,
     *,
@@ -309,6 +318,7 @@ def _finish_attempt(
     else:
         event_type = "STEP_FAILED"
 
+    # Run this database operation inside a retryable transaction.
     def _op(conn: Any) -> None:
         cur = conn.cursor()
         try:
@@ -340,6 +350,7 @@ def _finish_attempt(
     ctx.db.run_with_retry(_op, operation_name=f"finish_attempt_{step_name}")
 
 
+# Check if local ZIP or extracted files are missing on disk, requiring full restart.
 def _needs_full_restart_from_download(ctx: StepContext, succeeded_steps: set[str]) -> bool:
     """Check if local ZIP or extracted files are missing on disk, requiring full restart."""
     if "DOWNLOAD" in succeeded_steps:
@@ -357,6 +368,7 @@ def _needs_full_restart_from_download(ctx: StepContext, succeeded_steps: set[str
         if not extracted_dir.is_dir():
             return True
 
+        # Check items.
         def _check_items(conn: Any) -> list[str]:
             cur = conn.cursor()
             try:
@@ -378,12 +390,14 @@ def _needs_full_restart_from_download(ctx: StepContext, succeeded_steps: set[str
     return False
 
 
+# Register log artifact.
 def _register_log_artifact(ctx: StepContext, log_path: Path) -> None:
     if not log_path.exists():
         return
     size = log_path.stat().st_size
     digest = sha256_file(log_path)
 
+    # Run this database operation inside a retryable transaction.
     def _op(conn: Any) -> None:
         cur = conn.cursor()
         try:
@@ -410,10 +424,12 @@ def _register_log_artifact(ctx: StepContext, log_path: Path) -> None:
         logger.warning("Could not register LOG artifact %s: %s", log_path, exc)
 
 
+# Write completion report.
 def _write_completion_report(ctx: StepContext) -> None:
     report_path = ctx.app_cfg.storage.log_dir / f"{ctx.file_id}_{ctx.process_id}_report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Fetch summary.
     def _fetch_summary(conn: Any) -> dict[str, Any]:
         cur = conn.cursor()
         try:
@@ -454,6 +470,7 @@ def _write_completion_report(ctx: StepContext) -> None:
     size = report_path.stat().st_size
     digest = sha256_file(report_path)
 
+    # Save.
     def _save(conn: Any) -> None:
         cur = conn.cursor()
         try:
@@ -481,6 +498,7 @@ def _write_completion_report(ctx: StepContext) -> None:
 class Worker:
     """Orchestrates scanning, lock acquisition, step execution, and run accounting."""
 
+    # Initialize the object with its configuration and state.
     def __init__(self, app_cfg: AppConfig, db: DatabaseManager) -> None:
         self.app_cfg = app_cfg
         self.db = db
@@ -488,6 +506,7 @@ class Worker:
         self.shutdown_event = threading.Event()
         self._active_ctx: StepContext | None = None
 
+    # Signal cooperative shutdown and abort any active child parser.
     def request_shutdown(self) -> None:
         """Signal cooperative shutdown and abort any active child parser."""
         self.shutdown_event.set()
@@ -496,6 +515,7 @@ class Worker:
             for adapter in list(ctx.active_adapters):
                 adapter.abort_active()  # type: ignore[attr-defined]
 
+    # Process one locked file through the 6-step pipeline.
     def process_acquired_file(
         self,
         acq: LockAcquisition,
@@ -541,6 +561,7 @@ class Worker:
         )
         self._active_ctx = ctx
 
+        # Stop active parser adapters when the lock is lost.
         def _on_self_fence() -> None:
             ctx.lock_lost_event.set()
             for adapter in list(ctx.active_adapters):
@@ -704,6 +725,7 @@ class Worker:
             skip_event_type = skip_exc.event_type
             skip_registry_status = skip_exc.registry_status
 
+            # Skip.
             def _skip(conn: Any) -> None:
                 cur = conn.cursor()
                 try:
@@ -737,6 +759,7 @@ class Worker:
 
         except InterruptedBySignalError:
 
+            # Interrupt.
             def _interrupt(conn: Any) -> None:
                 cur = conn.cursor()
                 try:
@@ -781,6 +804,7 @@ class Worker:
         except NonRetryableError as nr_exc:
             err_text = str(nr_exc)[:4000]
 
+            # Hold.
             def _hold(conn: Any) -> None:
                 cur = conn.cursor()
                 try:
@@ -822,6 +846,7 @@ class Worker:
         except Exception as retry_exc:
             err_text = str(retry_exc)[:4000]
 
+            # Fail.
             def _fail(conn: Any) -> str:
                 cur = conn.cursor()
                 try:
@@ -876,9 +901,11 @@ class Worker:
 
         return outcome
 
+    # Record housekeeping failed.
     def _record_housekeeping_failed(self, ctx: StepContext, error_message: str) -> None:
         truncated = (error_message or "housekeeping failed")[:4000]
 
+        # Run this database operation inside a retryable transaction.
         def _op(conn: Any) -> None:
             cur = conn.cursor()
             try:
@@ -898,6 +925,7 @@ class Worker:
         except Exception as exc:
             logger.warning("Could not record HOUSEKEEPING_FAILED event: %s", exc)
 
+    # Post success housekeeping.
     def _post_success_housekeeping(self, ctx: StepContext) -> None:
         errors: list[str] = []
         if ctx.local_zip_path is not None and ctx.local_zip_path.exists():
@@ -930,6 +958,7 @@ class Worker:
         if errors:
             raise RuntimeError("; ".join(errors))
 
+    # Scan FTP once and process eligible files until queue empty or MAX_FILES_PER_RUN.
     def run_once(self, *, run_id: int, run_reference: str) -> RunSummary:
         """Scan FTP once and process eligible files until queue empty or MAX_FILES_PER_RUN."""
         set_log_context(run_reference=run_reference, file_id=None, process_id=None)
@@ -945,6 +974,8 @@ class Worker:
                     run_id=run_id,
                     orch_cfg=self.app_cfg.orch,
                     ftp_clock_offset_seconds=self.app_cfg.ftp.clock_offset_seconds,
+                    ftp_scan_max_seconds=self.app_cfg.ftp.scan_max_seconds,
+                    ftp_warn_file_count=self.app_cfg.ftp.warn_file_count,
                 )
 
                 processed = 0
@@ -981,9 +1012,11 @@ class Worker:
             raise
 
 
+# Install SIGTERM and SIGINT handlers for cooperative shutdown.
 def install_signal_handlers(worker: Worker) -> None:
     """Install SIGTERM and SIGINT handlers for cooperative shutdown."""
 
+    # Handle OS shutdown signals (SIGTERM/SIGINT) gracefully.
     def _handle(signum: int, _frame: Any) -> None:
         logger.warning("Received signal %s; requesting graceful shutdown", signum)
         worker.request_shutdown()

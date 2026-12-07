@@ -19,6 +19,7 @@ if str(_PROJECT_ROOT / "src") not in sys.path:
 from onix_automation.config import DummyFtpConfig, load_env  # noqa: E402
 
 
+# Make sample onix xml.
 def _make_sample_onix_xml(book_id: str) -> str:
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -28,6 +29,7 @@ def _make_sample_onix_xml(book_id: str) -> str:
     )
 
 
+# Create valid zip.
 def _create_valid_zip(path: Path, batch: str, nested: bool = False) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         prefix = f"batch_{batch}/" if nested else ""
@@ -42,15 +44,18 @@ def _create_valid_zip(path: Path, batch: str, nested: bool = False) -> None:
         zf.writestr(f"{prefix}ONIX_{batch}.upd", f"UPD|{batch}|DELTA\n")
 
 
+# Create corrupt zip.
 def _create_corrupt_zip(path: Path) -> None:
     path.write_bytes(b"PK\x03\x04CORRUPTED_NOT_A_VALID_ZIP_ARCHIVE_DATA")
 
 
+# Create zip slip.
 def _create_zip_slip(path: Path) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("../evil.txt", "zip-slip payload\n")
 
 
+# Create backslash traversal.
 def _create_backslash_traversal(path: Path) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for raw_name, payload in [
@@ -62,6 +67,7 @@ def _create_backslash_traversal(path: Path) -> None:
             zf.writestr(info, payload)
 
 
+# Create symlink zip.
 def _create_symlink_zip(path: Path) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         info = zipfile.ZipInfo("evil_symlink.xml")
@@ -70,12 +76,14 @@ def _create_symlink_zip(path: Path) -> None:
         zf.writestr(info, "/etc/passwd")
 
 
+# Create duplicate entry zip.
 def _create_duplicate_entry_zip(path: Path) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("dup.xml", _make_sample_onix_xml("DUP-1"))
         zf.writestr("dup.xml", _make_sample_onix_xml("DUP-2"))
 
 
+# Create normalized collision zip.
 def _create_normalized_collision_zip(path: Path) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("a/./b.xml", _make_sample_onix_xml("NORM-DOT-1"))
@@ -86,6 +94,7 @@ def _create_normalized_collision_zip(path: Path) -> None:
         zf.writestr("cafe\u0301.xml", _make_sample_onix_xml("NORM-NFD"))
 
 
+# Create encrypted zip.
 def _create_encrypted_zip(path: Path) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("secret.xml", _make_sample_onix_xml("ENCRYPTED-1"))
@@ -104,6 +113,7 @@ def _create_encrypted_zip(path: Path) -> None:
     path.write_bytes(bytes(data))
 
 
+# Create zip bomb like.
 def _create_zip_bomb_like(path: Path) -> None:
     # 2 MiB of zeros compresses to ~2 KiB -> ratio > 1000:1, > 1 MiB threshold
     payload = b"\x00" * (2 * 1024 * 1024)
@@ -111,10 +121,12 @@ def _create_zip_bomb_like(path: Path) -> None:
         zf.writestr("zeros_bomb.xml", payload)
 
 
+# Set mtime.
 def _set_mtime(path: Path, timestamp: float) -> None:
     os.utime(path, (timestamp, timestamp))
 
 
+# Generate the full suite of Stage 1 dummy test files in target_dir.
 def generate_dummy_files(target_dir: Path, clean: bool = False) -> list[Path]:
     """Generate the full suite of Stage 1 dummy test files in target_dir.
 
@@ -177,6 +189,7 @@ def generate_dummy_files(target_dir: Path, clean: bool = False) -> list[Path]:
     return created
 
 
+# Main command-line entry point for running this tool.
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate dummy ONIX FTP test ZIP files.")
     parser.add_argument(

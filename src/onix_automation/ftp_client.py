@@ -50,6 +50,7 @@ class RemoteFileInfo:
 
     __slots__ = ("name", "remote_path", "size", "modified_at", "time_source")
 
+    # Initialize the object with its configuration and state.
     def __init__(
         self,
         *,
@@ -67,6 +68,7 @@ class RemoteFileInfo:
         )
         self.time_source = time_source
 
+    # Return a readable string representation of this object.
     def __repr__(self) -> str:
         return (
             f"RemoteFileInfo(name={self.name!r}, size={self.size}, "
@@ -74,6 +76,7 @@ class RemoteFileInfo:
         )
 
 
+# Parse an MLSD 'modify' fact (YYYYMMDDHHMMSS[.sss]) as UTC whole seconds.
 def parse_mlsd_modify(modify_str: str) -> datetime:
     """Parse an MLSD 'modify' fact (YYYYMMDDHHMMSS[.sss]) as UTC whole seconds."""
     base = modify_str.strip().split(".", 1)[0]
@@ -83,6 +86,7 @@ def parse_mlsd_modify(modify_str: str) -> datetime:
     return dt.replace(microsecond=0)
 
 
+# Parse an FTP MDTM response ('213 YYYYMMDDHHMMSS[.sss]') as UTC whole seconds.
 def parse_mdtm_response(resp: str) -> datetime:
     """Parse an FTP MDTM response ('213 YYYYMMDDHHMMSS[.sss]') as UTC whole seconds."""
     parts = resp.strip().split()
@@ -91,6 +95,7 @@ def parse_mdtm_response(resp: str) -> datetime:
     return parse_mlsd_modify(parts[1])
 
 
+# Parse a single Unix or DOS LIST line into (name, size, utc_mtime) or None for dirs.
 def parse_list_line(
     line: str,
     list_timezone: str,
@@ -143,18 +148,22 @@ def parse_list_line(
 class FtpClient:
     """Managed FTP / explicit FTPS client."""
 
+    # Initialize the object with its configuration and state.
     def __init__(self, cfg: FtpConfig, *, alert_webhook_url: str | None = None) -> None:
         self.cfg = cfg
         self.alert_webhook_url = alert_webhook_url
         self._ftp: ftplib.FTP | None = None
 
+    # Enter context manager and open the resource.
     def __enter__(self) -> FtpClient:
         self.connect()
         return self
 
+    # Exit context manager and clean up the resource.
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    # Open a connection and authenticate with the server.
     def connect(self) -> None:
         """Connect, authenticate, enable TLS protection if FTPS, and set passive mode."""
         try:
@@ -180,6 +189,7 @@ class FtpClient:
             self.close()
             raise RetryableError(f"FTP connection failed: {exc}") from exc
 
+    # Verify the FTP control connection is alive via NOOP, reconnecting if closed.
     def ensure_connected(self) -> None:
         """Verify the FTP control connection is alive via NOOP, reconnecting if closed."""
         if self._ftp is not None and getattr(self._ftp, "sock", None) is not None:
@@ -192,6 +202,7 @@ class FtpClient:
             self.close()
         self.connect()
 
+    # Close the connection cleanly.
     def close(self) -> None:
         """Close the FTP connection cleanly."""
         if self._ftp is not None:
@@ -202,11 +213,13 @@ class FtpClient:
                     self._ftp.close()
             self._ftp = None
 
+    # Require conn.
     def _require_conn(self) -> ftplib.FTP:
         if self._ftp is None:
             raise RetryableError("FTP client is not connected")
         return self._ftp
 
+    # List files in remote_dir using FTP_TIME_SOURCE policy (mlsd -> mdtm -> list).
     def list_files(self, remote_dir: str | None = None) -> list[RemoteFileInfo]:
         """List files in remote_dir using FTP_TIME_SOURCE policy (mlsd -> mdtm -> list)."""
         ftp = self._require_conn()
@@ -217,28 +230,34 @@ class FtpClient:
             raise RetryableError(f"FTP CWD {target_dir!r} failed: {exc}") from exc
 
         mode = self.cfg.time_source
-        if mode in {"auto", "mlsd"}:
-            try:
-                return self._list_via_mlsd(ftp, target_dir)
-            except ftplib.error_perm as exc:
-                if mode == "mlsd":
-                    raise RetryableError(f"MLSD failed: {exc}") from exc
-                logger.info("MLSD unavailable (%s); falling back to NLST+MDTM", exc)
+        try:
+            if mode in {"auto", "mlsd"}:
+                try:
+                    return self._list_via_mlsd(ftp, target_dir)
+                except ftplib.error_perm as exc:
+                    if mode == "mlsd":
+                        raise RetryableError(f"MLSD failed: {exc}") from exc
+                    logger.info("MLSD unavailable (%s); falling back to NLST+MDTM", exc)
 
-        if mode in {"auto", "mdtm"}:
-            try:
-                return self._list_via_mdtm(ftp, target_dir)
-            except ftplib.error_perm as exc:
-                if mode == "mdtm":
-                    raise RetryableError(f"MDTM failed: {exc}") from exc
-                logger.warning(
-                    "MDTM unavailable (%s); falling back to LIST with FTP_LIST_TIMEZONE=%s",
-                    exc,
-                    self.cfg.list_timezone,
-                )
+            if mode in {"auto", "mdtm"}:
+                try:
+                    return self._list_via_mdtm(ftp, target_dir)
+                except ftplib.error_perm as exc:
+                    if mode == "mdtm":
+                        raise RetryableError(f"MDTM failed: {exc}") from exc
+                    logger.warning(
+                        "MDTM unavailable (%s); falling back to LIST with FTP_LIST_TIMEZONE=%s",
+                        exc,
+                        self.cfg.list_timezone,
+                    )
 
-        return self._list_via_list(ftp, target_dir)
+            return self._list_via_list(ftp, target_dir)
+        except RetryableError:
+            raise
+        except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
+            raise RetryableError(f"FTP listing failed in {target_dir!r}: {exc}") from exc
 
+    # List via mlsd.
     def _list_via_mlsd(self, ftp: ftplib.FTP, target_dir: str) -> list[RemoteFileInfo]:
         results: list[RemoteFileInfo] = []
         for name, facts in ftp.mlsd():
@@ -258,6 +277,7 @@ class FtpClient:
             )
         return results
 
+    # List via mdtm.
     def _list_via_mdtm(self, ftp: ftplib.FTP, target_dir: str) -> list[RemoteFileInfo]:
         names = ftp.nlst()
         ftp.voidcmd("TYPE I")
@@ -320,6 +340,7 @@ class FtpClient:
 
         return results
 
+    # List via list.
     def _list_via_list(self, ftp: ftplib.FTP, target_dir: str) -> list[RemoteFileInfo]:
         if not self.cfg.list_timezone:
             raise ConfigError(
@@ -332,9 +353,16 @@ class FtpClient:
         lines: list[str] = []
         ftp.retrlines("LIST", lines.append)
         results: list[RemoteFileInfo] = []
+        unparsed_lines: list[str] = []
         for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.lower().startswith("total "):
+                continue
             parsed = parse_list_line(line, self.cfg.list_timezone)
             if parsed is None:
+                # Unix directories ('d...') and DOS '<DIR>' legitimately return None
+                if not (stripped.startswith("d") or "<DIR>" in stripped.upper()):
+                    unparsed_lines.append(stripped)
                 continue
             name, size, mtime = parsed
             results.append(
@@ -346,8 +374,14 @@ class FtpClient:
                     time_source="list",
                 )
             )
+        if unparsed_lines and not results:
+            raise RetryableError(
+                f"FTP LIST returned {len(unparsed_lines)} unparseable line(s) in {target_dir!r}: "
+                f"{unparsed_lines[0][:120]!r}"
+            )
         return results
 
+    # Stat via mlst.
     def _stat_via_mlst(self, ftp: ftplib.FTP, remote_path: str) -> RemoteFileInfo | None:
         resp = ftp.sendcmd(f"MLST {remote_path}")
         for line in resp.splitlines():
@@ -374,6 +408,7 @@ class FtpClient:
             )
         return None
 
+    # Re-stat a single remote file using MLST or SIZE+MDTM (or LIST fallback).
     def stat_file(self, remote_path: str) -> RemoteFileInfo | None:
         """Re-stat a single remote file using MLST or SIZE+MDTM (or LIST fallback)."""
         ftp = self._require_conn()
@@ -420,6 +455,7 @@ class FtpClient:
                 return entry
         return None
 
+    # Download remote_path into dest_path in binary mode.
     def download_file(self, remote_path: str, dest_path: Path) -> None:
         """Download remote_path into dest_path in binary mode."""
         ftp = self._require_conn()
@@ -430,6 +466,7 @@ class FtpClient:
         except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
             raise RetryableError(f"FTP download failed for {remote_path!r}: {exc}") from exc
 
+    # Optionally delete or move the remote FTP file after COMPLETED.
     def apply_remote_action(
         self,
         remote_path: str,

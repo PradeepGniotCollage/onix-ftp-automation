@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 logger = logging.getLogger(__name__)
 
 
+# POST a small JSON alert if webhook_url is set. Never raises or logs secrets.
 def send_alert_webhook(
     webhook_url: str | None,
     *,
