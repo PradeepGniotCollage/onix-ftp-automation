@@ -1,0 +1,66 @@
+"""Event recording and structured log context helpers."""
+
+from __future__ import annotations
+
+import contextvars
+import logging
+from typing import Any
+
+_log_run_ref: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "onix_run_reference", default=None
+)
+_log_file_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "onix_file_id", default=None
+)
+_log_process_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "onix_process_id", default=None
+)
+
+
+def set_log_context(
+    *,
+    run_reference: str | None = None,
+    file_id: int | None = None,
+    process_id: int | None = None,
+) -> None:
+    """Bind run_reference, file_id, and process_id to the current execution context."""
+    _log_run_ref.set(run_reference)
+    _log_file_id.set(file_id)
+    _log_process_id.set(process_id)
+
+
+def get_log_context() -> dict[str, Any]:
+    """Return current run_reference, file_id, and process_id context values."""
+    return {
+        "run_reference": _log_run_ref.get(),
+        "file_id": _log_file_id.get(),
+        "process_id": _log_process_id.get(),
+    }
+
+
+class LogContextFilter(logging.Filter):
+    """Injects run_reference, file_id, and process_id onto every LogRecord."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.run_reference = _log_run_ref.get()
+        record.file_id = _log_file_id.get()
+        record.process_id = _log_process_id.get()
+        return True
+
+
+def record_event(
+    cur: Any,
+    *,
+    file_id: int,
+    event_type: str,
+    event_message: str | None = None,
+    process_id: int | None = None,
+    run_id: int | None = None,
+) -> None:
+    """Insert an immutable event row using the database UTC_TIMESTAMP()."""
+    cur.execute(
+        "INSERT INTO file_processing_events "
+        "(file_id, process_id, run_id, event_type, event_message, created_at) "
+        "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP())",
+        (file_id, process_id, run_id, event_type, event_message),
+    )

@@ -1,0 +1,66 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: onix-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_secret}
+      MYSQL_DATABASE: ${DB_NAME:-onix_tracking}
+      MYSQL_USER: ${DB_USER:-onix_app}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-onix_app_password}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+00:00
+    ports:
+      - "${DB_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  ftp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: onix-dummy-ftp
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DUMMY_FTP_HOST: 0.0.0.0
+      DUMMY_FTP_PORT: ${DUMMY_FTP_PORT:-2121}
+      DUMMY_FTP_ROOT: /app/storage/ftp_root
+      DUMMY_FTP_PASSIVE_PORTS: ${DUMMY_FTP_PASSIVE_PORTS:-30000-30009}
+      FTP_REMOTE_DIR: ${FTP_REMOTE_DIR:-/incoming}
+    command: ["python", "scripts/dummy_ftp_server.py"]
+    ports:
+      - "${DUMMY_FTP_PORT:-2121}:${DUMMY_FTP_PORT:-2121}"
+      - "30000-30009:30000-30009"
+    volumes:
+      - ./storage:/app/storage
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: onix-automation-app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      ftp:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      PYTHONPATH: /app/src
+    volumes:
+      - ./storage:/app/storage
+    command: ["python", "-m", "onix_automation.main", "daemon", "--interval", "300"]
+
+volumes:
+  mysql_data:

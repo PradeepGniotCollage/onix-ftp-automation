@@ -1,0 +1,273 @@
+"""Shared item-processing loop for CODE_UPDATER and ONIX_ENGINE steps."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from onix_automation.adapters.base import (
+    ItemContext,
+    ItemResult,
+    compute_idempotency_key,
+    load_adapter,
+)
+from onix_automation.adapters.python_service import _make_business_db_conn_factory
+from onix_automation.errors import LockLostError, NonRetryableError, RetryableError
+from onix_automation.steps import SkipComponentStepOutcome, StepContext
+
+logger = logging.getLogger(__name__)
+
+
+def run_component_step(
+    ctx: StepContext,
+    *,
+    component_name: str,
+    adapter_path: str,
+    accepted_types_order: tuple[str, ...],
+) -> int | None:
+    """Execute CODE_UPDATER or ONIX_ENGINE across matching extracted_file_items."""
+    adapter = load_adapter(
+        adapter_path,
+        name=component_name,
+        accepted_item_types=set(accepted_types_order),
+        item_timeout_seconds=ctx.app_cfg.components.item_timeout_seconds,
+        business_db_cfg=ctx.app_cfg.business_db,
+    )
+    ctx.active_adapters.append(adapter)
+    try:
+        type_placeholders = ", ".join(["%s"] * len(accepted_types_order))
+        type_rank = {t: idx for idx, t in enumerate(accepted_types_order)}
+
+        def _prepare_items(conn: Any) -> list[tuple[int, str, str, str, str, str]]:
+            cur = conn.cursor()
+            try:
+                ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                cur.execute(
+                    f"SELECT item_id, item_name, item_type, storage_path, "
+                    f"item_path_hash, checksum, item_status "
+                    f"FROM extracted_file_items "
+                    f"WHERE file_id = %s AND item_type IN ({type_placeholders})",
+                    (ctx.file_id, *accepted_types_order),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    return []
+
+                if ctx.app_cfg.components.item_level_resume:
+                    cur.execute(
+                        f"UPDATE extracted_file_items "
+                        f"SET item_status = 'EXTRACTED', error_message = NULL "
+                        f"WHERE file_id = %s AND item_type IN ({type_placeholders}) "
+                        f"AND item_status IN ('FAILED', 'PROCESSING')",
+                        (ctx.file_id, *accepted_types_order),
+                    )
+                else:
+                    cur.execute(
+                        f"UPDATE extracted_file_items "
+                        f"SET item_status = 'EXTRACTED', error_message = NULL "
+                        f"WHERE file_id = %s AND item_type IN ({type_placeholders})",
+                        (ctx.file_id, *accepted_types_order),
+                    )
+
+                cur.execute(
+                    f"SELECT item_id, item_name, item_type, storage_path, "
+                    f"item_path_hash, checksum, item_status "
+                    f"FROM extracted_file_items "
+                    f"WHERE file_id = %s AND item_type IN ({type_placeholders})",
+                    (ctx.file_id, *accepted_types_order),
+                )
+                refreshed = cur.fetchall()
+                refreshed.sort(key=lambda r: (type_rank.get(str(r[2]), 999), str(r[1]), int(r[0])))
+                return [
+                    (
+                        int(r[0]),
+                        str(r[1]),
+                        str(r[2]),
+                        str(r[3]),
+                        str(r[4]),
+                        str(r[5] or ""),
+                    )
+                    for r in refreshed
+                    if not (ctx.app_cfg.components.item_level_resume and r[6] == "COMPLETED")
+                ]
+            finally:
+                cur.close()
+
+        # Check total item count first for REQUIRE_ITEMS_PER_COMPONENT
+        def _count_matching(conn: Any) -> int:
+            cur = conn.cursor()
+            try:
+                ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                cur.execute(
+                    f"SELECT COUNT(*) FROM extracted_file_items "
+                    f"WHERE file_id = %s AND item_type IN ({type_placeholders})",
+                    (ctx.file_id, *accepted_types_order),
+                )
+                return int(cur.fetchone()[0])
+            finally:
+                cur.close()
+
+        total_matching = ctx.db.run_with_retry(
+            _count_matching, operation_name=f"{component_name}_count_items"
+        )
+        if total_matching == 0:
+            if ctx.app_cfg.components.require_items_per_component:
+                raise NonRetryableError(
+                    f"{component_name} found 0 matching items for types {accepted_types_order}"
+                )
+            raise SkipComponentStepOutcome("no matching items")
+
+        items_to_run = ctx.db.run_with_retry(
+            _prepare_items, operation_name=f"{component_name}_prepare_items"
+        )
+        extracted_base = ctx.app_cfg.storage.extracted_dir / str(ctx.file_id)
+        source_zip_checksum = ctx.source_zip_checksum or ""
+        b_factory = (
+            _make_business_db_conn_factory(ctx.app_cfg.business_db)
+            if ctx.app_cfg.business_db is not None
+            else None
+        )
+
+        any_failed = False
+        first_error: str | None = None
+        total_records: int | None = None
+
+        for item_id, item_name, item_type, rel_path, path_hash, item_checksum in items_to_run:
+            if ctx.lock_lost_event.is_set():
+                raise LockLostError(f"Lock lost before {component_name} item_id={item_id}")
+
+            def _mark_processing(conn: Any, _iid: int = item_id) -> None:
+                cur = conn.cursor()
+                try:
+                    ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                    cur.execute(
+                        "UPDATE extracted_file_items SET item_status = 'PROCESSING' "
+                        "WHERE item_id = %s",
+                        (_iid,),
+                    )
+                finally:
+                    cur.close()
+
+            ctx.db.run_with_retry(_mark_processing, operation_name="mark_item_processing")
+
+            idem_key = compute_idempotency_key(
+                source_zip_checksum=source_zip_checksum,
+                item_path_hash=path_hash,
+                item_content_checksum=item_checksum,
+                component_name=component_name,
+            )
+            item_ctx = ItemContext(
+                file_id=ctx.file_id,
+                process_id=ctx.process_id,
+                item_id=item_id,
+                item_path=extracted_base / rel_path,
+                item_type=item_type,
+                idempotency_key=idem_key,
+                fencing_token=ctx.fencing_token,
+                business_db_conn_factory=b_factory,
+            )
+            result: ItemResult = adapter.process_item(item_ctx)
+
+            if ctx.lock_lost_event.is_set():
+                raise LockLostError(f"Lock lost during {component_name} item_id={item_id}")
+
+            item_ok = result.status == "SUCCESS" or (
+                result.status == "PARTIAL" and ctx.app_cfg.components.allow_partial
+            )
+            new_item_status = "COMPLETED" if item_ok else "FAILED"
+            item_err = (
+                None
+                if item_ok
+                else (result.error_message or f"{component_name} returned status={result.status}")
+            )
+
+            if result.records_processed is not None:
+                total_records = (total_records or 0) + result.records_processed
+
+            def _record_item_result(
+                conn: Any,
+                _iid: int = item_id,
+                _iname: str = item_name,
+                _status: str = new_item_status,
+                _err: str | None = item_err,
+                _res: ItemResult = result,
+            ) -> None:
+                cur = conn.cursor()
+                try:
+                    ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                    cur.execute(
+                        "UPDATE extracted_file_items "
+                        "SET item_status = %s, error_message = %s "
+                        "WHERE item_id = %s",
+                        (_status, _err, _iid),
+                    )
+                    if _res.counts is None:
+                        logger.warning(
+                            "%s did not report counts for item_id=%s (%s); writing NULL log row",
+                            component_name,
+                            _iid,
+                            _iname,
+                        )
+                        cur.execute(
+                            "INSERT INTO file_update_log "
+                            "(process_id, file_id, step_attempt_id, item_id, component_name, "
+                            "target_table, records_inserted, records_updated, records_skipped, "
+                            "update_status, created_at) "
+                            "VALUES (%s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, "
+                            "%s, UTC_TIMESTAMP())",
+                            (
+                                ctx.process_id,
+                                ctx.file_id,
+                                ctx.step_attempt_id,
+                                _iid,
+                                component_name,
+                                _res.status,
+                            ),
+                        )
+                    elif len(_res.counts) == 0:
+                        logger.info(
+                            "%s reported 0 count entries for item_id=%s (%s)",
+                            component_name,
+                            _iid,
+                            _iname,
+                        )
+                    else:
+                        for cnt in _res.counts:
+                            cur.execute(
+                                "INSERT INTO file_update_log "
+                                "(process_id, file_id, step_attempt_id, item_id, component_name, "
+                                "target_table, records_inserted, records_updated, records_skipped, "
+                                "update_status, created_at) "
+                                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, UTC_TIMESTAMP())",
+                                (
+                                    ctx.process_id,
+                                    ctx.file_id,
+                                    ctx.step_attempt_id,
+                                    _iid,
+                                    component_name,
+                                    cnt.target_table,
+                                    cnt.inserted,
+                                    cnt.updated,
+                                    cnt.skipped,
+                                    _res.status,
+                                ),
+                            )
+                finally:
+                    cur.close()
+
+            ctx.db.run_with_retry(_record_item_result, operation_name="record_item_result")
+
+            if not item_ok:
+                any_failed = True
+                if first_error is None:
+                    first_error = item_err
+                if ctx.app_cfg.components.stop_on_item_failure:
+                    break
+
+        if any_failed:
+            raise RetryableError(first_error or f"{component_name} item failure")
+
+        return total_records
+    finally:
+        if adapter in ctx.active_adapters:
+            ctx.active_adapters.remove(adapter)

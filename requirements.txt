@@ -1,0 +1,8 @@
+mysql-connector-python==9.1.0
+pyftpdlib==2.0.1
+pyOpenSSL==24.3.0
+python-dotenv==1.0.1
+tzdata==2024.2
+pytest==8.3.4
+ruff==0.8.4
+black==24.10.0

@@ -1,0 +1,209 @@
+"""FTP scanner with half-upload stability checks and idempotent MySQL registration."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from onix_automation.config import OrchestratorConfig
+from onix_automation.db import DatabaseManager
+from onix_automation.events import record_event
+from onix_automation.ftp_client import FtpClient, RemoteFileInfo
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    """Summary of a single FTP scan + registration pass."""
+
+    total_zip_seen: int
+    stable_count: int
+    newly_registered: int
+    skipped_unstable: int
+    already_registered: int
+
+
+def compute_dedupe_key(
+    remote_file_path: str,
+    remote_file_name: str,
+    file_size: int,
+    remote_modified_at: datetime | None,
+) -> str:
+    """Compute SHA-256 dedupe_key using whole-second UTC mtime (or '' if None)."""
+    if remote_modified_at is not None:
+        utc_dt = remote_modified_at.astimezone(UTC).replace(microsecond=0)
+        mtime_str = utc_dt.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        mtime_str = ""
+    raw = f"{remote_file_path}|{remote_file_name}|{file_size}|{mtime_str}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def create_automation_run(db: DatabaseManager) -> tuple[int, str]:
+    """Create a new RUNNING row in automation_runs using SQL UTC_TIMESTAMP()."""
+    run_ref = f"RUN-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+
+    def _op(conn: object) -> tuple[int, str]:
+        cur = conn.cursor()  # type: ignore[attr-defined]
+        try:
+            cur.execute(
+                "INSERT INTO automation_runs (run_reference, run_status, started_at) "
+                "VALUES (%s, 'RUNNING', UTC_TIMESTAMP())",
+                (run_ref,),
+            )
+            return int(cur.lastrowid), run_ref
+        finally:
+            cur.close()
+
+    return db.run_with_retry(_op, operation_name="create_automation_run")
+
+
+def _filter_zips(entries: list[RemoteFileInfo]) -> dict[str, RemoteFileInfo]:
+    return {e.remote_path: e for e in entries if e.name.lower().endswith(".zip")}
+
+
+def _is_stable(
+    first: RemoteFileInfo,
+    second: RemoteFileInfo,
+    *,
+    now_utc: datetime,
+    stable_age_seconds: int,
+) -> bool:
+    if first.size != second.size:
+        return False
+    if first.modified_at != second.modified_at:
+        return False
+    if second.modified_at is not None:
+        age = (now_utc - second.modified_at).total_seconds()
+        if age < stable_age_seconds:
+            return False
+    return True
+
+
+def scan_and_register(
+    db: DatabaseManager,
+    ftp_client: FtpClient,
+    *,
+    run_id: int,
+    orch_cfg: OrchestratorConfig,
+) -> ScanResult:
+    """Scan FTP twice for stable ZIP files and register new files idempotently."""
+    first_snapshot = _filter_zips(ftp_client.list_files())
+    if not first_snapshot:
+        return ScanResult(0, 0, 0, 0, 0)
+
+    has_missing_mtime = any(f.modified_at is None for f in first_snapshot.values())
+    wait_seconds = (
+        orch_cfg.stable_check_seconds * 2 if has_missing_mtime else orch_cfg.stable_check_seconds
+    )
+    if wait_seconds > 0:
+        time.sleep(wait_seconds)
+
+    second_snapshot = _filter_zips(ftp_client.list_files())
+    now_utc = datetime.now(UTC)
+
+    stable_files: list[RemoteFileInfo] = []
+    skipped_unstable = 0
+    for path, second_info in second_snapshot.items():
+        first_info = first_snapshot.get(path)
+        if first_info is None:
+            skipped_unstable += 1
+            logger.info("Skipping %s: appeared mid-scan (unstable)", second_info.name)
+            continue
+        if not _is_stable(
+            first_info,
+            second_info,
+            now_utc=now_utc,
+            stable_age_seconds=orch_cfg.stable_age_seconds,
+        ):
+            skipped_unstable += 1
+            logger.info("Skipping %s: size/mtime unstable or too fresh", second_info.name)
+            continue
+        stable_files.append(second_info)
+
+    newly_registered = 0
+    already_registered = 0
+    for info in stable_files:
+        dedupe_key = compute_dedupe_key(
+            info.remote_path,
+            info.name,
+            info.size,
+            info.modified_at,
+        )
+        mtime_sql = (
+            info.modified_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+            if info.modified_at is not None
+            else None
+        )
+
+        def _register_one(
+            conn: object,
+            _info: RemoteFileInfo = info,
+            _dedupe: str = dedupe_key,
+            _mtime: str | None = mtime_sql,
+        ) -> bool:
+            cur = conn.cursor()  # type: ignore[attr-defined]
+            try:
+                cur.execute(
+                    "INSERT IGNORE INTO ftp_file_registry "
+                    "(run_id, remote_file_name, remote_file_path, file_size, "
+                    "remote_modified_at, discovered_at, file_status, dedupe_key) "
+                    "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(), 'QUEUED', %s)",
+                    (
+                        run_id,
+                        _info.name,
+                        _info.remote_path,
+                        _info.size,
+                        _mtime,
+                        _dedupe,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    return False
+
+                file_id = int(cur.lastrowid)
+                cur.execute(
+                    "INSERT INTO process_manager "
+                    "(file_id, process_status, retry_count, max_retries) "
+                    "VALUES (%s, 'QUEUED', 0, %s)",
+                    (file_id, orch_cfg.max_retries),
+                )
+                process_id = int(cur.lastrowid)
+
+                record_event(
+                    cur,
+                    file_id=file_id,
+                    run_id=run_id,
+                    event_type="DISCOVERED",
+                    event_message=f"Discovered {_info.remote_path} ({_info.size} bytes)",
+                )
+                record_event(
+                    cur,
+                    file_id=file_id,
+                    process_id=process_id,
+                    run_id=run_id,
+                    event_type="QUEUED",
+                    event_message="Queued for processing",
+                )
+                return True
+            finally:
+                cur.close()
+
+        inserted = db.run_with_retry(_register_one, operation_name="register_ftp_file")
+        if inserted:
+            newly_registered += 1
+        else:
+            already_registered += 1
+
+    return ScanResult(
+        total_zip_seen=len(second_snapshot),
+        stable_count=len(stable_files),
+        newly_registered=newly_registered,
+        skipped_unstable=skipped_unstable,
+        already_registered=already_registered,
+    )

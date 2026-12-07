@@ -1,0 +1,28 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src
+
+WORKDIR /app
+
+RUN groupadd --gid 10001 onix && \
+    useradd --uid 10001 --gid onix --create-home --shell /bin/bash onix
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY pyproject.toml .
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+COPY db/ ./db/
+
+RUN mkdir -p /app/storage/downloads /app/storage/extracted /app/storage/archive /app/storage/logs && \
+    chown -R onix:onix /app
+
+USER onix
+
+HEALTHCHECK --interval=60s --timeout=10s --start-period=15s --retries=3 \
+    CMD ["python", "-m", "onix_automation.main", "healthcheck"]
+
+CMD ["python", "-m", "onix_automation.main", "daemon", "--interval", "300"]
