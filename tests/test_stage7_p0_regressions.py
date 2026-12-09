@@ -18,7 +18,6 @@ from unittest.mock import patch
 import pytest
 from pyftpdlib.handlers import FTPHandler
 from scripts.dummy_ftp_server import build_ftp_server
-from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 from onix_automation.config import (
     ComponentConfig,
@@ -32,6 +31,7 @@ from onix_automation.ftp_client import FtpClient
 from onix_automation.main import main as cli_main
 from onix_automation.scanner import create_automation_run
 from onix_automation.worker import Worker
+from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 
 def _free_port() -> int:
@@ -186,9 +186,7 @@ def test_p0_1_real_onix_sizes_and_single_component_routing(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT fr.remote_file_name, pm.process_status, pm.retry_count "
-                "FROM ftp_file_registry fr JOIN process_manager pm ON pm.file_id = fr.file_id "
-                "ORDER BY fr.file_id ASC"
+                "SELECT file_name, status, retries " "FROM ftp_files " "ORDER BY file_id ASC"
             )
             rows = cur.fetchall()
             assert len(rows) == 2
@@ -470,8 +468,8 @@ def test_p0_3_automation_runs_never_left_running_on_failure_or_crash(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT run_status, completed_at, error_message "
-                "FROM automation_runs ORDER BY run_id DESC LIMIT 1"
+                "SELECT status, completed_at, error_msg "
+                "FROM scan_runs ORDER BY run_id DESC LIMIT 1"
             )
             status, completed_at, err_msg = cur.fetchone()
             assert status == "FAILED"
@@ -480,7 +478,7 @@ def test_p0_3_automation_runs_never_left_running_on_failure_or_crash(
 
             # 2. Simulate an old orphaned RUNNING run (e.g. kill -9)
             cur.execute(
-                "INSERT INTO automation_runs (run_reference, run_status, started_at) "
+                "INSERT INTO scan_runs (run_ref, status, started_at) "
                 "VALUES ('RUN-ORPHAN-CRASH', 'RUNNING', "
                 "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 60 MINUTE))"
             )
@@ -497,8 +495,8 @@ def test_p0_3_automation_runs_never_left_running_on_failure_or_crash(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT run_status, completed_at, error_message "
-                "FROM automation_runs WHERE run_reference = 'RUN-ORPHAN-CRASH'"
+                "SELECT status, completed_at, error_msg "
+                "FROM scan_runs WHERE run_ref = 'RUN-ORPHAN-CRASH'"
             )
             st, comp, msg = cur.fetchone()
             assert st == "FAILED"
@@ -512,10 +510,10 @@ def test_p0_3_automation_runs_never_left_running_on_failure_or_crash(
 def _print_run_status_counts(db: DatabaseManager, label: str) -> dict[str, int]:
     with db.connection() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT run_status, COUNT(*) FROM automation_runs GROUP BY 1")
+        cur.execute("SELECT status, COUNT(*) FROM scan_runs GROUP BY 1")
         counts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
         cur.close()
-    print(f"[{label}] automation_runs status counts: {counts}")
+    print(f"[{label}] scan_runs status counts: {counts}")
     return counts
 
 
@@ -630,7 +628,7 @@ def test_p0_3_hard_kill_then_restart_cleans_orphan_running(tmp_path: Path) -> No
             while time.monotonic() < deadline:
                 with db.connection() as conn:
                     cur = conn.cursor()
-                    cur.execute("SELECT COUNT(*) FROM automation_runs WHERE run_status = 'RUNNING'")
+                    cur.execute("SELECT COUNT(*) FROM scan_runs WHERE status = 'RUNNING'")
                     cnt = int(cur.fetchone()[0])
                     cur.close()
                 if cnt >= 1:
@@ -644,8 +642,7 @@ def test_p0_3_hard_kill_then_restart_cleans_orphan_running(tmp_path: Path) -> No
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE automation_runs "
-                "SET started_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE)"
+                "UPDATE scan_runs " "SET started_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE)"
             )
             conn.commit()
             cur.close()
@@ -679,18 +676,14 @@ def test_p0_3_two_concurrent_daemons_live_lock_not_marked_failed(tmp_path: Path)
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, "
-                "discovered_at, file_status, dedupe_key) "
-                "VALUES (%s, 'long.zip', '/incoming/long.zip', 100, UTC_TIMESTAMP(), 'QUEUED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, "
+                "found_at, file_status, status, retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'long.zip', '/incoming/long.zip', 100, UTC_TIMESTAMP(), "
+                "'QUEUED', 'QUEUED', 0, 3, %s)",
                 (run1_id, "a" * 64),
             )
             fid = int(cur.lastrowid)
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (fid,),
-            )
             conn.commit()
             cur.close()
 
@@ -700,7 +693,7 @@ def test_p0_3_two_concurrent_daemons_live_lock_not_marked_failed(tmp_path: Path)
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE automation_runs "
+                "UPDATE scan_runs "
                 "SET started_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE) "
                 "WHERE run_id = %s",
                 (run1_id,),
@@ -724,7 +717,7 @@ def test_p0_3_two_concurrent_daemons_live_lock_not_marked_failed(tmp_path: Path)
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT run_status FROM automation_runs WHERE run_id = %s", (run1_id,))
+            cur.execute("SELECT status FROM scan_runs WHERE run_id = %s", (run1_id,))
             assert cur.fetchone()[0] == "RUNNING"
             cur.close()
     finally:
@@ -791,12 +784,12 @@ def test_p0_4_housekeeping_failure_does_not_crash_run_or_block_next_file(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM process_manager WHERE process_status = 'COMPLETED'")
+            cur.execute("SELECT COUNT(*) FROM ftp_files WHERE status = 'COMPLETED'")
             assert int(cur.fetchone()[0]) == 5
 
             cur.execute(
-                "SELECT COUNT(*) FROM file_processing_events "
-                "WHERE event_type = 'HOUSEKEEPING_FAILED'"
+                "SELECT COUNT(*) FROM file_history "
+                "WHERE kind = 'EVENT' AND name = 'HOUSEKEEPING_FAILED'"
             )
             assert int(cur.fetchone()[0]) == 5
             cur.close()

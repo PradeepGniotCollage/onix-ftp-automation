@@ -8,6 +8,7 @@ import shutil
 import signal
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,7 @@ from mysql.connector import Error as MySQLError
 from onix_automation.alerts import send_alert_webhook
 from onix_automation.config import AppConfig
 from onix_automation.db import DatabaseManager
-from onix_automation.errors import LockLostError, NonRetryableError
+from onix_automation.errors import LockLostError, NonRetryableError, RetryableError
 from onix_automation.events import get_log_context, record_event, set_log_context
 from onix_automation.ftp_client import FtpClient
 from onix_automation.lock import (
@@ -39,6 +40,7 @@ from onix_automation.steps.code_updater import run_code_updater
 from onix_automation.steps.download import run_download
 from onix_automation.steps.extract import run_extract
 from onix_automation.steps.onix_engine import run_onix_engine
+from onix_automation.steps.onix_validate import identify_and_validate_onix_zip
 from onix_automation.steps.verify import run_verify
 from onix_automation.steps.zip_validate import run_zip_validate
 
@@ -81,47 +83,47 @@ def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT run_reference FROM automation_runs WHERE run_id = %s",
+                "SELECT run_ref FROM scan_runs WHERE run_id = %s",
                 (run_id,),
             )
             row = cur.fetchone()
             run_ref = str(row[0]) if row else f"RUN-{run_id}"
 
             cur.execute(
-                "SELECT COUNT(DISTINCT file_id) FROM file_processing_events "
-                "WHERE run_id = %s AND event_type = 'DISCOVERED'",
+                "SELECT COUNT(DISTINCT file_id) FROM file_history "
+                "WHERE run_id = %s AND kind = 'EVENT' AND name = 'DISCOVERED'",
                 (run_id,),
             )
             files_discovered = int(cur.fetchone()[0])
 
             cur.execute(
-                "SELECT COUNT(DISTINCT file_id) FROM file_processing_events "
-                "WHERE run_id = %s AND event_type = 'QUEUED'",
+                "SELECT COUNT(DISTINCT file_id) FROM file_history "
+                "WHERE run_id = %s AND kind = 'EVENT' AND name = 'QUEUED'",
                 (run_id,),
             )
             files_queued = int(cur.fetchone()[0])
 
             cur.execute(
-                "SELECT COUNT(DISTINCT process_id) FROM file_processing_events "
-                "WHERE run_id = %s AND process_id IS NOT NULL "
-                "AND event_type = 'COMPLETED' "
-                "AND process_id NOT IN ("
-                "  SELECT DISTINCT process_id FROM file_processing_events "
-                "  WHERE run_id = %s AND process_id IS NOT NULL "
-                "  AND event_type IN ('DUPLICATE_SKIPPED', 'SUPERSEDED')"
+                "SELECT COUNT(DISTINCT file_id) FROM file_history "
+                "WHERE run_id = %s AND kind = 'EVENT' "
+                "AND name = 'COMPLETED' "
+                "AND file_id NOT IN ("
+                "  SELECT DISTINCT file_id FROM file_history "
+                "  WHERE run_id = %s AND kind = 'EVENT' "
+                "  AND name IN ('DUPLICATE_SKIPPED', 'SUPERSEDED')"
                 ")",
                 (run_id, run_id),
             )
             files_completed = int(cur.fetchone()[0])
 
             cur.execute(
-                "SELECT COUNT(DISTINCT process_id) FROM file_processing_events "
-                "WHERE run_id = %s AND process_id IS NOT NULL "
-                "AND event_type IN ('RETRY_SCHEDULED', 'MOVED_TO_HOLD', 'WORKER_LOST') "
-                "AND process_id NOT IN ("
-                "  SELECT DISTINCT process_id FROM file_processing_events "
-                "  WHERE run_id = %s AND process_id IS NOT NULL "
-                "  AND event_type IN ('COMPLETED', 'DUPLICATE_SKIPPED', 'SUPERSEDED')"
+                "SELECT COUNT(DISTINCT file_id) FROM file_history "
+                "WHERE run_id = %s AND kind = 'EVENT' "
+                "AND name IN ('RETRY_SCHEDULED', 'MOVED_TO_HOLD', 'WORKER_LOST') "
+                "AND file_id NOT IN ("
+                "  SELECT DISTINCT file_id FROM file_history "
+                "  WHERE run_id = %s AND kind = 'EVENT' "
+                "  AND name IN ('COMPLETED', 'DUPLICATE_SKIPPED', 'SUPERSEDED')"
                 ")",
                 (run_id, run_id),
             )
@@ -135,10 +137,10 @@ def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
                 run_status = "PARTIAL"
 
             cur.execute(
-                "UPDATE automation_runs "
-                "SET run_status = %s, completed_at = UTC_TIMESTAMP(), "
-                "files_discovered = %s, files_queued = %s, "
-                "files_completed = %s, files_failed = %s "
+                "UPDATE scan_runs "
+                "SET status = %s, completed_at = UTC_TIMESTAMP(), "
+                "discovered = %s, queued = %s, "
+                "completed = %s, failed = %s "
                 "WHERE run_id = %s",
                 (
                     run_status,
@@ -179,9 +181,9 @@ def finalize_failed_run(db: DatabaseManager, run_id: int, error_message: str) ->
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE automation_runs "
-                "SET run_status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
-                "error_message = %s "
+                "UPDATE scan_runs "
+                "SET status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
+                "error_msg = %s "
                 "WHERE run_id = %s",
                 (truncated, run_id),
             )
@@ -201,18 +203,19 @@ def cleanup_orphaned_runs(db: DatabaseManager, *, lease_timeout_seconds: int) ->
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE automation_runs ar "
-                "SET ar.run_status = 'FAILED', "
-                "ar.completed_at = UTC_TIMESTAMP(), "
-                "ar.error_message = 'orphaned by crash/restart' "
-                "WHERE ar.run_status = 'RUNNING' "
-                "AND ar.started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) "
+                "UPDATE scan_runs sr "
+                "SET sr.status = 'FAILED', "
+                "sr.completed_at = UTC_TIMESTAMP(), "
+                "sr.error_msg = 'orphaned by crash/restart' "
+                "WHERE sr.status = 'RUNNING' "
+                "AND sr.started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) "
                 "AND NOT EXISTS ("
-                "  SELECT 1 FROM automation_lock al "
-                "  JOIN file_processing_events fpe ON fpe.process_id = al.process_id "
+                "  SELECT 1 FROM app_locks al "
+                "  JOIN file_history fh ON fh.file_id = al.file_id "
                 "  WHERE al.lock_name = 'ONIX_GLOBAL_LOCK' "
-                "    AND al.lock_status = 'LOCKED' "
-                "    AND fpe.run_id = ar.run_id "
+                "    AND al.status = 'LOCKED' "
+                "    AND fh.kind = 'EVENT' "
+                "    AND fh.run_id = sr.run_id "
                 "    AND COALESCE(al.heartbeat_at, al.locked_at) >= "
                 "        DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)"
                 ")",
@@ -242,26 +245,25 @@ def _create_serialized_attempt(
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "SELECT process_status FROM process_manager "
-                        "WHERE process_id = %s FOR UPDATE",
+                        "SELECT status FROM ftp_files " "WHERE file_id = %s FOR UPDATE",
                         (ctx.process_id,),
                     )
                     cur.fetchone()
                     cur.execute(
-                        "SELECT COALESCE(MAX(attempt_number), 0) + 1 "
-                        "FROM process_step_attempts "
-                        "WHERE process_id = %s AND step_name = %s",
+                        "SELECT COALESCE(MAX(attempt_no), 0) + 1 "
+                        "FROM file_history "
+                        "WHERE file_id = %s AND kind = 'STEP' AND name = %s",
                         (ctx.process_id, step_name),
                     )
                     next_num = int(cur.fetchone()[0])
                     cur.execute(
-                        "INSERT INTO process_step_attempts "
-                        "(process_id, run_id, step_name, attempt_number, step_status, "
+                        "INSERT INTO file_history "
+                        "(file_id, run_id, kind, name, attempt_no, status, "
                         "started_at, completed_at) "
-                        "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
+                        "VALUES (%s, %s, 'STEP', %s, %s, %s, UTC_TIMESTAMP(), "
                         "IF(%s = 'SKIPPED', UTC_TIMESTAMP(), NULL))",
                         (
-                            ctx.process_id,
+                            ctx.file_id,
                             ctx.run_id,
                             step_name,
                             next_num,
@@ -271,8 +273,8 @@ def _create_serialized_attempt(
                     )
                     attempt_id = int(cur.lastrowid)
                     cur.execute(
-                        "UPDATE process_manager SET current_step = %s WHERE process_id = %s",
-                        (step_name, ctx.process_id),
+                        "UPDATE ftp_files SET step = %s WHERE file_id = %s",
+                        (step_name, ctx.file_id),
                     )
                     event_type = "STEP_SKIPPED" if initial_status == "SKIPPED" else "STEP_STARTED"
                     record_event(
@@ -324,10 +326,10 @@ def _finish_attempt(
         try:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             cur.execute(
-                "UPDATE process_step_attempts "
-                "SET step_status = %s, completed_at = UTC_TIMESTAMP(), "
-                "duration_seconds = %s, records_processed = %s, error_message = %s "
-                "WHERE step_attempt_id = %s",
+                "UPDATE file_history "
+                "SET status = %s, completed_at = UTC_TIMESTAMP(), "
+                "duration_sec = %s, records = %s, message = %s "
+                "WHERE history_id = %s",
                 (
                     step_status,
                     duration_seconds,
@@ -350,18 +352,107 @@ def _finish_attempt(
     ctx.db.run_with_retry(_op, operation_name=f"finish_attempt_{step_name}")
 
 
+# Locate an already-archived ZIP in archive_dir and verify its identity via checksum/size.
+def _find_verified_archive_zip(ctx: StepContext) -> Path | None:
+    """Return verified archived ZIP path if present in archive_dir and matching metadata."""
+    archive_dir = ctx.app_cfg.storage.archive_dir
+    if not archive_dir.is_dir():
+        return None
+
+    expected_sha = ctx.existing_checksum
+    artifact_paths: list[Path] = []
+
+    def _load_artifact_meta(conn: Any) -> tuple[str | None, list[str]]:
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "SELECT path, checksum FROM file_items "
+                "WHERE file_id = %s AND kind = 'SOURCE_ZIP' "
+                "ORDER BY item_id DESC",
+                (ctx.file_id,),
+            )
+            paths: list[str] = []
+            art_sha: str | None = None
+            for sp, cs in cur.fetchall():
+                if sp:
+                    paths.append(str(sp))
+                if cs and art_sha is None:
+                    art_sha = str(cs)
+            return art_sha, paths
+        finally:
+            cur.close()
+
+    try:
+        art_sha, raw_paths = ctx.db.run_with_retry(
+            _load_artifact_meta, operation_name="load_source_zip_artifact"
+        )
+        if expected_sha is None and art_sha is not None:
+            expected_sha = art_sha
+        archive_resolved = archive_dir.resolve()
+        for rp in raw_paths:
+            p = Path(rp)
+            if p.parent.resolve() == archive_resolved:
+                artifact_paths.append(p)
+    except Exception as exc:
+        logger.debug("Could not query SOURCE_ZIP artifact for file_id=%s: %s", ctx.file_id, exc)
+
+    zip_name = f"{ctx.file_id}_{ctx.remote_file_name}"
+    stem = Path(zip_name).stem
+    suffix = Path(zip_name).suffix
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for p in [*artifact_paths, *sorted(archive_dir.glob(f"{stem}*{suffix}"))]:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            candidates.append(p)
+
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        if expected_sha is not None:
+            actual_sha = sha256_file(cand)
+            if actual_sha == expected_sha:
+                return cand
+            logger.warning(
+                "Archived ZIP checksum mismatch for file_id=%s at %s "
+                "(expected=%s, actual=%s); ignoring",
+                ctx.file_id,
+                cand,
+                expected_sha,
+                actual_sha,
+            )
+        elif cand.stat().st_size == ctx.expected_file_size:
+            return cand
+    return None
+
+
 # Check if local ZIP or extracted files are missing on disk, requiring full restart.
 def _needs_full_restart_from_download(ctx: StepContext, succeeded_steps: set[str]) -> bool:
     """Check if local ZIP or extracted files are missing on disk, requiring full restart."""
     if "DOWNLOAD" in succeeded_steps:
         zip_path = ctx.app_cfg.storage.download_dir / f"{ctx.file_id}_{ctx.remote_file_name}"
-        if not zip_path.exists():
+        if zip_path.exists():
+            ctx.local_zip_path = zip_path
+            if ctx.existing_checksum:
+                ctx.source_zip_checksum = ctx.existing_checksum
+            else:
+                ctx.source_zip_checksum = sha256_file(zip_path)
+        elif ctx.app_cfg.ops.require_archive_before_complete and "VERIFY" in succeeded_steps:
+            archived = _find_verified_archive_zip(ctx)
+            if archived is not None:
+                ctx.local_zip_path = archived
+                ctx.source_zip_checksum = ctx.existing_checksum or sha256_file(archived)
+                logger.info(
+                    "Verified archived ZIP at %s with VERIFY=SUCCESS for file_id=%s; "
+                    "resuming directly from completion",
+                    archived,
+                    ctx.file_id,
+                )
+                return False
             return True
-        ctx.local_zip_path = zip_path
-        if ctx.existing_checksum:
-            ctx.source_zip_checksum = ctx.existing_checksum
         else:
-            ctx.source_zip_checksum = sha256_file(zip_path)
+            return True
 
     if "EXTRACT" in succeeded_steps:
         extracted_dir = ctx.app_cfg.storage.extracted_dir / str(ctx.file_id)
@@ -373,7 +464,8 @@ def _needs_full_restart_from_download(ctx: StepContext, succeeded_steps: set[str
             cur = conn.cursor()
             try:
                 cur.execute(
-                    "SELECT storage_path FROM extracted_file_items WHERE file_id = %s",
+                    "SELECT path FROM file_items "
+                    "WHERE file_id = %s AND kind IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER')",
                     (ctx.file_id,),
                 )
                 return [str(r[0]) for r in cur.fetchall()]
@@ -402,13 +494,11 @@ def _register_log_artifact(ctx: StepContext, log_path: Path) -> None:
         cur = conn.cursor()
         try:
             cur.execute(
-                "INSERT INTO file_artifacts "
-                "(file_id, process_id, artifact_type, artifact_name, "
-                "storage_path, file_size, checksum, created_at) "
-                "VALUES (%s, %s, 'LOG', %s, %s, %s, %s, UTC_TIMESTAMP())",
+                "INSERT INTO file_items "
+                "(file_id, kind, name, path, size, checksum, status, created_at) "
+                "VALUES (%s, 'LOG', %s, %s, %s, %s, 'COMPLETED', UTC_TIMESTAMP())",
                 (
                     ctx.file_id,
-                    ctx.process_id,
                     log_path.name,
                     str(log_path),
                     size,
@@ -434,10 +524,10 @@ def _write_completion_report(ctx: StepContext) -> None:
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT step_name, attempt_number, step_status, duration_seconds, "
-                "records_processed FROM process_step_attempts "
-                "WHERE process_id = %s ORDER BY step_attempt_id ASC",
-                (ctx.process_id,),
+                "SELECT name, attempt_no, status, duration_sec, "
+                "records FROM file_history "
+                "WHERE file_id = %s AND kind = 'STEP' ORDER BY history_id ASC",
+                (ctx.file_id,),
             )
             steps = [
                 {
@@ -450,8 +540,9 @@ def _write_completion_report(ctx: StepContext) -> None:
                 for r in cur.fetchall()
             ]
             cur.execute(
-                "SELECT item_name, item_type, item_status FROM extracted_file_items "
-                "WHERE file_id = %s ORDER BY item_id ASC",
+                "SELECT name, kind, status FROM file_items "
+                "WHERE file_id = %s AND kind IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
+                "ORDER BY item_id ASC",
                 (ctx.file_id,),
             )
             items = [{"name": r[0], "type": r[1], "status": r[2]} for r in cur.fetchall()]
@@ -476,13 +567,11 @@ def _write_completion_report(ctx: StepContext) -> None:
         try:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             cur.execute(
-                "INSERT INTO file_artifacts "
-                "(file_id, process_id, artifact_type, artifact_name, "
-                "storage_path, file_size, checksum, created_at) "
-                "VALUES (%s, %s, 'REPORT', %s, %s, %s, %s, UTC_TIMESTAMP())",
+                "INSERT INTO file_items "
+                "(file_id, kind, name, path, size, checksum, status, created_at) "
+                "VALUES (%s, 'REPORT', %s, %s, %s, %s, 'COMPLETED', UTC_TIMESTAMP())",
                 (
                     ctx.file_id,
-                    ctx.process_id,
                     report_path.name,
                     str(report_path),
                     size,
@@ -590,9 +679,9 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "SELECT DISTINCT step_name FROM process_step_attempts "
-                        "WHERE process_id = %s AND step_status = 'SUCCESS'",
-                        (ctx.process_id,),
+                        "SELECT DISTINCT name FROM file_history "
+                        "WHERE file_id = %s AND kind = 'STEP' AND status = 'SUCCESS'",
+                        (ctx.file_id,),
                     )
                     return {str(r[0]) for r in cur.fetchall()}
                 finally:
@@ -680,20 +769,74 @@ class Worker:
                     current_attempt_id = None
                     raise
 
+                if (
+                    step_name == "ZIP_VALIDATE"
+                    and self.app_cfg.components.validate_add_upd_xml
+                    and ctx.local_zip_path is not None
+                ):
+                    onix_rep = identify_and_validate_onix_zip(
+                        ctx.local_zip_path,
+                        max_uncompressed_bytes=self.app_cfg.zip_val.max_uncompressed_bytes,
+                    )
+                    summary_msg = ", ".join(
+                        f"{f.archive_path}(v{f.onix_version},products={f.product_count})"
+                        for f in onix_rep.files
+                    )
+
+                    def _rec_onix(conn: Any, _msg: str = summary_msg) -> None:
+                        cur = conn.cursor()
+                        try:
+                            ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                            record_event(
+                                cur,
+                                file_id=ctx.file_id,
+                                process_id=ctx.process_id,
+                                run_id=ctx.run_id,
+                                event_type="STEP_SUCCESS",
+                                event_message=f"ONIX_VALIDATE: {_msg}"[:4000],
+                            )
+                        finally:
+                            cur.close()
+
+                    self.db.run_with_retry(_rec_onix, operation_name="record_onix_validated")
+
             # Write and register REPORT under fencing BEFORE releasing the lock
             _write_completion_report(ctx)
 
-            # All 6 steps succeeded -> mark COMPLETED and release lock in ONE transaction
+            archived_path: Path | None = None
+            if self.app_cfg.ops.require_archive_before_complete:
+                archived_path = self._archive_local_zip(ctx)
+
+            # All 6 steps (+ archival when required) succeeded -> mark COMPLETED and release lock
             def _complete(conn: Any) -> None:
                 cur = conn.cursor()
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                    if archived_path is not None:
+                        cur.execute(
+                            "UPDATE file_items SET path = %s "
+                            "WHERE file_id = %s AND kind = 'SOURCE_ZIP'",
+                            (str(archived_path), ctx.file_id),
+                        )
+                        if cur.rowcount == 0:
+                            cur.execute(
+                                "INSERT INTO file_items "
+                                "(file_id, kind, name, path, size, checksum, status) "
+                                "VALUES (%s, 'SOURCE_ZIP', %s, %s, %s, %s, 'COMPLETED')",
+                                (
+                                    ctx.file_id,
+                                    archived_path.name,
+                                    str(archived_path),
+                                    archived_path.stat().st_size,
+                                    ctx.source_zip_checksum,
+                                ),
+                            )
                     cur.execute(
-                        "UPDATE process_manager "
-                        "SET process_status = 'COMPLETED', completed_at = UTC_TIMESTAMP(), "
-                        "last_heartbeat_at = NULL, error_message = NULL "
-                        "WHERE process_id = %s",
-                        (ctx.process_id,),
+                        "UPDATE ftp_files "
+                        "SET status = 'COMPLETED', completed_at = UTC_TIMESTAMP(), "
+                        "heartbeat_at = NULL, error_msg = NULL "
+                        "WHERE file_id = %s",
+                        (ctx.file_id,),
                     )
                     record_event(
                         cur,
@@ -707,11 +850,12 @@ class Worker:
                 finally:
                     cur.close()
 
+            hb.request_stop()
             self.db.run_with_retry(_complete, operation_name="mark_completed")
             finalized = True
             outcome = "COMPLETED"
             try:
-                self._post_success_housekeeping(ctx)
+                self._post_success_housekeeping(ctx, already_archived=archived_path is not None)
             except Exception as hk_exc:
                 logger.warning(
                     "Post-success housekeeping failed for file_id=%s: %s",
@@ -731,15 +875,11 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "UPDATE process_manager "
-                        "SET process_status = 'SKIPPED', completed_at = UTC_TIMESTAMP(), "
-                        "last_heartbeat_at = NULL, error_message = %s "
-                        "WHERE process_id = %s",
-                        (skip_reason, ctx.process_id),
-                    )
-                    cur.execute(
-                        "UPDATE ftp_file_registry SET file_status = %s WHERE file_id = %s",
-                        (skip_registry_status, ctx.file_id),
+                        "UPDATE ftp_files "
+                        "SET status = 'SKIPPED', completed_at = UTC_TIMESTAMP(), "
+                        "heartbeat_at = NULL, error_msg = %s, file_status = %s "
+                        "WHERE file_id = %s",
+                        (skip_reason, skip_registry_status, ctx.file_id),
                     )
                     record_event(
                         cur,
@@ -753,6 +893,7 @@ class Worker:
                 finally:
                     cur.close()
 
+            hb.request_stop()
             self.db.run_with_retry(_skip, operation_name="mark_skipped")
             finalized = True
             outcome = "SKIPPED"
@@ -766,17 +907,18 @@ class Worker:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     if current_attempt_id is not None:
                         cur.execute(
-                            "UPDATE process_step_attempts "
-                            "SET step_status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
-                            "error_message = 'interrupted' "
-                            "WHERE step_attempt_id = %s",
+                            "UPDATE file_history "
+                            "SET status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
+                            "message = 'interrupted' "
+                            "WHERE history_id = %s",
                             (current_attempt_id,),
                         )
                     cur.execute(
-                        "UPDATE extracted_file_items "
-                        "SET item_status = 'EXTRACTED' "
-                        "WHERE process_id = %s AND item_status = 'PROCESSING'",
-                        (ctx.process_id,),
+                        "UPDATE file_items "
+                        "SET status = 'EXTRACTED' "
+                        "WHERE file_id = %s AND kind IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
+                        "AND status = 'PROCESSING'",
+                        (ctx.file_id,),
                     )
                     apply_process_failure_in_tx(
                         cur,
@@ -793,6 +935,7 @@ class Worker:
                 finally:
                     cur.close()
 
+            hb.request_stop()
             self.db.run_with_retry(_interrupt, operation_name="mark_interrupted")
             finalized = True
             outcome = "INTERRUPTED"
@@ -810,15 +953,11 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "UPDATE process_manager "
-                        "SET process_status = 'HOLD', next_retry_at = NULL, "
-                        "error_message = %s, last_heartbeat_at = NULL "
-                        "WHERE process_id = %s",
-                        (err_text, ctx.process_id),
-                    )
-                    cur.execute(
-                        "UPDATE ftp_file_registry SET file_status = 'FAILED' WHERE file_id = %s",
-                        (ctx.file_id,),
+                        "UPDATE ftp_files "
+                        "SET status = 'HOLD', retry_at = NULL, "
+                        "error_msg = %s, heartbeat_at = NULL, file_status = 'FAILED' "
+                        "WHERE file_id = %s",
+                        (err_text, ctx.file_id),
                     )
                     record_event(
                         cur,
@@ -832,6 +971,7 @@ class Worker:
                 finally:
                     cur.close()
 
+            hb.request_stop()
             self.db.run_with_retry(_hold, operation_name="mark_hold")
             finalized = True
             send_alert_webhook(
@@ -865,6 +1005,7 @@ class Worker:
                 finally:
                     cur.close()
 
+            hb.request_stop()
             outcome = self.db.run_with_retry(_fail, operation_name="mark_retry_or_hold")
             finalized = True
             if outcome == "HOLD":
@@ -890,11 +1031,25 @@ class Worker:
             # success, failure, and HOLD; lock may already be released).
             _register_log_artifact(ctx, proc_log_path)
 
-            # Defensive finally lock release (if still owner and not already finalized)
+            # Defensive finally failure-mark + lock release if finalization failed
             if not finalized and outcome != "LOCK_LOST":
                 try:
                     with self.db.connection() as conn:
-                        self.lock_manager.release_lock(conn, ctx.fencing_token)
+                        cur = conn.cursor()
+                        try:
+                            self.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                            apply_process_failure_in_tx(
+                                cur,
+                                process_id=ctx.process_id,
+                                file_id=ctx.file_id,
+                                run_id=ctx.run_id,
+                                error_message="Worker finalization failed unexpectedly",
+                                backoff_base=self.app_cfg.orch.backoff_base,
+                                backoff_cap=self.app_cfg.orch.backoff_cap,
+                            )
+                            self.lock_manager.release_lock(conn, ctx.fencing_token)
+                        finally:
+                            cur.close()
                         conn.commit()
                 except Exception:
                     pass
@@ -925,14 +1080,38 @@ class Worker:
         except Exception as exc:
             logger.warning("Could not record HOUSEKEEPING_FAILED event: %s", exc)
 
+    # Archive local ZIP collision-safely and verify destination exists.
+    def _archive_local_zip(self, ctx: StepContext) -> Path | None:
+        if ctx.local_zip_path is None:
+            return None
+        archive_dir = self.app_cfg.storage.archive_dir
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        src = ctx.local_zip_path
+        if src.parent.resolve() == archive_dir.resolve() and src.is_file():
+            return src
+        if not src.exists():
+            verified_archived = _find_verified_archive_zip(ctx)
+            if verified_archived is not None:
+                ctx.local_zip_path = verified_archived
+                return verified_archived
+            raise RetryableError(f"Downloaded ZIP missing before archival: {src}")
+        dest = archive_dir / src.name
+        if dest.exists():
+            dest = archive_dir / f"{src.stem}__{uuid.uuid4().hex[:8]}{src.suffix}"
+        shutil.move(str(src), str(dest))
+        if not dest.is_file():
+            raise RetryableError(f"Archive verification failed; file missing at {dest}")
+        ctx.local_zip_path = dest
+        return dest
+
     # Post success housekeeping.
-    def _post_success_housekeeping(self, ctx: StepContext) -> None:
+    def _post_success_housekeeping(
+        self, ctx: StepContext, *, already_archived: bool = False
+    ) -> None:
         errors: list[str] = []
-        if ctx.local_zip_path is not None and ctx.local_zip_path.exists():
+        if not already_archived and ctx.local_zip_path is not None and ctx.local_zip_path.exists():
             try:
-                archive_dir = self.app_cfg.storage.archive_dir
-                archive_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(ctx.local_zip_path), str(archive_dir / ctx.local_zip_path.name))
+                self._archive_local_zip(ctx)
             except Exception as exc:
                 errors.append(f"archive move failed: {exc}")
 
@@ -958,6 +1137,30 @@ class Worker:
         if errors:
             raise RuntimeError("; ".join(errors))
 
+    # Process eligible queued files under the global lock without scanning FTP.
+    def process_queued_files(
+        self,
+        *,
+        run_id: int,
+        ftp_client: FtpClient | None = None,
+    ) -> tuple[int, bool]:
+        """Process eligible queued files up to MAX_FILES_PER_RUN without scanning FTP."""
+        processed = 0
+        interrupted = False
+        while processed < self.app_cfg.ops.max_files_per_run:
+            if self.shutdown_event.is_set():
+                interrupted = True
+                break
+            acq = self.lock_manager.acquire_and_pick(run_id=run_id)
+            if acq is None:
+                break
+            outcome = self.process_acquired_file(acq, run_id=run_id, ftp_client=ftp_client)
+            processed += 1
+            if outcome == "INTERRUPTED" or self.shutdown_event.is_set():
+                interrupted = True
+                break
+        return processed, interrupted
+
     # Scan FTP once and process eligible files until queue empty or MAX_FILES_PER_RUN.
     def run_once(self, *, run_id: int, run_reference: str) -> RunSummary:
         """Scan FTP once and process eligible files until queue empty or MAX_FILES_PER_RUN."""
@@ -978,20 +1181,10 @@ class Worker:
                     ftp_warn_file_count=self.app_cfg.ftp.warn_file_count,
                 )
 
-                processed = 0
-                interrupted = False
-                while processed < self.app_cfg.ops.max_files_per_run:
-                    if self.shutdown_event.is_set():
-                        interrupted = True
-                        break
-                    acq = self.lock_manager.acquire_and_pick(run_id=run_id)
-                    if acq is None:
-                        break
-                    outcome = self.process_acquired_file(acq, run_id=run_id, ftp_client=ftp_client)
-                    processed += 1
-                    if outcome == "INTERRUPTED" or self.shutdown_event.is_set():
-                        interrupted = True
-                        break
+                _, interrupted = self.process_queued_files(
+                    run_id=run_id,
+                    ftp_client=ftp_client,
+                )
 
             summary = recompute_run_counters(self.db, run_id)
             return RunSummary(
@@ -1018,9 +1211,11 @@ def install_signal_handlers(worker: Worker) -> None:
 
     # Handle OS shutdown signals (SIGTERM/SIGINT) gracefully.
     def _handle(signum: int, _frame: Any) -> None:
-        logger.warning("Received signal %s; requesting graceful shutdown", signum)
+        # Avoid logging inside signal handlers to prevent re-entrant I/O deadlocks.
         worker.request_shutdown()
 
     signal.signal(signal.SIGINT, _handle)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _handle)

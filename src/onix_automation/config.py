@@ -9,8 +9,11 @@ from __future__ import annotations
 import logging
 import math
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
@@ -31,13 +34,20 @@ def _parse_bool(value: str, name: str) -> bool:
 
 
 # Parse int.
-def _parse_int(value: str, name: str, minimum: int | None = None) -> int:
+def _parse_int(
+    value: str,
+    name: str,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
     try:
         parsed = int(value.strip())
     except ValueError as exc:
         raise ConfigError(f"Invalid integer for {name}: {value!r}") from exc
     if minimum is not None and parsed < minimum:
         raise ConfigError(f"{name} must be >= {minimum}, got {parsed}")
+    if maximum is not None and parsed > maximum:
+        raise ConfigError(f"{name} must be <= {maximum}, got {parsed}")
     return parsed
 
 
@@ -94,6 +104,8 @@ class DbConfig:
         if prefer_migrator and os.getenv("DB_MIGRATOR_USER", "").strip():
             user = os.getenv("DB_MIGRATOR_USER", "").strip()
             password = os.getenv("DB_MIGRATOR_PASSWORD", "")
+            if not password:
+                raise ConfigError("DB_MIGRATOR_PASSWORD is required when DB_MIGRATOR_USER is set")
         else:
             user = os.getenv("DB_USER", "").strip()
             password = os.getenv("DB_PASSWORD", "")
@@ -102,9 +114,15 @@ class DbConfig:
         if not password:
             raise ConfigError("DB_PASSWORD is required")
 
+        raw_mig_lock_timeout = os.getenv("DB_MIGRATION_LOCK_TIMEOUT")
+        mig_lock_key = "DB_MIGRATION_LOCK_TIMEOUT"
+        if raw_mig_lock_timeout is None:
+            raw_mig_lock_timeout = os.getenv("MIGRATION_LOCK_TIMEOUT", "30")
+            mig_lock_key = "MIGRATION_LOCK_TIMEOUT"
+
         return cls(
             host=host,
-            port=_parse_int(os.getenv("DB_PORT", "3306"), "DB_PORT", minimum=1),
+            port=_parse_int(os.getenv("DB_PORT", "3306"), "DB_PORT", minimum=1, maximum=65535),
             database=database,
             user=user,
             password=password,
@@ -120,9 +138,7 @@ class DbConfig:
                 "DB_LOCK_RETRY_BASE_SECONDS",
                 minimum=0.01,
             ),
-            migration_lock_timeout=_parse_int(
-                os.getenv("MIGRATION_LOCK_TIMEOUT", "30"), "MIGRATION_LOCK_TIMEOUT", minimum=1
-            ),
+            migration_lock_timeout=_parse_int(raw_mig_lock_timeout, mig_lock_key, minimum=1),
         )
 
 
@@ -167,6 +183,8 @@ class FtpConfig:
             )
 
         ca_file = os.getenv("FTP_TLS_CA_FILE", "").strip() or None
+        if ca_file is not None and not Path(ca_file).is_file():
+            raise ConfigError(f"FTP_TLS_CA_FILE does not exist or is not a file: {ca_file!r}")
         raw_list_tz = os.getenv("FTP_LIST_TIMEZONE", "").strip()
         list_tz: str | None = raw_list_tz or None
         if list_tz is not None:
@@ -181,7 +199,7 @@ class FtpConfig:
 
         return cls(
             host=host,
-            port=_parse_int(os.getenv("FTP_PORT", "21"), "FTP_PORT", minimum=1),
+            port=_parse_int(os.getenv("FTP_PORT", "21"), "FTP_PORT", minimum=1, maximum=65535),
             user=user,
             password=password,
             remote_dir=os.getenv("FTP_REMOTE_DIR", "/").strip() or "/",
@@ -400,6 +418,7 @@ class ComponentConfig:
     item_level_resume: bool
     stop_on_item_failure: bool
     allow_partial: bool
+    validate_add_upd_xml: bool = False
 
     # From env.
     @classmethod
@@ -457,6 +476,10 @@ class ComponentConfig:
                 os.getenv("STOP_ON_ITEM_FAILURE", "true"), "STOP_ON_ITEM_FAILURE"
             ),
             allow_partial=_parse_bool(os.getenv("ALLOW_PARTIAL", "false"), "ALLOW_PARTIAL"),
+            validate_add_upd_xml=_parse_bool(
+                os.getenv("ONIX_VALIDATE_ADD_UPD_XML", "true"),
+                "ONIX_VALIDATE_ADD_UPD_XML",
+            ),
         )
 
 
@@ -476,6 +499,8 @@ class OperationalConfig:
     log_format: str
     cleanup_interval_seconds: int = 86400
     health_max_failed_scans: int = 5
+    download_poll_interval_seconds: int = 1800
+    require_archive_before_complete: bool = False
 
     # From env.
     @classmethod
@@ -488,6 +513,17 @@ class OperationalConfig:
             raise ConfigError(f"LOG_FORMAT must be text|json, got {log_format!r}")
 
         webhook = os.getenv("ALERT_WEBHOOK_URL", "").strip() or None
+        if webhook is not None:
+            parsed_hook = urlsplit(webhook)
+            if parsed_hook.scheme.lower() not in {"http", "https"} or not parsed_hook.netloc:
+                raise ConfigError(
+                    f"ALERT_WEBHOOK_URL must be an http:// or https:// URL, got {webhook!r}"
+                )
+        log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO"
+        if log_level not in {"DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL"}:
+            raise ConfigError(
+                f"LOG_LEVEL must be DEBUG|INFO|WARNING|ERROR|CRITICAL, got {log_level!r}"
+            )
         return cls(
             max_files_per_run=_parse_int(
                 os.getenv("MAX_FILES_PER_RUN", "100"), "MAX_FILES_PER_RUN", minimum=1
@@ -514,6 +550,15 @@ class OperationalConfig:
                 "HEALTH_MAX_FAILED_SCANS",
                 minimum=1,
             ),
+            download_poll_interval_seconds=_parse_int(
+                os.getenv("DOWNLOAD_POLL_INTERVAL_SECONDS", "1800"),
+                "DOWNLOAD_POLL_INTERVAL_SECONDS",
+                minimum=1,
+            ),
+            require_archive_before_complete=_parse_bool(
+                os.getenv("REQUIRE_ARCHIVE_BEFORE_COMPLETE", "true"),
+                "REQUIRE_ARCHIVE_BEFORE_COMPLETE",
+            ),
             clean_extracted_on_success=_parse_bool(
                 os.getenv("CLEAN_EXTRACTED_ON_SUCCESS", "true"),
                 "CLEAN_EXTRACTED_ON_SUCCESS",
@@ -524,7 +569,7 @@ class OperationalConfig:
                 minimum=1,
             ),
             alert_webhook_url=webhook,
-            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+            log_level=log_level,
             log_format=log_format,
         )
 
@@ -555,7 +600,12 @@ class BusinessDbConfig:
             )
         return cls(
             host=host,
-            port=_parse_int(os.getenv("BUSINESS_DB_PORT", "3306"), "BUSINESS_DB_PORT", minimum=1),
+            port=_parse_int(
+                os.getenv("BUSINESS_DB_PORT", "3306"),
+                "BUSINESS_DB_PORT",
+                minimum=1,
+                maximum=65535,
+            ),
             database=database,
             user=user,
             password=password,
@@ -575,6 +625,7 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "DB_LOCK_RETRY_ATTEMPTS",
     "DB_LOCK_RETRY_BASE_SECONDS",
     "DB_MIGRATION_LOCK_TIMEOUT",
+    "MIGRATION_LOCK_TIMEOUT",
     "DB_ALLOWED_HOST",
     "FTP_HOST",
     "FTP_PORT",
@@ -591,8 +642,135 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "FTP_CLOCK_OFFSET_SECONDS",
     "FTP_WARN_FILE_COUNT",
     "FTP_SCAN_MAX_SECONDS",
+    "FTP_SCAN_TIMES",
+    "FTP_SCAN_TIMEZONE",
+    "FTP_SCAN_POLL_INTERVAL_SECONDS",
+    "FTP_SCAN_MISSED_GRACE_MINUTES",
     "LEASE_TIMEOUT_SECONDS",
 }
+
+
+_SCAN_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def parse_scan_times(raw_value: str) -> tuple[str, ...]:
+    """Parse and validate exactly 3 unique HH:MM 24-hour scan times."""
+    parts = [p.strip() for p in raw_value.split(",") if p.strip()]
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        if not _SCAN_TIME_RE.match(part):
+            raise ConfigError(
+                f"Invalid scan time {part!r} in FTP_SCAN_TIMES; expected 24-hour HH:MM"
+            )
+        parsed = datetime.strptime(part, "%H:%M").strftime("%H:%M")
+        if parsed in seen:
+            raise ConfigError(
+                f"Duplicate scan time {parsed!r} in FTP_SCAN_TIMES; "
+                "exactly 3 unique daily scan times are required"
+            )
+        seen.add(parsed)
+        normalized.append(parsed)
+    if len(normalized) != 3:
+        raise ConfigError(
+            f"FTP_SCAN_TIMES must contain exactly 3 unique daily scan times, got {len(normalized)}"
+        )
+    return tuple(sorted(normalized))
+
+
+@dataclass(frozen=True)
+class ScanScheduleConfig:
+    """Three-times-daily scheduled FTP scan configuration."""
+
+    scan_times: tuple[str, ...] = ("10:00", "14:00", "18:00")
+    timezone: str = "Asia/Kolkata"
+    poll_interval_seconds: int = 10
+    missed_scan_grace_minutes: int = 60
+
+    @classmethod
+    def from_env(cls) -> ScanScheduleConfig:
+        """Load and validate scheduled FTP scan settings from environment."""
+        raw_times = os.getenv("FTP_SCAN_TIMES", "10:00,14:00,18:00")
+        scan_times = parse_scan_times(raw_times)
+
+        tz_name = os.getenv("FTP_SCAN_TIMEZONE", "Asia/Kolkata").strip()
+        if not tz_name:
+            raise ConfigError("FTP_SCAN_TIMEZONE cannot be empty")
+        try:
+            ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError as exc:
+            raise ConfigError(f"Invalid IANA timezone for FTP_SCAN_TIMEZONE: {tz_name!r}") from exc
+
+        poll_interval = _parse_int(
+            os.getenv("FTP_SCAN_POLL_INTERVAL_SECONDS", "10"),
+            "FTP_SCAN_POLL_INTERVAL_SECONDS",
+            minimum=1,
+        )
+        missed_grace = _parse_int(
+            os.getenv("FTP_SCAN_MISSED_GRACE_MINUTES", "60"),
+            "FTP_SCAN_MISSED_GRACE_MINUTES",
+            minimum=0,
+        )
+        return cls(
+            scan_times=scan_times,
+            timezone=tz_name,
+            poll_interval_seconds=poll_interval,
+            missed_scan_grace_minutes=missed_grace,
+        )
+
+
+@dataclass(frozen=True)
+class EmailConfig:
+    """SMTP and email notification configuration."""
+
+    enabled: bool = False
+    test_mode: bool = True
+    gmail_smtp_server: str = "smtp.gmail.com"
+    gmail_smtp_port: int = 587
+    gmail_email_user: str = ""
+    gmail_email_pass: str = ""
+    internal_smtp_server: str = ""
+    internal_smtp_port: int = 587
+    internal_email_user: str = ""
+    internal_email_pass: str = ""
+    email_from: str = ""
+    email_to: tuple[str, ...] = ()
+    email_cc: tuple[str, ...] = ()
+    email_bcc: tuple[str, ...] = ()
+    smtp_timeout: int = 30
+    smtp_use_tls: bool = True
+
+    @classmethod
+    def from_env(cls) -> EmailConfig:
+        """Load and validate SMTP and email recipient settings from environment."""
+        return cls(
+            enabled=_parse_bool(os.getenv("EMAIL_ENABLED", "false"), "EMAIL_ENABLED"),
+            test_mode=_parse_bool(os.getenv("EMAIL_TEST_MODE", "true"), "EMAIL_TEST_MODE"),
+            gmail_smtp_server=os.getenv("GMAIL_SMTP_SERVER", "smtp.gmail.com").strip(),
+            gmail_smtp_port=_parse_int(
+                os.getenv("GMAIL_SMTP_PORT", "587"),
+                "GMAIL_SMTP_PORT",
+                minimum=1,
+                maximum=65535,
+            ),
+            gmail_email_user=os.getenv("GMAIL_EMAIL_USER", "").strip(),
+            gmail_email_pass=os.getenv("GMAIL_EMAIL_PASS", ""),
+            internal_smtp_server=os.getenv("INTERNAL_SMTP_SERVER", "").strip(),
+            internal_smtp_port=_parse_int(
+                os.getenv("INTERNAL_SMTP_PORT", "587"),
+                "INTERNAL_SMTP_PORT",
+                minimum=1,
+                maximum=65535,
+            ),
+            internal_email_user=os.getenv("INTERNAL_EMAIL_USER", "").strip(),
+            internal_email_pass=os.getenv("INTERNAL_EMAIL_PASS", ""),
+            email_from=os.getenv("EMAIL_FROM", "").strip(),
+            email_to=_parse_csv(os.getenv("EMAIL_TO", "")),
+            email_cc=_parse_csv(os.getenv("EMAIL_CC", "")),
+            email_bcc=_parse_csv(os.getenv("EMAIL_BCC", "")),
+            smtp_timeout=_parse_int(os.getenv("SMTP_TIMEOUT", "30"), "SMTP_TIMEOUT", minimum=1),
+            smtp_use_tls=_parse_bool(os.getenv("SMTP_USE_TLS", "true"), "SMTP_USE_TLS"),
+        )
 
 
 # Warn if any DB_*, FTP_*, or LEASE_* env var is set but unrecognized.
@@ -618,6 +796,8 @@ class AppConfig:
     components: ComponentConfig
     ops: OperationalConfig
     business_db: BusinessDbConfig | None
+    scan_schedule: ScanScheduleConfig = field(default_factory=ScanScheduleConfig)
+    email: EmailConfig = field(default_factory=EmailConfig)
 
     # From env.
     @classmethod
@@ -631,6 +811,8 @@ class AppConfig:
             components=ComponentConfig.from_env(),
             ops=OperationalConfig.from_env(),
             business_db=BusinessDbConfig.from_env_optional(),
+            scan_schedule=ScanScheduleConfig.from_env(),
+            email=EmailConfig.from_env(),
         )
         app_env = os.getenv("APP_ENV", "development").strip().lower()
         if app_env not in {"development", "staging", "production", "test"}:
@@ -678,6 +860,11 @@ def validate_production_config(cfg: AppConfig) -> None:
             "FTP_PASSWORD is weak or uses a default placeholder; "
             "production requires a strong password (>= 12 chars)"
         )
+    if cfg.business_db is not None and _is_weak_password(cfg.business_db.password):
+        raise ConfigError(
+            "BUSINESS_DB_PASSWORD is weak or uses a default placeholder; "
+            "production requires a strong password (>= 12 chars)"
+        )
     for label, adapter_path in (
         ("CODE_UPDATER_ADAPTER", cfg.components.code_updater_adapter),
         ("ONIX_ENGINE_ADAPTER", cfg.components.onix_engine_adapter),
@@ -694,6 +881,38 @@ def validate_production_config(cfg: AppConfig) -> None:
         raise ConfigError("FTP_USE_FTPS must be true when APP_ENV=production")
     if not cfg.ftp.tls_verify:
         raise ConfigError("FTP_TLS_VERIFY must be true when APP_ENV=production")
+    if cfg.ops.remote_action == "move" and not cfg.ops.remote_archive_dir:
+        raise ConfigError("REMOTE_ARCHIVE_DIR is required when REMOTE_ACTION=move")
+    if cfg.ops.remote_action == "delete":
+        logger.warning(
+            "REMOTE_ACTION=delete is enabled in production; remote FTP files will be deleted "
+            "after successful processing"
+        )
+    if cfg.email.enabled:
+        if cfg.email.test_mode:
+            raise ConfigError(
+                "EMAIL_TEST_MODE must be false when EMAIL_ENABLED=true and APP_ENV=production"
+            )
+        if not cfg.email.smtp_use_tls:
+            raise ConfigError("SMTP_USE_TLS must be true when APP_ENV=production")
+        if cfg.email.internal_smtp_server.strip().lower() != "mail.bookswagon.in":
+            raise ConfigError(
+                "INTERNAL_SMTP_SERVER must be 'mail.bookswagon.in' when APP_ENV=production"
+            )
+        if cfg.email.internal_smtp_port != 587:
+            raise ConfigError("INTERNAL_SMTP_PORT must be 587 when APP_ENV=production")
+        if cfg.email.internal_email_user.strip().lower() != "pradeep.jaiswal@bookswagon.in":
+            raise ConfigError(
+                "INTERNAL_EMAIL_USER must be 'pradeep.jaiswal@bookswagon.in' in production"
+            )
+        if cfg.email.email_from.strip().lower() != "pradeep.jaiswal@bookswagon.in":
+            raise ConfigError("EMAIL_FROM must be 'pradeep.jaiswal@bookswagon.in' in production")
+        if not cfg.email.internal_email_pass or _is_weak_password(cfg.email.internal_email_pass):
+            raise ConfigError(
+                "INTERNAL_EMAIL_PASS is missing or weak; production requires a strong password"
+            )
+        if not (cfg.email.email_to or cfg.email.email_cc or cfg.email.email_bcc):
+            raise ConfigError("At least one EMAIL_TO/EMAIL_CC/EMAIL_BCC recipient is required")
     if cfg.ops.alert_webhook_url is None:
         logger.error("ALERT_WEBHOOK_URL is unset in production; HOLD/WORKER_LOST alerts disabled")
 
@@ -724,7 +943,12 @@ class DummyFtpConfig:
 
         return cls(
             host=os.getenv("DUMMY_FTP_HOST", "0.0.0.0").strip() or "0.0.0.0",
-            port=_parse_int(os.getenv("DUMMY_FTP_PORT", "2121"), "DUMMY_FTP_PORT", minimum=1),
+            port=_parse_int(
+                os.getenv("DUMMY_FTP_PORT", "2121"),
+                "DUMMY_FTP_PORT",
+                minimum=1,
+                maximum=65535,
+            ),
             user=user,
             password=password,
             root_dir=Path(os.getenv("DUMMY_FTP_ROOT", "./storage/ftp_root")).resolve(),

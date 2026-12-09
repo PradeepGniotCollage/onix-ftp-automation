@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 
@@ -27,6 +28,15 @@ def send_alert_webhook(
         "SCAN_EMPTY_SUSPECT",
         "FTP_CLOCK_SKEW",
     }:
+        return False
+
+    parsed = urllib.parse.urlsplit(webhook_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        logger.warning(
+            "Alert webhook skipped for %s file_id=%s: invalid URL scheme",
+            event_type,
+            file_id,
+        )
         return False
 
     payload = {

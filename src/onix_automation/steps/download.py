@@ -43,8 +43,7 @@ def run_download(ctx: StepContext) -> int | None:
         try:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             cur.execute(
-                "SELECT file_size, remote_modified_at, checksum "
-                "FROM ftp_file_registry WHERE file_id = %s",
+                "SELECT file_size, remote_mtime, checksum " "FROM ftp_files WHERE file_id = %s",
                 (ctx.file_id,),
             )
             row = cur.fetchone()
@@ -127,10 +126,9 @@ def run_download(ctx: StepContext) -> int | None:
         try:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             cur.execute(
-                "SELECT fr.file_id FROM ftp_file_registry fr "
-                "JOIN process_manager pm ON pm.file_id = fr.file_id "
-                "WHERE fr.checksum = %s AND fr.file_id <> %s "
-                "AND pm.process_status = 'COMPLETED' "
+                "SELECT ff.file_id FROM ftp_files ff "
+                "WHERE ff.checksum = %s AND ff.file_id <> %s "
+                "AND ff.status = 'COMPLETED' "
                 "LIMIT 1",
                 (digest, ctx.file_id),
             )
@@ -139,19 +137,17 @@ def run_download(ctx: StepContext) -> int | None:
                 return True
 
             cur.execute(
-                "UPDATE ftp_file_registry "
+                "UPDATE ftp_files "
                 "SET checksum = %s, file_status = 'DOWNLOADED' "
                 "WHERE file_id = %s",
                 (digest, ctx.file_id),
             )
             cur.execute(
-                "INSERT INTO file_artifacts "
-                "(file_id, process_id, artifact_type, artifact_name, "
-                "storage_path, file_size, checksum, created_at) "
-                "VALUES (%s, %s, 'SOURCE_ZIP', %s, %s, %s, %s, UTC_TIMESTAMP())",
+                "INSERT INTO file_items "
+                "(file_id, kind, name, path, path_hash, size, checksum, status, created_at) "
+                "VALUES (%s, 'SOURCE_ZIP', %s, %s, NULL, %s, %s, NULL, UTC_TIMESTAMP())",
                 (
                     ctx.file_id,
-                    ctx.process_id,
                     ctx.remote_file_name,
                     str(final_path),
                     actual_size,

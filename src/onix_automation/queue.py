@@ -35,32 +35,33 @@ def compute_backoff_seconds(retry_count: int, backoff_base: int, backoff_cap: in
 def build_pick_query(ordering_mode: str) -> str:
     """Build the SQL query for picking the next process under FOR UPDATE SKIP LOCKED.
 
-    Both modes order by COALESCE(fr.remote_modified_at, fr.discovered_at) ASC, fr.file_id ASC.
-    The defensive retry check uses '<=' so the final allowed retry (retry_count == max_retries)
+    Both modes order by (ff.file_seq IS NULL) ASC, ff.file_seq ASC,
+    COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC.
+    The defensive retry check uses '<=' so the final allowed retry (retries == max_retries)
     is still eligible to run.
     """
     if ordering_mode == "skip_blocked":
         return """
             SELECT
-                pm.process_id,
-                pm.file_id,
-                pm.process_status,
-                pm.retry_count,
-                pm.max_retries,
-                fr.remote_file_name,
-                fr.remote_file_path,
-                fr.file_size,
-                fr.checksum,
+                ff.file_id AS process_id,
+                ff.file_id,
+                ff.status,
+                ff.retries,
+                ff.max_retries,
+                ff.file_name,
+                ff.file_path,
+                ff.file_size,
+                ff.checksum,
                 1 AS is_eligible
-            FROM process_manager pm
-            JOIN ftp_file_registry fr ON fr.file_id = pm.file_id
-            WHERE pm.process_status = 'QUEUED'
+            FROM ftp_files ff
+            WHERE ff.status = 'QUEUED'
                OR (
-                   pm.process_status = 'FAILED'
-                   AND pm.retry_count <= pm.max_retries
-                   AND pm.next_retry_at <= UTC_TIMESTAMP()
+                   ff.status = 'FAILED'
+                   AND ff.retries <= ff.max_retries
+                   AND ff.retry_at <= UTC_TIMESTAMP()
                )
-            ORDER BY COALESCE(fr.remote_modified_at, fr.discovered_at) ASC, fr.file_id ASC
+            ORDER BY (ff.file_seq IS NULL) ASC, ff.file_seq ASC,
+                COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC
             LIMIT 1
             FOR UPDATE SKIP LOCKED
         """
@@ -68,26 +69,26 @@ def build_pick_query(ordering_mode: str) -> str:
     if ordering_mode == "strict":
         return """
             SELECT
-                pm.process_id,
-                pm.file_id,
-                pm.process_status,
-                pm.retry_count,
-                pm.max_retries,
-                fr.remote_file_name,
-                fr.remote_file_path,
-                fr.file_size,
-                fr.checksum,
+                ff.file_id AS process_id,
+                ff.file_id,
+                ff.status,
+                ff.retries,
+                ff.max_retries,
+                ff.file_name,
+                ff.file_path,
+                ff.file_size,
+                ff.checksum,
                 CASE
-                    WHEN pm.process_status = 'QUEUED' THEN 1
-                    WHEN pm.process_status = 'FAILED'
-                         AND pm.retry_count <= pm.max_retries
-                         AND pm.next_retry_at <= UTC_TIMESTAMP() THEN 1
+                    WHEN ff.status = 'QUEUED' THEN 1
+                    WHEN ff.status = 'FAILED'
+                         AND ff.retries <= ff.max_retries
+                         AND ff.retry_at <= UTC_TIMESTAMP() THEN 1
                     ELSE 0
                 END AS is_eligible
-            FROM process_manager pm
-            JOIN ftp_file_registry fr ON fr.file_id = pm.file_id
-            WHERE pm.process_status NOT IN ('COMPLETED', 'SKIPPED')
-            ORDER BY COALESCE(fr.remote_modified_at, fr.discovered_at) ASC, fr.file_id ASC
+            FROM ftp_files ff
+            WHERE ff.status NOT IN ('COMPLETED', 'SKIPPED')
+            ORDER BY (ff.file_seq IS NULL) ASC, ff.file_seq ASC,
+                COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC
             LIMIT 1
             FOR UPDATE
         """

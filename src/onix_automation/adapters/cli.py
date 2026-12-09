@@ -85,6 +85,15 @@ def parse_cli_json_output(stdout: str, *, json_mode: str = "last_line") -> ItemR
                     status="FAILED",
                     error_message="CLI JSON 'counts' entries must have string 'target_table'",
                 )
+            for field_name in ("inserted", "updated", "skipped"):
+                val = entry.get(field_name)
+                if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+                    return ItemResult(
+                        status="FAILED",
+                        error_message=(
+                            f"CLI JSON 'counts' field {field_name!r} must be integer or null"
+                        ),
+                    )
             counts.append(
                 TargetTableCount(
                     target_table=entry["target_table"],
@@ -100,7 +109,9 @@ def parse_cli_json_output(stdout: str, *, json_mode: str = "last_line") -> ItemR
         )
 
     records_processed = data.get("records_processed")
-    if records_processed is not None and not isinstance(records_processed, int):
+    if records_processed is not None and (
+        isinstance(records_processed, bool) or not isinstance(records_processed, int)
+    ):
         return ItemResult(
             status="FAILED",
             error_message="CLI JSON 'records_processed' must be integer or null",
@@ -142,7 +153,13 @@ class CliAdapter(ComponentAdapter):
         raw_cmd = os.getenv(env_key, os.getenv("CLI_ADAPTER_CMD", "")).strip()
         if not raw_cmd:
             raise ConfigError(f"{env_key} (or CLI_ADAPTER_CMD) is required for CliAdapter")
-        self.base_cmd = shlex.split(raw_cmd)
+        if os.name == "nt":
+            self.base_cmd = [
+                tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {'"', "'"} else tok
+                for tok in shlex.split(raw_cmd, posix=False)
+            ]
+        else:
+            self.base_cmd = shlex.split(raw_cmd)
         raw_mode = os.getenv("CLI_JSON_MODE", "last_line").strip().lower()
         if raw_mode not in {"strict", "last_line"}:
             raise ConfigError(f"CLI_JSON_MODE must be strict|last_line, got {raw_mode!r}")

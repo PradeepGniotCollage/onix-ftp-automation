@@ -46,11 +46,11 @@ def run_cleanup(
     def _fetch_file_sets(conn: Any) -> tuple[set[int], set[int]]:
         cur = conn.cursor()
         try:
-            cur.execute("SELECT file_id, process_status FROM process_manager")
+            cur.execute("SELECT file_id, status FROM ftp_files")
             protected: set[int] = set()
             finished: set[int] = set()
             for fid, status in cur.fetchall():
-                if status in {"RUNNING", "FAILED", "HOLD"}:
+                if status in {"QUEUED", "RUNNING", "FAILED", "HOLD"}:
                     protected.add(int(fid))
                 elif status in {"COMPLETED", "SKIPPED"}:
                     finished.add(int(fid))
@@ -67,13 +67,15 @@ def run_cleanup(
 
     # Remove path.
     def _remove_path(p: Path) -> None:
-        report.deleted_paths.append(str(p))
         if dry_run:
+            report.deleted_paths.append(str(p))
             return
         if p.is_dir():
             shutil.rmtree(p, ignore_errors=True)
         else:
             p.unlink(missing_ok=True)
+        if not p.exists():
+            report.deleted_paths.append(str(p))
 
     # 1. Downloaded ZIPs of COMPLETED/SKIPPED processes
     dl_dir = app_cfg.storage.download_dir
@@ -135,18 +137,18 @@ def run_cleanup(
             try:
                 if dry_run:
                     cur.execute(
-                        "SELECT COUNT(*) FROM file_processing_events fpe "
-                        "JOIN process_manager pm ON pm.file_id = fpe.file_id "
-                        "WHERE pm.process_status = 'COMPLETED' "
-                        "AND fpe.created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
+                        "SELECT COUNT(*) FROM file_history fh "
+                        "JOIN ftp_files ff ON ff.file_id = fh.file_id "
+                        "WHERE fh.kind = 'EVENT' AND ff.status = 'COMPLETED' "
+                        "AND fh.started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
                         (app_cfg.ops.event_retention_days,),
                     )
                     return int(cur.fetchone()[0])
                 cur.execute(
-                    "DELETE fpe FROM file_processing_events fpe "
-                    "JOIN process_manager pm ON pm.file_id = fpe.file_id "
-                    "WHERE pm.process_status = 'COMPLETED' "
-                    "AND fpe.created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
+                    "DELETE fh FROM file_history fh "
+                    "JOIN ftp_files ff ON ff.file_id = fh.file_id "
+                    "WHERE fh.kind = 'EVENT' AND ff.status = 'COMPLETED' "
+                    "AND fh.started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
                     (app_cfg.ops.event_retention_days,),
                 )
                 return int(cur.rowcount)

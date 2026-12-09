@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
 import random
@@ -13,6 +14,7 @@ from typing import Any, TypeVar
 import mysql.connector
 from mysql.connector import Error as MySQLError
 from mysql.connector import pooling
+from mysql.connector.errors import PoolError
 
 from onix_automation.config import DbConfig
 from onix_automation.errors import DatabaseError
@@ -46,11 +48,16 @@ def _conn_kwargs(cfg: DbConfig) -> dict[str, Any]:
 def create_direct_connection(cfg: DbConfig) -> mysql.connector.MySQLConnection:
     """Create a standalone MySQL connection (not pooled) with UTC session timezone."""
     conn = mysql.connector.connect(**_conn_kwargs(cfg))
-    cur = conn.cursor()
     try:
-        cur.execute("SET SESSION time_zone = '+00:00'")
-    finally:
-        cur.close()
+        cur = conn.cursor()
+        try:
+            cur.execute("SET SESSION time_zone = '+00:00'")
+        finally:
+            cur.close()
+    except Exception:
+        with contextlib.suppress(Exception):
+            conn.close()
+        raise
     return conn
 
 
@@ -83,12 +90,11 @@ class DatabaseManager:
                 cur.close()
             yield conn
         finally:
-            try:
+            with contextlib.suppress(MySQLError):
                 if conn.is_connected():
                     conn.rollback()
-            except MySQLError:
-                pass
-            conn.close()
+            with contextlib.suppress(MySQLError):
+                conn.close()
 
     # Check if the database is reachable with SELECT 1.
     def ping(self) -> bool:
@@ -133,7 +139,10 @@ class DatabaseManager:
                         "outcome uncertain, refusing blind replay"
                     ) from exc
 
-                if errno in (RETRYABLE_LOCK_ERRNOS | DISCONNECT_ERRNOS) and attempt < attempts:
+                if (
+                    isinstance(exc, PoolError)
+                    or errno in (RETRYABLE_LOCK_ERRNOS | DISCONNECT_ERRNOS)
+                ) and attempt < attempts:
                     delay = base * (2 ** (attempt - 1)) + random.uniform(0.0, base * 0.5)
                     logger.warning(
                         "%s failed with retryable MySQL errno=%s (attempt %d/%d); "

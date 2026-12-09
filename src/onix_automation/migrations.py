@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import re
@@ -299,6 +300,8 @@ class MigrationRunner:
         try:
             for stmt in statements:
                 cur.execute(stmt)
+                if getattr(cur, "with_rows", False):
+                    cur.fetchall()
             cur.execute(
                 "UPDATE schema_migrations "
                 "SET status = 'APPLIED', applied_at = UTC_TIMESTAMP(), error_message = NULL "
@@ -308,6 +311,8 @@ class MigrationRunner:
             conn.commit()
             logger.info("Applied migration V%03d (%s) successfully.", mig.version, mig.filename)
         except Exception as exc:
+            with contextlib.suppress(MySQLError):
+                conn.rollback()
             try:
                 cur.execute(
                     "UPDATE schema_migrations "
@@ -331,7 +336,7 @@ def main() -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     load_env()
-    db_cfg = DbConfig.from_env()
+    db_cfg = DbConfig.from_env(prefer_migrator=True)
     migrations_dir = Path(__file__).resolve().parent.parent.parent / "db" / "migrations"
     runner = MigrationRunner(db_cfg=db_cfg, migrations_dir=migrations_dir)
     applied = runner.run()

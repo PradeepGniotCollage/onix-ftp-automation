@@ -122,12 +122,21 @@ def parse_list_line(
             hour, minute = (int(p) for p in yt.split(":", 1))
             ref_local = ref_utc.astimezone(tz)
             year = ref_local.year
-            local_dt = datetime(year, month, day, hour, minute, 0, tzinfo=tz)
-            if local_dt - ref_local > timedelta(days=1):
-                local_dt = datetime(year - 1, month, day, hour, minute, 0, tzinfo=tz)
+            try:
+                local_dt = datetime(year, month, day, hour, minute, 0, tzinfo=tz)
+                if local_dt - ref_local > timedelta(days=1):
+                    local_dt = datetime(year - 1, month, day, hour, minute, 0, tzinfo=tz)
+            except ValueError:
+                try:
+                    local_dt = datetime(year - 1, month, day, hour, minute, 0, tzinfo=tz)
+                except ValueError:
+                    return name, size, None
         else:
             year = int(yt)
-            local_dt = datetime(year, month, day, 0, 0, 0, tzinfo=tz)
+            try:
+                local_dt = datetime(year, month, day, 0, 0, 0, tzinfo=tz)
+            except ValueError:
+                return name, size, None
         return name, size, local_dt.astimezone(UTC).replace(microsecond=0)
 
     m_dos = _DOS_LIST_RE.match(line.strip())
@@ -166,6 +175,7 @@ class FtpClient:
     # Open a connection and authenticate with the server.
     def connect(self) -> None:
         """Connect, authenticate, enable TLS protection if FTPS, and set passive mode."""
+        ftp: ftplib.FTP | None = None
         try:
             if self.cfg.use_ftps:
                 if self.cfg.tls_verify:
@@ -174,7 +184,7 @@ class FtpClient:
                     ctx = ssl.create_default_context()
                     ctx.check_hostname = False
                     ctx.verify_mode = ssl.CERT_NONE
-                ftp: ftplib.FTP = ftplib.FTP_TLS(context=ctx)
+                ftp = ftplib.FTP_TLS(context=ctx)
             else:
                 ftp = ftplib.FTP()
 
@@ -186,6 +196,9 @@ class FtpClient:
             ftp.voidcmd("TYPE I")
             self._ftp = ftp
         except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
+            if ftp is not None:
+                with contextlib.suppress(Exception):
+                    ftp.close()
             self.close()
             raise RetryableError(f"FTP connection failed: {exc}") from exc
 
@@ -263,7 +276,15 @@ class FtpClient:
         for name, facts in ftp.mlsd():
             if facts.get("type") != "file":
                 continue
-            size = int(facts["size"])
+            raw_size = facts.get("size")
+            if raw_size is None:
+                raise RetryableError(f"MLSD entry {name!r} is missing 'size' fact")
+            try:
+                size = int(raw_size)
+            except ValueError as exc:
+                raise RetryableError(
+                    f"MLSD entry {name!r} has invalid 'size' fact: {raw_size!r}"
+                ) from exc
             modify = facts.get("modify")
             mtime = parse_mlsd_modify(modify) if modify else None
             results.append(
@@ -279,7 +300,13 @@ class FtpClient:
 
     # List via mdtm.
     def _list_via_mdtm(self, ftp: ftplib.FTP, target_dir: str) -> list[RemoteFileInfo]:
-        names = ftp.nlst()
+        try:
+            names = ftp.nlst()
+        except ftplib.error_perm as exc:
+            msg = str(exc).lower()
+            if "no files" in msg or "empty" in msg:
+                return []
+            raise
         ftp.voidcmd("TYPE I")
         results: list[RemoteFileInfo] = []
         failed_entries: list[str] = []
@@ -422,6 +449,7 @@ class FtpClient:
             except ftplib.error_perm as exc:
                 if mode == "mlsd":
                     # Some servers support MLSD but not MLST; preserve mlsd mode behavior
+                    ftp.cwd(remote_dir)
                     for entry in self._list_via_mlsd(ftp, remote_dir):
                         if entry.name == target_name:
                             return entry

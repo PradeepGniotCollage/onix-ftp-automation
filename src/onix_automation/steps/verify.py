@@ -24,10 +24,10 @@ def run_verify(ctx: StepContext) -> int | None:
             # 1. Core prior steps' latest non-SKIPPED attempt must be SUCCESS
             for step_name in _CORE_PRIOR_STEPS:
                 cur.execute(
-                    "SELECT step_status FROM process_step_attempts "
-                    "WHERE process_id = %s AND step_name = %s AND step_status <> 'SKIPPED' "
-                    "ORDER BY attempt_number DESC LIMIT 1",
-                    (ctx.process_id, step_name),
+                    "SELECT status FROM file_history "
+                    "WHERE file_id = %s AND kind = 'STEP' AND name = %s AND status <> 'SKIPPED' "
+                    "ORDER BY attempt_no DESC LIMIT 1",
+                    (ctx.file_id, step_name),
                 )
                 row = cur.fetchone()
                 if row is None or row[0] != "SUCCESS":
@@ -39,10 +39,10 @@ def run_verify(ctx: StepContext) -> int | None:
             # Component steps: must be SUCCESS unless optional & SKIPPED (0 items)
             for step_name in _COMPONENT_STEPS:
                 cur.execute(
-                    "SELECT step_status FROM process_step_attempts "
-                    "WHERE process_id = %s AND step_name = %s AND step_status <> 'SKIPPED' "
-                    "ORDER BY attempt_number DESC LIMIT 1",
-                    (ctx.process_id, step_name),
+                    "SELECT status FROM file_history "
+                    "WHERE file_id = %s AND kind = 'STEP' AND name = %s AND status <> 'SKIPPED' "
+                    "ORDER BY attempt_no DESC LIMIT 1",
+                    (ctx.file_id, step_name),
                 )
                 row = cur.fetchone()
                 if row is not None:
@@ -56,10 +56,10 @@ def run_verify(ctx: StepContext) -> int | None:
                     )
                 else:
                     cur.execute(
-                        "SELECT step_status FROM process_step_attempts "
-                        "WHERE process_id = %s AND step_name = %s "
-                        "ORDER BY attempt_number DESC LIMIT 1",
-                        (ctx.process_id, step_name),
+                        "SELECT status FROM file_history "
+                        "WHERE file_id = %s AND kind = 'STEP' AND name = %s "
+                        "ORDER BY attempt_no DESC LIMIT 1",
+                        (ctx.file_id, step_name),
                     )
                     skip_row = cur.fetchone()
                     if skip_row is None or skip_row[0] != "SKIPPED":
@@ -70,8 +70,8 @@ def run_verify(ctx: StepContext) -> int | None:
 
             # 2. No FAILED or PROCESSING items anywhere for this file
             cur.execute(
-                "SELECT COUNT(*) FROM extracted_file_items "
-                "WHERE file_id = %s AND item_status IN ('FAILED', 'PROCESSING')",
+                "SELECT COUNT(*) FROM file_items "
+                "WHERE file_id = %s AND status IN ('FAILED', 'PROCESSING')",
                 (ctx.file_id,),
             )
             if int(cur.fetchone()[0]) > 0:
@@ -89,8 +89,8 @@ def run_verify(ctx: StepContext) -> int | None:
             for comp_name, types_tuple in component_types:
                 placeholders = ", ".join(["%s"] * len(types_tuple))
                 cur.execute(
-                    f"SELECT item_id, item_status FROM extracted_file_items "
-                    f"WHERE file_id = %s AND item_type IN ({placeholders})",
+                    f"SELECT item_id, status FROM file_items "
+                    f"WHERE file_id = %s AND kind IN ({placeholders})",
                     (ctx.file_id, *types_tuple),
                 )
                 items = cur.fetchall()
@@ -108,16 +108,16 @@ def run_verify(ctx: StepContext) -> int | None:
 
                     # Item-wise update log check (latest attempt for this item + component)
                     cur.execute(
-                        "SELECT update_status FROM file_update_log "
-                        "WHERE item_id = %s AND component_name = %s "
-                        "AND step_attempt_id = ("
-                        "  SELECT MAX(step_attempt_id) FROM file_update_log "
-                        "  WHERE item_id = %s AND component_name = %s"
+                        "SELECT status FROM update_logs "
+                        "WHERE item_id = %s AND component = %s "
+                        "AND history_id = ("
+                        "  SELECT MAX(history_id) FROM update_logs "
+                        "  WHERE item_id = %s AND component = %s"
                         ")",
                         (item_id, comp_name, item_id, comp_name),
                     )
                     log_rows = cur.fetchall()
-                    if not log_rows or not any(r[0] in allowed_log_statuses for r in log_rows):
+                    if not log_rows or not all(r[0] in allowed_log_statuses for r in log_rows):
                         raise RetryableError(
                             f"VERIFY failed: item_id={item_id} missing or invalid {comp_name} "
                             f"update_log status (expected {allowed_log_statuses})"

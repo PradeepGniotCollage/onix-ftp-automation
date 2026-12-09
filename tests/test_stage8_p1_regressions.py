@@ -14,7 +14,6 @@ from unittest.mock import MagicMock
 
 import pytest
 from scripts.check_release_clean import check_git_tracked_clean
-from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 from onix_automation.config import AppConfig, OrchestratorConfig, warn_unknown_env_vars
 from onix_automation.db import DatabaseManager
@@ -24,6 +23,7 @@ from onix_automation.lock import LockManager
 from onix_automation.main import evaluate_healthcheck
 from onix_automation.main import main as cli_main
 from onix_automation.scanner import create_automation_run, scan_and_register
+from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 
 def _free_port() -> int:
@@ -76,8 +76,7 @@ def test_p1_5b_lease_timeout_single_source_of_truth_takeover(tmp_path: Path) -> 
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE automation_lock SET lease_timeout_seconds = 300 "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE app_locks SET lease_sec = 300 " "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
             cur.close()
@@ -86,18 +85,12 @@ def test_p1_5b_lease_timeout_single_source_of_truth_takeover(tmp_path: Path) -> 
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, "
-                "discovered_at, file_status, dedupe_key) "
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, "
+                "found_at, file_status, status, retries, max_retries, dedupe_key) "
                 "VALUES (%s, 'lease.zip', '/incoming/lease.zip', 100, "
-                "UTC_TIMESTAMP(), 'QUEUED', %s)",
+                "UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', 0, 3, %s)",
                 (run_id, "b" * 64),
-            )
-            fid = int(cur.lastrowid)
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (fid,),
             )
             conn.commit()
             cur.close()
@@ -134,8 +127,7 @@ def test_p1_5b_lease_timeout_single_source_of_truth_takeover(tmp_path: Path) -> 
                 with db.connection() as conn:
                     cur = conn.cursor()
                     cur.execute(
-                        "SELECT lock_status FROM automation_lock "
-                        "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                        "SELECT status FROM app_locks " "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
                     )
                     locked = cur.fetchone()[0] == "LOCKED"
                     cur.close()
@@ -229,14 +221,13 @@ def test_p1_6_clock_skew_warning_offset_and_healthcheck_states(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE ftp_file_registry "
-                "SET discovered_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 48 HOUR)"
+                "UPDATE ftp_files " "SET found_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 48 HOUR)"
             )
             run3_id, _ = create_automation_run(db)
             cur.execute(
-                "UPDATE automation_runs "
-                "SET run_status = 'COMPLETED', completed_at = UTC_TIMESTAMP(), "
-                "ftp_entries_seen = 3, files_discovered = 0, clock_skew_count = 0 "
+                "UPDATE scan_runs "
+                "SET status = 'COMPLETED', completed_at = UTC_TIMESTAMP(), "
+                "ftp_entries = 3, discovered = 0, clock_skew = 0 "
                 "WHERE run_id = %s",
                 (run3_id,),
             )
@@ -252,8 +243,8 @@ def test_p1_6_clock_skew_warning_offset_and_healthcheck_states(
             cur = conn.cursor()
             for i in range(app_cfg.ops.health_max_failed_scans):
                 cur.execute(
-                    "INSERT INTO automation_runs (run_reference, run_status, started_at, "
-                    "completed_at, error_message) "
+                    "INSERT INTO scan_runs (run_ref, status, started_at, "
+                    "completed_at, error_msg) "
                     "VALUES (%s, 'FAILED', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 'ftp down')",
                     (f"RUN-FAIL-{i}",),
                 )

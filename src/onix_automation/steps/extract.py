@@ -242,26 +242,24 @@ def run_extract(ctx: StepContext) -> int | None:
                     item_checksum,
                 ) in extracted_records:
                     cur.execute(
-                        "INSERT INTO extracted_file_items "
-                        "(file_id, process_id, item_name, item_type, storage_path, "
-                        "item_path_hash, file_size, checksum, item_status, created_at) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'EXTRACTED', UTC_TIMESTAMP()) "
+                        "INSERT INTO file_items "
+                        "(file_id, kind, name, path, path_hash, size, checksum, "
+                        "status, created_at) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, 'EXTRACTED', UTC_TIMESTAMP()) "
                         "ON DUPLICATE KEY UPDATE "
-                        "process_id = VALUES(process_id), "
-                        "item_name = VALUES(item_name), "
-                        "item_type = VALUES(item_type), "
-                        "storage_path = VALUES(storage_path), "
-                        "file_size = VALUES(file_size), "
-                        "item_status = IF(checksum <> VALUES(checksum) OR checksum IS NULL "
-                        "OR item_status <> 'COMPLETED', 'EXTRACTED', 'COMPLETED'), "
-                        "error_message = IF(checksum <> VALUES(checksum) OR checksum IS NULL "
-                        "OR item_status <> 'COMPLETED', NULL, error_message), "
+                        "name = VALUES(name), "
+                        "kind = VALUES(kind), "
+                        "path = VALUES(path), "
+                        "size = VALUES(size), "
+                        "status = IF(checksum <> VALUES(checksum) OR checksum IS NULL "
+                        "OR status <> 'COMPLETED', 'EXTRACTED', 'COMPLETED'), "
+                        "error_msg = IF(checksum <> VALUES(checksum) OR checksum IS NULL "
+                        "OR status <> 'COMPLETED', NULL, error_msg), "
                         "checksum = VALUES(checksum)",
                         (
                             ctx.file_id,
-                            ctx.process_id,
-                            item_name,
                             item_type,
+                            item_name,
                             rel_path,
                             path_hash,
                             item_size,
@@ -271,29 +269,29 @@ def run_extract(ctx: StepContext) -> int | None:
                     if item_type == "XML":
                         final_item_path = str(target_dir / rel_path)
                         cur.execute(
-                            "SELECT artifact_id FROM file_artifacts "
-                            "WHERE file_id = %s AND process_id = %s "
-                            "AND artifact_type = 'EXTRACTED_XML' AND storage_path = %s "
+                            "SELECT item_id FROM file_items "
+                            "WHERE file_id = %s "
+                            "AND kind = 'EXTRACTED_XML' AND path = %s "
                             "LIMIT 1",
-                            (ctx.file_id, ctx.process_id, final_item_path),
+                            (ctx.file_id, final_item_path),
                         )
                         existing_art = cur.fetchone()
                         if existing_art is not None:
                             cur.execute(
-                                "UPDATE file_artifacts "
-                                "SET file_size = %s, checksum = %s "
-                                "WHERE artifact_id = %s",
+                                "UPDATE file_items "
+                                "SET size = %s, checksum = %s "
+                                "WHERE item_id = %s",
                                 (item_size, item_checksum, existing_art[0]),
                             )
                         else:
                             cur.execute(
-                                "INSERT INTO file_artifacts "
-                                "(file_id, process_id, artifact_type, artifact_name, "
-                                "storage_path, file_size, checksum, created_at) "
-                                "VALUES (%s, %s, 'EXTRACTED_XML', %s, %s, %s, %s, UTC_TIMESTAMP())",
+                                "INSERT INTO file_items "
+                                "(file_id, kind, name, path, path_hash, size, "
+                                "checksum, status, created_at) "
+                                "VALUES (%s, 'EXTRACTED_XML', %s, %s, NULL, %s, "
+                                "%s, NULL, UTC_TIMESTAMP())",
                                 (
                                     ctx.file_id,
-                                    ctx.process_id,
                                     item_name,
                                     final_item_path,
                                     item_size,

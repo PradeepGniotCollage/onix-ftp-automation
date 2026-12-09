@@ -61,10 +61,10 @@ def record_event(
     process_id: int | None = None,
     run_id: int | None = None,
 ) -> None:
-    """Insert an immutable event row using the database UTC_TIMESTAMP()."""
+    """Insert an immutable event row into file_history using UTC_TIMESTAMP()."""
     cur.execute(
-        "INSERT INTO file_processing_events "
-        "(file_id, process_id, run_id, event_type, event_message, created_at) "
-        "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP())",
-        (file_id, process_id, run_id, event_type, event_message),
+        "INSERT INTO file_history "
+        "(file_id, run_id, kind, name, started_at, message) "
+        "VALUES (%s, %s, 'EVENT', %s, UTC_TIMESTAMP(), %s)",
+        (file_id, run_id, event_type, event_message),
     )

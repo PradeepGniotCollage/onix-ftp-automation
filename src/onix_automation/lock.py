@@ -69,8 +69,8 @@ def apply_process_failure_in_tx(
     Returns the resulting process_status ('FAILED' or 'HOLD').
     """
     cur.execute(
-        "SELECT retry_count, max_retries FROM process_manager WHERE process_id = %s FOR UPDATE",
-        (process_id,),
+        "SELECT retries, max_retries FROM ftp_files WHERE file_id = %s FOR UPDATE",
+        (file_id,),
     )
     row = cur.fetchone()
     if row is None:
@@ -79,11 +79,11 @@ def apply_process_failure_in_tx(
     retry_count, max_retries = int(row[0]), int(row[1])
     if not increment_retry:
         cur.execute(
-            "UPDATE process_manager "
-            "SET process_status = 'FAILED', next_retry_at = UTC_TIMESTAMP(), "
-            "error_message = %s, last_heartbeat_at = NULL "
-            "WHERE process_id = %s",
-            (error_message, process_id),
+            "UPDATE ftp_files "
+            "SET status = 'FAILED', retry_at = UTC_TIMESTAMP(), "
+            "error_msg = %s, heartbeat_at = NULL "
+            "WHERE file_id = %s",
+            (error_message, file_id),
         )
         record_event(
             cur,
@@ -99,12 +99,12 @@ def apply_process_failure_in_tx(
         new_retry = retry_count + 1
         delay = compute_backoff_seconds(new_retry, backoff_base, backoff_cap)
         cur.execute(
-            "UPDATE process_manager "
-            "SET process_status = 'FAILED', retry_count = %s, "
-            "next_retry_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND), "
-            "error_message = %s, last_heartbeat_at = NULL "
-            "WHERE process_id = %s",
-            (new_retry, delay, error_message, process_id),
+            "UPDATE ftp_files "
+            "SET status = 'FAILED', retries = %s, "
+            "retry_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND), "
+            "error_msg = %s, heartbeat_at = NULL "
+            "WHERE file_id = %s",
+            (new_retry, delay, error_message, file_id),
         )
         record_event(
             cur,
@@ -127,15 +127,11 @@ def apply_process_failure_in_tx(
         )
 
     cur.execute(
-        "UPDATE process_manager "
-        "SET process_status = 'HOLD', next_retry_at = NULL, "
-        "error_message = %s, last_heartbeat_at = NULL "
-        "WHERE process_id = %s",
-        (error_message, process_id),
-    )
-    cur.execute(
-        "UPDATE ftp_file_registry SET file_status = 'FAILED' WHERE file_id = %s",
-        (file_id,),
+        "UPDATE ftp_files "
+        "SET status = 'HOLD', file_status = 'FAILED', retry_at = NULL, "
+        "error_msg = %s, heartbeat_at = NULL "
+        "WHERE file_id = %s",
+        (error_message, file_id),
     )
     record_event(
         cur,
@@ -170,17 +166,17 @@ def _recover_lost_process(
         hold_event_type="MOVED_TO_HOLD",
     )
     cur.execute(
-        "UPDATE process_step_attempts "
-        "SET step_status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
-        "error_message = 'worker lost' "
-        "WHERE process_id = %s AND step_status = 'RUNNING'",
-        (process_id,),
+        "UPDATE file_history "
+        "SET status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
+        "message = 'worker lost' "
+        "WHERE file_id = %s AND kind = 'STEP' AND status = 'RUNNING'",
+        (file_id,),
     )
     cur.execute(
-        "UPDATE extracted_file_items "
-        "SET item_status = 'EXTRACTED' "
-        "WHERE process_id = %s AND item_status = 'PROCESSING'",
-        (process_id,),
+        "UPDATE file_items "
+        "SET status = 'EXTRACTED' "
+        "WHERE file_id = %s AND status = 'PROCESSING'",
+        (file_id,),
     )
 
 
@@ -207,11 +203,11 @@ class LockManager:
             cur = conn.cursor()
             try:
                 cur.execute(
-                    "SELECT process_id, worker_id, fencing_token, lock_status, "
-                    "lease_timeout_seconds, "
+                    "SELECT file_id, worker_id, fence_token, status, "
+                    "lease_sec, "
                     "(COALESCE(heartbeat_at, locked_at) < "
                     "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)) AS is_stale "
-                    "FROM automation_lock "
+                    "FROM app_locks "
                     "WHERE lock_name = %s FOR UPDATE",
                     (self.orch_cfg.lease_timeout_seconds, GLOBAL_LOCK_NAME),
                 )
@@ -220,7 +216,7 @@ class LockManager:
                     raise RuntimeError(f"Missing global lock row {GLOBAL_LOCK_NAME!r}")
 
                 (
-                    old_process_id,
+                    old_file_id,
                     _old_worker,
                     fencing_token,
                     lock_status,
@@ -231,37 +227,31 @@ class LockManager:
                 if lock_status == "LOCKED" and not is_stale:
                     return None
 
-                if lock_status == "LOCKED" and is_stale and old_process_id is not None:
-                    cur.execute(
-                        "SELECT file_id FROM process_manager WHERE process_id = %s",
-                        (old_process_id,),
+                if lock_status == "LOCKED" and is_stale and old_file_id is not None:
+                    _recover_lost_process(
+                        cur,
+                        process_id=int(old_file_id),
+                        file_id=int(old_file_id),
+                        run_id=run_id,
+                        backoff_base=self.orch_cfg.backoff_base,
+                        backoff_cap=self.orch_cfg.backoff_cap,
                     )
-                    pm_row = cur.fetchone()
-                    if pm_row is not None:
-                        _recover_lost_process(
-                            cur,
-                            process_id=int(old_process_id),
-                            file_id=int(pm_row[0]),
-                            run_id=run_id,
-                            backoff_base=self.orch_cfg.backoff_base,
-                            backoff_cap=self.orch_cfg.backoff_cap,
-                        )
 
                 # Recover any orphan RUNNING processes not holding the lock
                 effective_lease = self.orch_cfg.lease_timeout_seconds
                 cur.execute(
-                    "SELECT process_id, file_id FROM process_manager "
-                    "WHERE process_status = 'RUNNING' "
-                    "AND (%s IS NULL OR process_id <> %s) "
-                    "AND COALESCE(last_heartbeat_at, started_at) < "
+                    "SELECT file_id FROM ftp_files "
+                    "WHERE status = 'RUNNING' "
+                    "AND (%s IS NULL OR file_id <> %s) "
+                    "AND COALESCE(heartbeat_at, started_at) < "
                     "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) "
                     "FOR UPDATE",
-                    (old_process_id, old_process_id, effective_lease),
+                    (old_file_id, old_file_id, effective_lease),
                 )
-                for orphan_pid, orphan_fid in cur.fetchall():
+                for (orphan_fid,) in cur.fetchall():
                     _recover_lost_process(
                         cur,
-                        process_id=int(orphan_pid),
+                        process_id=int(orphan_fid),
                         file_id=int(orphan_fid),
                         run_id=run_id,
                         backoff_base=self.orch_cfg.backoff_base,
@@ -272,8 +262,8 @@ class LockManager:
                 if candidate is None:
                     if lock_status == "LOCKED":
                         cur.execute(
-                            "UPDATE automation_lock "
-                            "SET lock_status = 'RELEASED', process_id = NULL, "
+                            "UPDATE app_locks "
+                            "SET status = 'RELEASED', file_id = NULL, "
                             "worker_id = NULL, released_at = UTC_TIMESTAMP() "
                             "WHERE lock_name = %s",
                             (GLOBAL_LOCK_NAME,),
@@ -282,20 +272,20 @@ class LockManager:
 
                 new_token = int(fencing_token) + 1
                 cur.execute(
-                    "UPDATE automation_lock "
-                    "SET lock_status = 'LOCKED', process_id = %s, worker_id = %s, "
-                    "fencing_token = %s, locked_at = UTC_TIMESTAMP(), "
+                    "UPDATE app_locks "
+                    "SET status = 'LOCKED', file_id = %s, worker_id = %s, "
+                    "fence_token = %s, locked_at = UTC_TIMESTAMP(), "
                     "heartbeat_at = UTC_TIMESTAMP(), released_at = NULL "
                     "WHERE lock_name = %s",
-                    (candidate.process_id, self.worker_id, new_token, GLOBAL_LOCK_NAME),
+                    (candidate.file_id, self.worker_id, new_token, GLOBAL_LOCK_NAME),
                 )
                 cur.execute(
-                    "UPDATE process_manager "
-                    "SET process_status = 'RUNNING', "
+                    "UPDATE ftp_files "
+                    "SET status = 'RUNNING', "
                     "started_at = COALESCE(started_at, UTC_TIMESTAMP()), "
-                    "last_heartbeat_at = UTC_TIMESTAMP(), next_retry_at = NULL "
-                    "WHERE process_id = %s",
-                    (candidate.process_id,),
+                    "heartbeat_at = UTC_TIMESTAMP(), retry_at = NULL "
+                    "WHERE file_id = %s",
+                    (candidate.file_id,),
                 )
                 record_event(
                     cur,
@@ -328,9 +318,9 @@ class LockManager:
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT 1 FROM automation_lock "
-                "WHERE lock_name = %s AND lock_status = 'LOCKED' "
-                "AND worker_id = %s AND fencing_token = %s "
+                "SELECT 1 FROM app_locks "
+                "WHERE lock_name = %s AND status = 'LOCKED' "
+                "AND worker_id = %s AND fence_token = %s "
                 "FOR SHARE",
                 (GLOBAL_LOCK_NAME, self.worker_id, fencing_token),
             )
@@ -347,11 +337,11 @@ class LockManager:
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE automation_lock "
-                "SET lock_status = 'RELEASED', process_id = NULL, "
+                "UPDATE app_locks "
+                "SET status = 'RELEASED', file_id = NULL, "
                 "worker_id = NULL, released_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = %s AND lock_status = 'LOCKED' "
-                "AND worker_id = %s AND fencing_token = %s",
+                "WHERE lock_name = %s AND status = 'LOCKED' "
+                "AND worker_id = %s AND fence_token = %s",
                 (GLOBAL_LOCK_NAME, self.worker_id, fencing_token),
             )
             return bool(cur.rowcount == 1)
@@ -396,6 +386,11 @@ class HeartbeatThread:
         )
         self._thread.start()
 
+    # Request the heartbeat loop to stop without waiting for thread join.
+    def request_stop(self) -> None:
+        """Signal the heartbeat thread to stop without blocking."""
+        self._stop_event.set()
+
     # Signal the background thread to stop and wait for exit.
     def stop(self, timeout: float = 5.0) -> None:
         """Signal the heartbeat thread to stop and wait for exit."""
@@ -427,23 +422,25 @@ class HeartbeatThread:
                     cur = conn.cursor()
                     try:
                         cur.execute(
-                            "UPDATE automation_lock "
+                            "UPDATE app_locks "
                             "SET heartbeat_at = UTC_TIMESTAMP() "
-                            "WHERE lock_name = %s AND lock_status = 'LOCKED' "
-                            "AND worker_id = %s AND fencing_token = %s",
+                            "WHERE lock_name = %s AND status = 'LOCKED' "
+                            "AND worker_id = %s AND fence_token = %s",
                             (GLOBAL_LOCK_NAME, self.worker_id, self.fencing_token),
                         )
                         if cur.rowcount == 0:
                             conn.rollback()
+                            if self._stop_event.is_set():
+                                return
                             self._trigger_self_fence(
-                                "0 rows updated on automation_lock (lock stolen or released)"
+                                "0 rows updated on app_locks (lock stolen or released)"
                             )
                             return
 
                         cur.execute(
-                            "UPDATE process_manager "
-                            "SET last_heartbeat_at = UTC_TIMESTAMP() "
-                            "WHERE process_id = %s AND process_status = 'RUNNING'",
+                            "UPDATE ftp_files "
+                            "SET heartbeat_at = UTC_TIMESTAMP() "
+                            "WHERE file_id = %s AND status = 'RUNNING'",
                             (self.process_id,),
                         )
                         conn.commit()

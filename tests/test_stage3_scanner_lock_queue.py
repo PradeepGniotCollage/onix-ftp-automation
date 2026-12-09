@@ -62,20 +62,17 @@ def _cleanup_test_data(db: DatabaseManager) -> None:
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE automation_lock "
-                "SET lock_status = 'RELEASED', process_id = NULL, worker_id = NULL, "
+                "UPDATE app_locks "
+                "SET status = 'RELEASED', file_id = NULL, worker_id = NULL, "
                 "locked_at = NULL, heartbeat_at = NULL, released_at = UTC_TIMESTAMP(), "
-                "lease_timeout_seconds = 300 "
+                "lease_sec = 300 "
                 "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
             )
-            cur.execute("DELETE FROM file_update_log")
-            cur.execute("DELETE FROM extracted_file_items")
-            cur.execute("DELETE FROM file_artifacts")
-            cur.execute("DELETE FROM file_processing_events")
-            cur.execute("DELETE FROM process_step_attempts")
-            cur.execute("DELETE FROM process_manager")
-            cur.execute("DELETE FROM ftp_file_registry")
-            cur.execute("DELETE FROM automation_runs")
+            cur.execute("DELETE FROM update_logs")
+            cur.execute("DELETE FROM file_items")
+            cur.execute("DELETE FROM file_history")
+            cur.execute("DELETE FROM ftp_files")
+            cur.execute("DELETE FROM scan_runs")
             conn.commit()
         finally:
             cur.close()
@@ -176,8 +173,8 @@ def test_backoff_and_ordering_query_structures() -> None:
     q_skip = build_pick_query("skip_blocked")
     q_strict = build_pick_query("strict")
     for q in (q_skip, q_strict):
-        assert "COALESCE(fr.remote_modified_at, fr.discovered_at) ASC, fr.file_id ASC" in q
-        assert "pm.retry_count <= pm.max_retries" in q
+        assert "COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC" in q
+        assert "ff.retries <= ff.max_retries" in q
     assert "FOR UPDATE SKIP LOCKED" in q_skip
     assert "FOR UPDATE SKIP LOCKED" not in q_strict
     assert "FOR UPDATE" in q_strict
@@ -302,7 +299,7 @@ def test_mysql_stage3_scanner_idempotent_and_never_touches_running() -> None:
         # Simulate RUNNING process; re-scan must not register duplicate or touch RUNNING
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("UPDATE process_manager SET process_status = 'RUNNING'")
+            cur.execute("UPDATE ftp_files SET status = 'RUNNING'")
             conn.commit()
             cur.close()
 
@@ -312,7 +309,7 @@ def test_mysql_stage3_scanner_idempotent_and_never_touches_running() -> None:
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT process_status FROM process_manager")
+            cur.execute("SELECT status FROM ftp_files")
             assert cur.fetchone()[0] == "RUNNING"
             cur.close()
     finally:
@@ -331,16 +328,11 @@ def test_mysql_stage3_two_workers_racing_on_lock() -> None:
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, file_status, dedupe_key) "
-                "VALUES (%s, 'race.zip', '/incoming/race.zip', 100, 'QUEUED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, file_status, status, "
+                "retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'race.zip', '/incoming/race.zip', 100, 'QUEUED', 'QUEUED', 0, 3, %s)",
                 (run_id, "r" * 64),
-            )
-            fid = cur.lastrowid
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (fid,),
             )
             conn.commit()
             cur.close()
@@ -380,75 +372,59 @@ def test_mysql_stage3_stale_lock_takeover_and_orphan_recovery() -> None:
             cur = conn.cursor()
             # File 1: stale lock holder
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, file_status, dedupe_key) "
-                "VALUES (%s, 'stale.zip', '/incoming/stale.zip', 100, 'DOWNLOADED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, file_status, status, "
+                "started_at, heartbeat_at, retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'stale.zip', '/incoming/stale.zip', 100, 'DOWNLOADED', 'RUNNING', "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1000 SECOND), "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND), 0, 3, %s)",
                 (run_id, "s" * 64),
             )
             f_stale = cur.lastrowid
+            p_stale = f_stale
             cur.execute(
-                "INSERT INTO process_manager "
-                "(file_id, process_status, started_at, last_heartbeat_at, "
-                "retry_count, max_retries) "
-                "VALUES (%s, 'RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1000 SECOND), "
-                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND), 0, 3)",
-                (f_stale,),
-            )
-            p_stale = cur.lastrowid
-            cur.execute(
-                "INSERT INTO process_step_attempts "
-                "(process_id, run_id, step_name, attempt_number, step_status, started_at) "
-                "VALUES (%s, %s, 'ONIX_ENGINE', 1, 'RUNNING', UTC_TIMESTAMP())",
-                (p_stale, run_id),
+                "INSERT INTO file_history "
+                "(file_id, run_id, kind, name, attempt_no, status, started_at) "
+                "VALUES (%s, %s, 'STEP', 'ONIX_ENGINE', 1, 'RUNNING', UTC_TIMESTAMP())",
+                (f_stale, run_id),
             )
             cur.execute(
-                "INSERT INTO extracted_file_items "
-                "(file_id, process_id, item_name, item_type, storage_path, item_path_hash, "
-                "file_size, item_status) "
-                "VALUES (%s, %s, 'x.xml', 'XML', 'x.xml', %s, 10, 'PROCESSING')",
-                (f_stale, p_stale, "x" * 64),
+                "INSERT INTO file_items "
+                "(file_id, kind, name, path, path_hash, size, status) "
+                "VALUES (%s, 'XML', 'x.xml', 'x.xml', %s, 10, 'PROCESSING')",
+                (f_stale, "x" * 64),
             )
             cur.execute(
-                "UPDATE automation_lock "
-                "SET lock_status = 'LOCKED', process_id = %s, worker_id = 'dead-worker', "
-                "fencing_token = 5, "
+                "UPDATE app_locks "
+                "SET status = 'LOCKED', file_id = %s, worker_id = 'dead-worker', "
+                "fence_token = 5, "
                 "locked_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1000 SECOND), "
                 "heartbeat_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND) "
                 "WHERE lock_name = 'ONIX_GLOBAL_LOCK'",
-                (p_stale,),
+                (f_stale,),
             )
 
             # File 2: orphan RUNNING process (not holding lock)
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, file_status, dedupe_key) "
-                "VALUES (%s, 'orphan.zip', '/incoming/orphan.zip', 100, 'DOWNLOADED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, file_status, status, "
+                "started_at, heartbeat_at, retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'orphan.zip', '/incoming/orphan.zip', 100, 'DOWNLOADED', 'RUNNING', "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1000 SECOND), "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND), 0, 3, %s)",
                 (run_id, "o" * 64),
-            )
-            f_orp = cur.lastrowid
-            cur.execute(
-                "INSERT INTO process_manager "
-                "(file_id, process_status, started_at, last_heartbeat_at, "
-                "retry_count, max_retries) "
-                "VALUES (%s, 'RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1000 SECOND), "
-                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND), 0, 3)",
-                (f_orp,),
             )
             p_orp = cur.lastrowid
 
             # File 3: eligible QUEUED file
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, file_status, dedupe_key) "
-                "VALUES (%s, 'next.zip', '/incoming/next.zip', 100, 'QUEUED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, file_status, status, "
+                "retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'next.zip', '/incoming/next.zip', 100, 'QUEUED', 'QUEUED', 0, 3, %s)",
                 (run_id, "n" * 64),
             )
             f_next = cur.lastrowid
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (f_next,),
-            )
             conn.commit()
             cur.close()
 
@@ -461,28 +437,26 @@ def test_mysql_stage3_stale_lock_takeover_and_orphan_recovery() -> None:
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT process_status, retry_count, next_retry_at, error_message "
-                "FROM process_manager WHERE process_id = %s",
+                "SELECT status, retries, retry_at, error_msg " "FROM ftp_files WHERE file_id = %s",
                 (p_stale,),
             )
             st, rc, nra, err = cur.fetchone()
             assert st == "FAILED" and rc == 1 and nra is not None and err == "worker lost"
 
             cur.execute(
-                "SELECT step_status, error_message FROM process_step_attempts "
-                "WHERE process_id = %s",
+                "SELECT status, message FROM file_history " "WHERE file_id = %s AND kind = 'STEP'",
                 (p_stale,),
             )
             assert cur.fetchone() == ("FAILED", "worker lost")
 
             cur.execute(
-                "SELECT item_status FROM extracted_file_items WHERE process_id = %s",
+                "SELECT status FROM file_items WHERE file_id = %s",
                 (p_stale,),
             )
             assert cur.fetchone() == ("EXTRACTED",)
 
             cur.execute(
-                "SELECT process_status, next_retry_at FROM process_manager WHERE process_id = %s",
+                "SELECT status, retry_at FROM ftp_files WHERE file_id = %s",
                 (p_orp,),
             )
             ost, onra = cur.fetchone()
@@ -505,16 +479,12 @@ def test_mysql_stage3_fenced_worker_and_heartbeat_detects_stolen_lock() -> None:
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, file_status, dedupe_key) "
-                "VALUES (%s, 'fence.zip', '/incoming/fence.zip', 100, 'QUEUED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, file_status, status, "
+                "retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'fence.zip', '/incoming/fence.zip', 100, "
+                "'QUEUED', 'QUEUED', 0, 3, %s)",
                 (run_id, "f" * 64),
-            )
-            fid = cur.lastrowid
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (fid,),
             )
             conn.commit()
             cur.close()
@@ -540,8 +510,8 @@ def test_mysql_stage3_fenced_worker_and_heartbeat_detects_stolen_lock() -> None:
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE automation_lock "
-                "SET worker_id = 'worker-b', fencing_token = fencing_token + 1 "
+                "UPDATE app_locks "
+                "SET worker_id = 'worker-b', fence_token = fence_token + 1 "
                 "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
@@ -568,39 +538,29 @@ def test_mysql_stage3_retry_boundary_lte_and_ordering_modes() -> None:
         run_id, _ = create_automation_run(db)
         with db.connection() as conn:
             cur = conn.cursor()
-            # Older file on HOLD (NULL remote_modified_at -> ordered by discovered_at)
+            # Older file on HOLD (NULL remote_mtime -> ordered by found_at)
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, "
-                "remote_modified_at, discovered_at, file_status, dedupe_key) "
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, "
+                "remote_mtime, found_at, file_status, status, retries, max_retries, dedupe_key) "
                 "VALUES (%s, 'older_hold.zip', '/incoming/older_hold.zip', 100, "
-                "NULL, '2026-12-05 01:00:00', 'FAILED', %s)",
+                "NULL, '2026-12-05 01:00:00', 'FAILED', 'HOLD', 3, 3, %s)",
                 (run_id, "1" * 64),
             )
-            f_hold = cur.lastrowid
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'HOLD', 3, 3)",
-                (f_hold,),
-            )
 
-            # Newer file at retry_count == max_retries (3 == 3) with due next_retry_at
+            # Newer file at retry_count == max_retries (3 == 3) with due retry_at
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, "
-                "remote_modified_at, discovered_at, file_status, dedupe_key) "
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, "
+                "remote_mtime, found_at, file_status, status, retries, max_retries, "
+                "retry_at, dedupe_key) "
                 "VALUES (%s, 'retry3.zip', '/incoming/retry3.zip', 100, "
-                "'2026-12-05 02:00:00', '2026-12-05 02:00:00', 'QUEUED', %s)",
+                "'2026-12-05 02:00:00', '2026-12-05 02:00:00', 'QUEUED', 'FAILED', 3, 3, "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 SECOND), %s)",
                 (run_id, "2" * 64),
             )
             f_retry3 = cur.lastrowid
-            cur.execute(
-                "INSERT INTO process_manager "
-                "(file_id, process_status, retry_count, max_retries, next_retry_at) "
-                "VALUES (%s, 'FAILED', 3, 3, DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 SECOND))",
-                (f_retry3,),
-            )
-            p_retry3 = cur.lastrowid
+            p_retry3 = f_retry3
             conn.commit()
             cur.close()
 
@@ -736,29 +696,23 @@ def test_mysql_stage3_stale_takeover_exhausted_retries_records_worker_lost_and_h
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, file_status, dedupe_key) "
-                "VALUES (%s, 'exhausted.zip', '/incoming/exhausted.zip', 100, 'DOWNLOADED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, file_status, status, "
+                "started_at, heartbeat_at, retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'exhausted.zip', '/incoming/exhausted.zip', 100, 'DOWNLOADED', "
+                "'RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1000 SECOND), "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND), 3, 3, %s)",
                 (run_id, "e" * 64),
             )
             f_ex = cur.lastrowid
             cur.execute(
-                "INSERT INTO process_manager "
-                "(file_id, process_status, started_at, last_heartbeat_at, "
-                "retry_count, max_retries) "
-                "VALUES (%s, 'RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1000 SECOND), "
-                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND), 3, 3)",
-                (f_ex,),
-            )
-            p_ex = cur.lastrowid
-            cur.execute(
-                "UPDATE automation_lock "
-                "SET lock_status = 'LOCKED', process_id = %s, worker_id = 'dead-worker', "
-                "fencing_token = 10, "
+                "UPDATE app_locks "
+                "SET status = 'LOCKED', file_id = %s, worker_id = 'dead-worker', "
+                "fence_token = 10, "
                 "locked_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1000 SECOND), "
                 "heartbeat_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND) "
                 "WHERE lock_name = 'ONIX_GLOBAL_LOCK'",
-                (p_ex,),
+                (f_ex,),
             )
             conn.commit()
             cur.close()
@@ -769,21 +723,15 @@ def test_mysql_stage3_stale_takeover_exhausted_retries_records_worker_lost_and_h
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT process_status, retry_count, next_retry_at "
-                "FROM process_manager WHERE process_id = %s",
-                (p_ex,),
-            )
-            assert cur.fetchone() == ("HOLD", 3, None)
-
-            cur.execute(
-                "SELECT file_status FROM ftp_file_registry WHERE file_id = %s",
+                "SELECT status, retries, retry_at, file_status "
+                "FROM ftp_files WHERE file_id = %s",
                 (f_ex,),
             )
-            assert cur.fetchone() == ("FAILED",)
+            assert cur.fetchone() == ("HOLD", 3, None, "FAILED")
 
             cur.execute(
-                "SELECT event_type FROM file_processing_events "
-                "WHERE file_id = %s ORDER BY event_id ASC",
+                "SELECT name FROM file_history "
+                "WHERE file_id = %s AND kind = 'EVENT' ORDER BY history_id ASC",
                 (f_ex,),
             )
             events = [r[0] for r in cur.fetchall()]

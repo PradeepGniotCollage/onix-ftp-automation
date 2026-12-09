@@ -109,7 +109,11 @@ Configure `CODE_UPDATER_ADAPTER` and `ONIX_ENGINE_ADAPTER` in `.env`:
 ## 5. Choosing `ORDERING_MODE`
 
 - `skip_blocked` (default): `HOLD` or waiting-for-retry (`FAILED`) files do not block newer `QUEUED` files. Best when daily ONIX batches are independent.
-- `strict`: Processes the oldest non-`COMPLETED`/non-`SKIPPED` file strictly in `COALESCE(remote_modified_at, discovered_at) ASC, file_id ASC` order. If the head file is `HOLD`, `RUNNING`, or waiting for `next_retry_at`, no newer file is picked (and `healthcheck` reports a warning). Use this when full/update ONIX files must apply in strict chronological order.
+- `strict`: Processes the oldest non-`COMPLETED`/non-`SKIPPED` file strictly in `(file_seq IS NULL) ASC, file_seq ASC, COALESCE(remote_mtime, found_at) ASC, file_id ASC` order (numeric filename sequence primary, FTP modified time secondary, `file_id ASC` tie-breaker; unsequenced filenames sort after valid sequenced files). If the head file is `HOLD`, `RUNNING`, or waiting for `retry_at`, no newer file is picked (and `healthcheck` reports a warning). Use this when full/update ONIX files must apply in strict chronological/sequence order.
+
+### 5.1 Scheduled 3x Daily FTP Scanning & Internal SMTP Notifications
+- **Scheduled Scanner (`daemon`)**: Executes FTP discovery, two-pass stability checks, sequence sorting, and registration on **3 unique daily slots** configured via `FTP_SCAN_TIMES` (default `10:00,14:00,18:00`) in `FTP_SCAN_TIMEZONE` (default `Asia/Kolkata`), separate from `Worker.process_queued_files()`. Slot execution and notification state are persisted on `scan_runs`, and `GET_LOCK` fails closed if DB locking fails.
+- **Email Notifications**: Uses **Internal SMTP only** (`mail.bookswagon.in:587`) with `STARTTLS` + `ssl.create_default_context()` and strict mandatory sender identity (`INTERNAL_EMAIL_USER=pradeep.jaiswal@bookswagon.in`, `EMAIL_FROM=pradeep.jaiswal@bookswagon.in`). Gmail SMTP is never used. `EMAIL_ENABLED=false` and `EMAIL_TEST_MODE=true` are the safe defaults; in `APP_ENV=production`, if `EMAIL_ENABLED=true`, `EMAIL_TEST_MODE` must be `false` and `SMTP_USE_TLS` must be `true`. Failed notifications for completed/partial scans are retried boundedly without re-scanning FTP or duplicating accepted notifications.
 
 ---
 
@@ -120,12 +124,24 @@ Configure `CODE_UPDATER_ADAPTER` and `ONIX_ENGINE_ADAPTER` in `.env`:
 
 ---
 
-## 7. Least-Privilege Database Users & Migrations
+## 7. Least-Privilege Database Users, Consolidated Schema & Migrations
 
-Migrations live in [`db/migrations/`](db/migrations/) (`V001`–`V005`) and are applied under `GET_LOCK('onix_migrations', timeout)` with SHA-256 checksum verification:
+The tracking schema lives in [`db/migrations/V001__core_schema.sql`](db/migrations/V001__core_schema.sql) (6 operational InnoDB tables: `scan_runs`, `ftp_files`, `file_history`, `file_items`, `update_logs`, `app_locks` + `schema_migrations`), applied under `GET_LOCK('onix_migrations', timeout)` with SHA-256 checksum verification:
 
 ```bash
 python -m onix_automation.main migrate
+```
+
+```mermaid
+erDiagram
+    scan_runs ||--o{ ftp_files : "discovers"
+    scan_runs ||--o{ file_history : "logs"
+    ftp_files ||--o{ file_history : "tracks"
+    ftp_files ||--o{ file_items : "contains"
+    ftp_files ||--o{ update_logs : "records"
+    ftp_files ||--o{ app_locks : "locked_by"
+    file_history ||--o{ update_logs : "attempt"
+    file_items ||--o{ update_logs : "updates"
 ```
 
 Provision least-privilege users using the template [`db/grants.sql`](db/grants.sql) and [`scripts/render_grants.py`](scripts/render_grants.py):
@@ -161,9 +177,19 @@ Provision least-privilege users using the template [`db/grants.sql`](db/grants.s
 
 | Symptom | Cause | Resolution |
 |---|---|---|
-| `healthcheck` returns `2` (`stale_lock_beyond_lease`) | Worker crashed or lost network | Next `run-once` / `daemon` cycle automatically takes over the stale lock, increments `fencing_token`, marks `RUNNING` attempts `FAILED` (`worker lost`), resets `PROCESSING` items to `EXTRACTED`, and schedules retry or `HOLD`. |
-| File stuck in `HOLD` | Corrupt/malicious ZIP or retries exhausted | Inspect `error_message` in `process_manager` / `status`. Fix upstream or run `requeue --file-id N [--from-download]`, or permanently bypass with `skip --file-id N --reason "..."`. |
+| `healthcheck` returns `2` (`stale_lock_beyond_lease`) | Worker crashed or lost network | Next `run-once` / `daemon` cycle automatically takes over the stale lock, increments `fence_token`, marks `RUNNING` attempts `FAILED` (`worker lost`), resets `PROCESSING` items to `EXTRACTED`, and schedules retry or `HOLD`. |
+| File stuck in `HOLD` | Corrupt/malicious ZIP or retries exhausted | Inspect `error_msg` in `ftp_files` / `status`. Fix upstream or run `requeue --file-id N [--from-download]`, or permanently bypass with `skip --file-id N --reason "..."`. |
 | `strict` mode not picking new files | Head file is `HOLD` or waiting for retry | Run `status` to identify the blocking `file_id`, then `requeue` or `skip` it. |
 | Leftover `.old-*` or `.staging-*` dirs | Crash during `EXTRACT` publish | Automatically recovered/cleaned on the next `EXTRACT` run or via `cleanup`. |
-| `Insufficient disk space` (`FAILED`) | Volume below `MIN_FREE_DISK_BYTES` | Free disk space or run `cleanup`; file will automatically retry after `next_retry_at`. |
-| `MigrationError: half-applied DDL` or checksum mismatch | Manual edit to applied SQL or crash mid-DDL | Inspect `schema_migrations` (`status IN ('STARTED','FAILED')`) and database state; never edit already-applied `V001`–`V005` files (add a new `V006__*.sql` instead). |
+| `Insufficient disk space` (`FAILED`) | Volume below `MIN_FREE_DISK_BYTES` | Free disk space or run `cleanup`; file will automatically retry after `retry_at`. |
+| `MigrationError: half-applied DDL` or checksum mismatch | Manual edit to applied SQL or crash mid-DDL | Inspect `schema_migrations` (`status IN ('STARTED','FAILED')`) and database state; never edit an already-applied migration file (add a new `V002__*.sql` instead). |
+
+---
+
+## 10. Clean Release Packaging & Adapter Status
+
+- **Clean Release Packaging**: Build and verify source-only release archives (excluding `.env`, `.venv`, `.git`, `storage/`, and caches):
+  ```bash
+  python scripts/check_release_clean.py --build-archive dist/onix-release.zip
+  ```
+- **Adapter & Production Readiness Note**: `StubCodeUpdaterAdapter` and `StubOnixEngineAdapter` are stub adapters for dev/test only (`APP_ENV=production` rejects stubs). Real business-table processing requires configuring `CliAdapter` or `PythonServiceAdapter` against the external ONIX parser.

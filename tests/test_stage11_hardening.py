@@ -230,25 +230,19 @@ def test_h7_status_snapshot_and_alerts_sql_monitoring(tmp_path: Path) -> None:
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE automation_runs "
+                "UPDATE scan_runs "
                 "SET started_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 40 MINUTE), "
-                "clock_skew_count = 2 "
+                "clock_skew = 2 "
                 "WHERE run_id = %s",
                 (run_id,),
             )
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, "
-                "discovered_at, file_status, dedupe_key) "
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, "
+                "found_at, file_status, status, retries, max_retries, dedupe_key) "
                 "VALUES (%s, 'old.zip', '/incoming/old.zip', 100, "
-                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 26 HOUR), 'QUEUED', %s)",
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 26 HOUR), 'QUEUED', 'QUEUED', 0, 3, %s)",
                 (run_id, "c" * 64),
-            )
-            fid = int(cur.lastrowid)
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (fid,),
             )
             conn.commit()
             cur.close()

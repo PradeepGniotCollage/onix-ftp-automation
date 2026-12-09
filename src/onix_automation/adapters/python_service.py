@@ -150,6 +150,7 @@ class PythonServiceAdapter(ComponentAdapter):
             proc.join(timeout=2)
             if proc.is_alive():
                 proc.kill()
+                proc.join(timeout=1)
 
     # Process item.
     def process_item(self, ctx: ItemContext) -> ItemResult:
@@ -228,3 +229,8 @@ class PythonServiceAdapter(ComponentAdapter):
         finally:
             with self._lock:
                 self._active_proc = None
+            try:
+                q.close()
+                q.join_thread()
+            except Exception:
+                pass

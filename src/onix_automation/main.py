@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -19,15 +20,23 @@ from onix_automation.config import AppConfig, DbConfig, load_env
 from onix_automation.db import DatabaseManager
 from onix_automation.errors import ConfigError
 from onix_automation.events import LogContextFilter, record_event
+from onix_automation.ftp_client import FtpClient
 from onix_automation.migrations import MigrationRunner
 from onix_automation.scanner import create_automation_run
-from onix_automation.worker import Worker, cleanup_orphaned_runs, install_signal_handlers
+from onix_automation.scheduler import ScheduledFtpScanner
+from onix_automation.worker import (
+    Worker,
+    cleanup_orphaned_runs,
+    finalize_failed_run,
+    install_signal_handlers,
+    recompute_run_counters,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class _JsonFormatter(logging.Formatter):
-    # Format.
+    # Format.	Log ko JSON format mein convert karna
     def format(self, record: logging.LogRecord) -> str:
         payload = {
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
@@ -41,13 +50,16 @@ class _JsonFormatter(logging.Formatter):
         return json.dumps(payload)
 
 
-# Configure root logging with console + rotating file handler.
+# Configure root logging with console + rotating file handler. Logging setup karna
 def configure_logging(log_dir: Path, level: str, fmt: str) -> None:
     """Configure root logging with console + rotating file handler."""
     log_dir.mkdir(parents=True, exist_ok=True)
     root = logging.getLogger()
     root.setLevel(getattr(logging, level, logging.INFO))
-    root.handlers.clear()
+    for existing in list(root.handlers):
+        root.removeHandler(existing)
+        with contextlib.suppress(Exception):
+            existing.close()
 
     ctx_filter = LogContextFilter()
     formatter: logging.Formatter
@@ -75,7 +87,7 @@ def configure_logging(log_dir: Path, level: str, fmt: str) -> None:
     root.addHandler(rotating)
 
 
-# Requeue a file ONLY if process_status='HOLD'. Returns True if updated.
+# Requeue a file ONLY if process_status='HOLD'.
 def requeue_hold_file(
     app_cfg: AppConfig,
     db: DatabaseManager,
@@ -85,40 +97,23 @@ def requeue_hold_file(
 ) -> bool:
     """Requeue a file ONLY if process_status='HOLD'. Returns True if updated."""
 
-    # Run this database operation inside a retryable transaction.
+    # Run this database operation inside a retryable transaction.Database transaction execute karna
     def _op(conn: Any) -> bool:
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE process_manager "
-                "SET process_status = 'QUEUED', retry_count = 0, "
-                "next_retry_at = NULL, error_message = NULL "
-                "WHERE file_id = %s AND process_status = 'HOLD'",
-                (file_id,),
+                "UPDATE ftp_files "
+                "SET status = 'QUEUED', retries = 0, "
+                "retry_at = NULL, error_msg = NULL, "
+                "checksum = IF(%s, NULL, checksum), "
+                "file_status = IF(%s OR checksum IS NULL, 'QUEUED', 'DOWNLOADED') "
+                "WHERE file_id = %s AND status = 'HOLD'",
+                (from_download, from_download, file_id),
             )
             if cur.rowcount != 1:
                 return False
 
-            cur.execute(
-                "SELECT process_id FROM process_manager WHERE file_id = %s",
-                (file_id,),
-            )
-            process_id = int(cur.fetchone()[0])
-
-            if from_download:
-                cur.execute(
-                    "UPDATE ftp_file_registry "
-                    "SET checksum = NULL, file_status = 'QUEUED' "
-                    "WHERE file_id = %s",
-                    (file_id,),
-                )
-            else:
-                cur.execute(
-                    "UPDATE ftp_file_registry "
-                    "SET file_status = IF(checksum IS NULL, 'QUEUED', 'DOWNLOADED') "
-                    "WHERE file_id = %s",
-                    (file_id,),
-                )
+            process_id = file_id
 
             record_event(
                 cur,
@@ -145,7 +140,7 @@ def requeue_hold_file(
     return updated
 
 
-# Skip a HOLD file permanently ONLY if process_status='HOLD'.
+# Skip a HOLD file permanently ONLY if process_status='HOLD'.HOLD file ko permanently skip karna
 def skip_hold_file(
     db: DatabaseManager,
     *,
@@ -159,19 +154,15 @@ def skip_hold_file(
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE process_manager "
-                "SET process_status = 'SKIPPED', completed_at = UTC_TIMESTAMP(), "
-                "next_retry_at = NULL, error_message = %s "
-                "WHERE file_id = %s AND process_status = 'HOLD'",
+                "UPDATE ftp_files "
+                "SET status = 'SKIPPED', completed_at = UTC_TIMESTAMP(), "
+                "retry_at = NULL, error_msg = %s "
+                "WHERE file_id = %s AND status = 'HOLD'",
                 (reason, file_id),
             )
             if cur.rowcount != 1:
                 return False
-            cur.execute(
-                "SELECT process_id FROM process_manager WHERE file_id = %s",
-                (file_id,),
-            )
-            process_id = int(cur.fetchone()[0])
+            process_id = file_id
             record_event(
                 cur,
                 file_id=file_id,
@@ -186,7 +177,7 @@ def skip_hold_file(
     return db.run_with_retry(_op, operation_name="skip_hold_file")
 
 
-# Read-only status summary (active file, queue length, HOLD files, last run, health).
+# Automation ki current status report lena
 def get_status_snapshot(
     db: DatabaseManager,
     *,
@@ -198,33 +189,29 @@ def get_status_snapshot(
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT al.lock_status, al.worker_id, al.fencing_token, "
-                "pm.file_id, fr.remote_file_name, pm.current_step "
-                "FROM automation_lock al "
-                "LEFT JOIN process_manager pm ON pm.process_id = al.process_id "
-                "LEFT JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
+                "SELECT al.status, al.worker_id, al.fence_token, "
+                "ff.file_id, ff.file_name, ff.step "
+                "FROM app_locks al "
+                "LEFT JOIN ftp_files ff ON ff.file_id = al.file_id "
                 "WHERE al.lock_name = 'ONIX_GLOBAL_LOCK'"
             )
             lock_row = cur.fetchone()
             cur.execute(
-                "SELECT COUNT(*), TIMESTAMPDIFF(SECOND, MIN(fr.discovered_at), UTC_TIMESTAMP()) "
-                "FROM process_manager pm "
-                "JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
-                "WHERE pm.process_status IN ('QUEUED', 'FAILED')"
+                "SELECT COUNT(*), TIMESTAMPDIFF(SECOND, MIN(found_at), UTC_TIMESTAMP()) "
+                "FROM ftp_files "
+                "WHERE status IN ('QUEUED', 'FAILED')"
             )
             q_row = cur.fetchone()
             queue_len = int(q_row[0]) if q_row else 0
             oldest_queued_age_seconds = int(q_row[1]) if q_row and q_row[1] is not None else None
             cur.execute(
-                "SELECT COUNT(*) FROM automation_runs "
-                "WHERE run_status = 'RUNNING' "
+                "SELECT COUNT(*) FROM scan_runs "
+                "WHERE status = 'RUNNING' "
                 "AND started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
                 (stuck_threshold,),
             )
             stuck_running_runs = int(cur.fetchone()[0])
-            cur.execute(
-                "SELECT MAX(completed_at) FROM process_manager WHERE process_status = 'COMPLETED'"
-            )
+            cur.execute("SELECT MAX(completed_at) FROM ftp_files WHERE status = 'COMPLETED'")
             last_completed_row = cur.fetchone()
             last_completed_at = (
                 str(last_completed_row[0])
@@ -232,19 +219,18 @@ def get_status_snapshot(
                 else None
             )
             cur.execute(
-                "SELECT pm.file_id, fr.remote_file_name, pm.error_message "
-                "FROM process_manager pm "
-                "JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
-                "WHERE pm.process_status = 'HOLD' ORDER BY pm.file_id ASC"
+                "SELECT file_id, file_name, error_msg "
+                "FROM ftp_files "
+                "WHERE status = 'HOLD' ORDER BY file_id ASC"
             )
             hold_files = [
                 {"file_id": r[0], "file_name": r[1], "error": r[2]} for r in cur.fetchall()
             ]
             cur.execute(
-                "SELECT run_reference, run_status, started_at, completed_at, "
-                "files_discovered, files_queued, files_completed, files_failed, "
-                "clock_skew_count "
-                "FROM automation_runs ORDER BY run_id DESC LIMIT 1"
+                "SELECT run_ref, status, started_at, completed_at, "
+                "discovered, queued, completed, failed, "
+                "clock_skew "
+                "FROM scan_runs ORDER BY run_id DESC LIMIT 1"
             )
             lr = cur.fetchone()
             ftp_clock_skew_suspected = bool(lr and lr[8] and int(lr[8]) > 0)
@@ -298,8 +284,8 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
             try:
                 # 1. Stale lock beyond lease (configured LEASE_TIMEOUT_SECONDS is source of truth)
                 cur.execute(
-                    "SELECT worker_id, process_id FROM automation_lock "
-                    "WHERE lock_name = 'ONIX_GLOBAL_LOCK' AND lock_status = 'LOCKED' "
+                    "SELECT worker_id, file_id FROM app_locks "
+                    "WHERE lock_name = 'ONIX_GLOBAL_LOCK' AND status = 'LOCKED' "
                     "AND COALESCE(heartbeat_at, locked_at) < "
                     "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
                     (app_cfg.orch.lease_timeout_seconds,),
@@ -309,9 +295,9 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
 
                 # 2. Stuck RUNNING process without heartbeat
                 cur.execute(
-                    "SELECT COUNT(*) FROM process_manager "
-                    "WHERE process_status = 'RUNNING' "
-                    "AND COALESCE(last_heartbeat_at, started_at) < "
+                    "SELECT COUNT(*) FROM ftp_files "
+                    "WHERE status = 'RUNNING' "
+                    "AND COALESCE(heartbeat_at, started_at) < "
                     "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
                     (app_cfg.orch.lease_timeout_seconds,),
                 )
@@ -319,7 +305,7 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                     criticals.append("process_stuck_running")
 
                 # 3. HOLD files
-                cur.execute("SELECT COUNT(*) FROM process_manager WHERE process_status = 'HOLD'")
+                cur.execute("SELECT COUNT(*) FROM ftp_files WHERE status = 'HOLD'")
                 hold_count = int(cur.fetchone()[0])
                 if hold_count > 0:
                     warnings.append(f"hold_files_exist:{hold_count}")
@@ -327,12 +313,12 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                 # 4. Strict-mode block
                 if app_cfg.orch.ordering_mode == "strict":
                     cur.execute(
-                        "SELECT pm.file_id, pm.process_status, pm.next_retry_at "
-                        "FROM process_manager pm "
-                        "JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
-                        "WHERE pm.process_status NOT IN ('COMPLETED', 'SKIPPED') "
-                        "ORDER BY COALESCE(fr.remote_modified_at, fr.discovered_at) ASC, "
-                        "fr.file_id ASC LIMIT 1"
+                        "SELECT file_id, status, retry_at "
+                        "FROM ftp_files "
+                        "WHERE status NOT IN ('COMPLETED', 'SKIPPED') "
+                        "ORDER BY (file_seq IS NULL) ASC, file_seq ASC, "
+                        "COALESCE(remote_mtime, found_at) ASC, "
+                        "file_id ASC LIMIT 1"
                     )
                     head = cur.fetchone()
                     if head is not None:
@@ -348,12 +334,12 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                                     warnings.append(f"strict_mode_blocked_by_file_id:{head_fid}")
 
                 # 5. Idle too long while files queued
-                cur.execute("SELECT COUNT(*) FROM process_manager WHERE process_status = 'QUEUED'")
+                cur.execute("SELECT COUNT(*) FROM ftp_files WHERE status = 'QUEUED'")
                 queued_count = int(cur.fetchone()[0])
                 if queued_count > 0:
                     cur.execute(
-                        "SELECT COUNT(*) FROM process_manager "
-                        "WHERE process_status = 'COMPLETED' "
+                        "SELECT COUNT(*) FROM ftp_files "
+                        "WHERE status = 'COMPLETED' "
                         "AND completed_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
                         (app_cfg.ops.health_max_idle_hours,),
                     )
@@ -362,7 +348,7 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
 
                 # 6. Consecutive failed scans
                 cur.execute(
-                    "SELECT run_status FROM automation_runs " "ORDER BY run_id DESC LIMIT %s",
+                    "SELECT status FROM scan_runs ORDER BY run_id DESC LIMIT %s",
                     (app_cfg.ops.health_max_failed_scans,),
                 )
                 recent_statuses = [str(r[0]) for r in cur.fetchall()]
@@ -373,8 +359,8 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
 
                 # 7. Latest scan clock skew & scan_sees_nothing
                 cur.execute(
-                    "SELECT ftp_entries_seen, files_discovered, clock_skew_count "
-                    "FROM automation_runs ORDER BY run_id DESC LIMIT 1"
+                    "SELECT ftp_entries, discovered, clock_skew "
+                    "FROM scan_runs ORDER BY run_id DESC LIMIT 1"
                 )
                 latest_run = cur.fetchone()
                 if latest_run is not None:
@@ -387,46 +373,9 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                         and int(discovered or 0) == 0
                     ):
                         cur.execute(
-                            "SELECT COUNT(*) FROM process_manager pm "
-                            "JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
-                            "WHERE pm.process_status IN ('QUEUED', 'FAILED') "
-                            "AND fr.discovered_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
-                            (app_cfg.ops.health_max_idle_hours,),
-                        )
-                        if int(cur.fetchone()[0]) > 0:
-                            warnings.append("scan_sees_nothing")
-
-                # 6. Consecutive failed scans
-                cur.execute(
-                    "SELECT run_status FROM automation_runs " "ORDER BY run_id DESC LIMIT %s",
-                    (app_cfg.ops.health_max_failed_scans,),
-                )
-                recent_statuses = [str(r[0]) for r in cur.fetchall()]
-                if len(recent_statuses) == app_cfg.ops.health_max_failed_scans and all(
-                    s == "FAILED" for s in recent_statuses
-                ):
-                    criticals.append("consecutive_failed_scans")
-
-                # 7. Latest scan clock skew & scan_sees_nothing
-                cur.execute(
-                    "SELECT ftp_entries_seen, files_discovered, clock_skew_count "
-                    "FROM automation_runs ORDER BY run_id DESC LIMIT 1"
-                )
-                latest_run = cur.fetchone()
-                if latest_run is not None:
-                    entries_seen, discovered, skew_cnt = latest_run
-                    if skew_cnt and int(skew_cnt) > 0:
-                        warnings.append("ftp_clock_skew_suspected")
-                    if (
-                        entries_seen is not None
-                        and int(entries_seen) > 0
-                        and int(discovered or 0) == 0
-                    ):
-                        cur.execute(
-                            "SELECT COUNT(*) FROM process_manager pm "
-                            "JOIN ftp_file_registry fr ON fr.file_id = pm.file_id "
-                            "WHERE pm.process_status IN ('QUEUED', 'FAILED') "
-                            "AND fr.discovered_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
+                            "SELECT COUNT(*) FROM ftp_files "
+                            "WHERE status IN ('QUEUED', 'FAILED') "
+                            "AND found_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
                             (app_cfg.ops.health_max_idle_hours,),
                         )
                         if int(cur.fetchone()[0]) > 0:
@@ -473,9 +422,55 @@ def format_status_text(snap: dict[str, Any]) -> str:
 
 
 _CLEANUP_LOCK = threading.Lock()
+_DOWNLOAD_WORKER_LOCK = threading.Lock()
 
 
-# Run retention cleanup if interval has elapsed, without overlapping or crashing.
+# Poll and run sequential download/processing worker every DOWNLOAD_POLL_INTERVAL_SECONDS.
+def maybe_run_download_worker(
+    app_cfg: AppConfig,
+    db: DatabaseManager,
+    worker: Worker,
+    *,
+    last_poll_at: float | None,
+    now_monotonic: float | None = None,
+) -> float:
+    """Poll DB for eligible queued ZIPs on DOWNLOAD_POLL_INTERVAL_SECONDS without overlap."""
+    interval = app_cfg.ops.download_poll_interval_seconds
+    now = time.monotonic() if now_monotonic is None else now_monotonic
+    if last_poll_at is not None and (now - last_poll_at) < interval:
+        return last_poll_at
+    if not _DOWNLOAD_WORKER_LOCK.acquire(blocking=False):
+        logger.debug("Skipping download worker poll: previous poll still running")
+        return last_poll_at if last_poll_at is not None else now
+    try:
+        if not worker.shutdown_event.is_set() and _has_eligible_queued_files(
+            db, app_cfg.orch.ordering_mode
+        ):
+            proc_run_id, _proc_run_ref = create_automation_run(db)
+            try:
+                ftp_client = FtpClient(
+                    app_cfg.ftp,
+                    alert_webhook_url=app_cfg.ops.alert_webhook_url,
+                )
+                with ftp_client:
+                    worker.process_queued_files(run_id=proc_run_id, ftp_client=ftp_client)
+                recompute_run_counters(db, proc_run_id)
+            except Exception as exc:
+                try:
+                    finalize_failed_run(db, proc_run_id, str(exc))
+                except Exception as fin_exc:
+                    logger.warning(
+                        "Failed to finalize download-worker run_id=%s as FAILED: %s",
+                        proc_run_id,
+                        fin_exc,
+                    )
+                raise
+        return now
+    finally:
+        _DOWNLOAD_WORKER_LOCK.release()
+
+
+# Scheduled cleanup chalana.
 def maybe_run_daemon_cleanup(
     app_cfg: AppConfig,
     db: DatabaseManager,
@@ -508,7 +503,7 @@ def maybe_run_daemon_cleanup(
         _CLEANUP_LOCK.release()
 
 
-# Build parser.
+# Build parser.CLI commands aur arguments define karna
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="onix_automation")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -516,6 +511,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("run-once")
     p_daemon = sub.add_parser("daemon")
     p_daemon.add_argument("--interval", type=int, default=300)
+    p_dl = sub.add_parser("download-worker")
+    p_dl.add_argument("--once", action="store_true")
 
     sub.add_parser("migrate")
 
@@ -537,7 +534,47 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# Main command-line entry point for running this tool.
+# Main command-line entry point for running this tool.Application ka main entry point
+def _has_eligible_queued_files(db: DatabaseManager, ordering_mode: str) -> bool:
+    """Return True if at least one QUEUED or retry-due FAILED file exists."""
+
+    def _op(conn: Any) -> bool:
+        cur = conn.cursor()
+        try:
+            if ordering_mode == "strict":
+                cur.execute(
+                    "SELECT status, retry_at, retries, max_retries "
+                    "FROM ftp_files "
+                    "WHERE status NOT IN ('COMPLETED', 'SKIPPED') "
+                    "ORDER BY (file_seq IS NULL) ASC, file_seq ASC, "
+                    "COALESCE(remote_mtime, found_at) ASC, file_id ASC LIMIT 1"
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return False
+                status, next_retry_at, retry_count, max_retries = row
+                if status == "QUEUED":
+                    return True
+                if status == "FAILED" and retry_count <= max_retries and next_retry_at is not None:
+                    cur.execute("SELECT %s <= UTC_TIMESTAMP()", (next_retry_at,))
+                    return int(cur.fetchone()[0]) == 1
+                return False
+
+            cur.execute(
+                "SELECT 1 FROM ftp_files "
+                "WHERE status = 'QUEUED' "
+                "   OR (status = 'FAILED' "
+                "       AND retries <= max_retries "
+                "       AND retry_at <= UTC_TIMESTAMP()) "
+                "LIMIT 1"
+            )
+            return cur.fetchone() is not None
+        finally:
+            cur.close()
+
+    return db.run_with_retry(_op, operation_name="has_eligible_queued_files")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Main CLI entry point returning POSIX exit codes."""
     load_env()
@@ -550,11 +587,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Configuration error: {exc}", file=sys.stderr)
             return 2
         migrations_dir = Path(__file__).resolve().parent.parent.parent / "db" / "migrations"
-        applied = MigrationRunner(db_cfg=db_cfg, migrations_dir=migrations_dir).run()
+        try:
+            applied = MigrationRunner(db_cfg=db_cfg, migrations_dir=migrations_dir).run()
+        except Exception as exc:
+            print(f"Migration failed: {exc}", file=sys.stderr)
+            return 1
         print(f"Migrations complete. Newly applied versions: {applied}")
         return 0
 
-    if args.command in {"run-once", "daemon"} and not os.getenv("APP_ENV", "").strip():
+    if (
+        args.command in {"run-once", "daemon", "download-worker"}
+        and not os.getenv("APP_ENV", "").strip()
+    ):
         print(
             "Configuration error: APP_ENV must be explicitly set "
             "(development|staging|production|test)",
@@ -585,7 +629,11 @@ def main(argv: list[str] | None = None) -> int:
         return code
 
     if args.command == "status":
-        snap = get_status_snapshot(db, lease_timeout_seconds=app_cfg.orch.lease_timeout_seconds)
+        try:
+            snap = get_status_snapshot(db, lease_timeout_seconds=app_cfg.orch.lease_timeout_seconds)
+        except Exception:
+            logger.exception("status command failed")
+            return 1
         if args.json:
             print(json.dumps(snap, indent=2))
         else:
@@ -593,17 +641,31 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "requeue":
-        ok = requeue_hold_file(app_cfg, db, file_id=args.file_id, from_download=args.from_download)
+        try:
+            ok = requeue_hold_file(
+                app_cfg, db, file_id=args.file_id, from_download=args.from_download
+            )
+        except Exception:
+            logger.exception("requeue command failed")
+            return 1
         print("Requeued" if ok else "Not requeued (file not in HOLD status)")
         return 0 if ok else 1
 
     if args.command == "skip":
-        ok = skip_hold_file(db, file_id=args.file_id, reason=args.reason)
+        try:
+            ok = skip_hold_file(db, file_id=args.file_id, reason=args.reason)
+        except Exception:
+            logger.exception("skip command failed")
+            return 1
         print("Skipped" if ok else "Not skipped (file not in HOLD status)")
         return 0 if ok else 1
 
     if args.command == "cleanup":
-        rep = run_cleanup(app_cfg, db, dry_run=args.dry_run)
+        try:
+            rep = run_cleanup(app_cfg, db, dry_run=args.dry_run)
+        except Exception:
+            logger.exception("cleanup command failed")
+            return 1
         print(
             json.dumps(
                 {
@@ -617,13 +679,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.command in {"run-once", "daemon"}:
+    if args.command in {"run-once", "daemon", "download-worker"}:
         try:
             with db.connection() as conn:
                 cur = conn.cursor()
                 try:
                     cur.execute(
-                        "UPDATE automation_lock SET lease_timeout_seconds = %s "
+                        "UPDATE app_locks SET lease_sec = %s "
                         "WHERE lock_name = 'ONIX_GLOBAL_LOCK'",
                         (app_cfg.orch.lease_timeout_seconds,),
                     )
@@ -631,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
                 finally:
                     cur.close()
         except Exception as exc:
-            logger.warning("Could not sync automation_lock.lease_timeout_seconds: %s", exc)
+            logger.warning("Could not sync app_locks.lease_sec: %s", exc)
 
     if args.command == "run-once":
         try:
@@ -657,21 +719,85 @@ def main(argv: list[str] | None = None) -> int:
                 logger.warning("Marked %d orphaned RUNNING run(s) as FAILED on startup", cleaned)
         except Exception as exc:
             logger.warning("Orphaned run cleanup on startup failed: %s", exc)
+        scheduler = ScheduledFtpScanner(app_cfg, db)
+        logger.info(
+            "Daemon started: 3x daily FTP scan=%s (%s, scan_poll=%ss), " "download_worker_poll=%ss",
+            ",".join(app_cfg.scan_schedule.scan_times),
+            app_cfg.scan_schedule.timezone,
+            app_cfg.scan_schedule.poll_interval_seconds,
+            app_cfg.ops.download_poll_interval_seconds,
+        )
         backoff = 5
         last_cleanup_at = time.monotonic()
+        last_download_poll_at: float | None = None
+
+        def _scheduler_loop() -> None:
+            sched_backoff = 5
+            while not worker.shutdown_event.is_set():
+                try:
+                    scheduler.tick()
+                    sched_backoff = 5
+                    worker.shutdown_event.wait(app_cfg.scan_schedule.poll_interval_seconds)
+                except Exception as exc:
+                    logger.error("Scheduler loop error (%s); backing off %ss", exc, sched_backoff)
+                    worker.shutdown_event.wait(sched_backoff)
+                    sched_backoff = min(sched_backoff * 2, 300)
+
+        sched_thread = threading.Thread(
+            target=_scheduler_loop,
+            name="onix-ftp-scheduler",
+            daemon=True,
+        )
+        sched_thread.start()
+        try:
+            while not worker.shutdown_event.is_set():
+                try:
+                    last_download_poll_at = maybe_run_download_worker(
+                        app_cfg,
+                        db,
+                        worker,
+                        last_poll_at=last_download_poll_at,
+                    )
+                    last_cleanup_at = maybe_run_daemon_cleanup(
+                        app_cfg, db, last_cleanup_at=last_cleanup_at
+                    )
+                    backoff = 5
+                    worker.shutdown_event.wait(min(app_cfg.ops.download_poll_interval_seconds, 60))
+                except Exception as exc:
+                    logger.error("Daemon loop error (%s); backing off %ss", exc, backoff)
+                    worker.shutdown_event.wait(backoff)
+                    backoff = min(backoff * 2, 300)
+        finally:
+            sched_thread.join(timeout=5.0)
+        return 0
+
+    if args.command == "download-worker":
+        worker = Worker(app_cfg, db)
+        install_signal_handlers(worker)
+        try:
+            cleaned = cleanup_orphaned_runs(
+                db, lease_timeout_seconds=app_cfg.orch.lease_timeout_seconds
+            )
+            if cleaned > 0:
+                logger.warning("Marked %d orphaned RUNNING run(s) as FAILED on startup", cleaned)
+        except Exception as exc:
+            logger.warning("Orphaned run cleanup on startup failed: %s", exc)
+        if args.once:
+            try:
+                maybe_run_download_worker(app_cfg, db, worker, last_poll_at=None)
+                return 0
+            except Exception:
+                logger.exception("download-worker --once failed")
+                return 1
+        last_poll_at: float | None = None
         while not worker.shutdown_event.is_set():
             try:
-                run_id, run_ref = create_automation_run(db)
-                worker.run_once(run_id=run_id, run_reference=run_ref)
-                last_cleanup_at = maybe_run_daemon_cleanup(
-                    app_cfg, db, last_cleanup_at=last_cleanup_at
+                last_poll_at = maybe_run_download_worker(
+                    app_cfg, db, worker, last_poll_at=last_poll_at
                 )
-                backoff = 5
-                worker.shutdown_event.wait(max(1, args.interval))
             except Exception as exc:
-                logger.error("Daemon loop error (%s); backing off %ss", exc, backoff)
-                worker.shutdown_event.wait(backoff)
-                backoff = min(backoff * 2, 300)
+                logger.error("Download worker error: %s", exc)
+            worker.shutdown_event.wait(min(app_cfg.ops.download_poll_interval_seconds, 60))
         return 0
 
     return 2

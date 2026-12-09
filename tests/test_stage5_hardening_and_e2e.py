@@ -17,7 +17,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from scripts.dummy_ftp_server import build_ftp_server
 from scripts.generate_dummy_files import generate_dummy_files
-from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 from onix_automation.adapters.base import ComponentAdapter, ItemContext, ItemResult
 from onix_automation.adapters.cli import CliAdapter
@@ -40,6 +39,7 @@ from onix_automation.worker import (
     _create_serialized_attempt,
     recompute_run_counters,
 )
+from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 
 def _free_port() -> int:
@@ -173,7 +173,7 @@ def test_adapter_result_semantics_none_empty_and_partial(tmp_path: Path) -> None
         ]
 
         def _exec(sql: str, params: tuple = ()) -> None:
-            if "INSERT INTO file_update_log" in sql:
+            if "INSERT INTO update_logs" in sql:
                 executed.append((sql, params))
 
         cur.execute.side_effect = _exec
@@ -346,11 +346,11 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, "
-                "remote_modified_at, checksum, file_status, dedupe_key) "
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, "
+                "remote_mtime, checksum, file_status, status, retries, max_retries, dedupe_key) "
                 "VALUES (%s, 'ONIX_Daily_001.zip', '/incoming/ONIX_Daily_001.zip', %s, "
-                "%s, %s, 'QUEUED', %s)",
+                "%s, %s, 'QUEUED', 'QUEUED', 0, 3, %s)",
                 (
                     run1_id,
                     zip_path.stat().st_size,
@@ -360,11 +360,6 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
                 ),
             )
             fid = int(cur.lastrowid)
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (fid,),
-            )
             conn.commit()
             cur.close()
 
@@ -374,7 +369,7 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT process_status FROM process_manager WHERE file_id = %s", (fid,))
+            cur.execute("SELECT status FROM ftp_files WHERE file_id = %s", (fid,))
             assert cur.fetchone()[0] == "HOLD"
             cur.close()
 
@@ -387,19 +382,14 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, "
-                "file_status, dedupe_key) "
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, "
+                "file_status, status, retries, max_retries, dedupe_key) "
                 "VALUES (%s, 'ONIX_Daily_001.zip', '/incoming/ONIX_Daily_001.zip', 123, "
-                "'QUEUED', %s)",
+                "'QUEUED', 'QUEUED', 0, 3, %s)",
                 (run2_id, "m" * 64),
             )
             f_sup = int(cur.lastrowid)
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (f_sup,),
-            )
             conn.commit()
             cur.close()
 
@@ -457,38 +447,32 @@ def test_mysql_stage5_low_disk_concurrent_attempts_cross_day_and_migrations(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, file_status, dedupe_key) "
-                "VALUES (%s, 'day1.zip', '/incoming/day1.zip', 100, 'QUEUED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, file_status, status, "
+                "retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'day1.zip', '/incoming/day1.zip', 100, 'QUEUED', 'RUNNING', 0, 3, %s)",
                 (run1_id, "y" * 64),
             )
             fid = int(cur.lastrowid)
+            pid = fid
             cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'RUNNING', 0, 3)",
-                (fid,),
-            )
-            pid = int(cur.lastrowid)
-            cur.execute(
-                "UPDATE automation_lock "
-                "SET lock_status = 'LOCKED', process_id = %s, worker_id = 'w-conc', "
-                "fencing_token = fencing_token + 1, "
+                "UPDATE app_locks "
+                "SET status = 'LOCKED', file_id = %s, worker_id = 'w-conc', "
+                "fence_token = fence_token + 1, "
                 "locked_at = UTC_TIMESTAMP(), heartbeat_at = UTC_TIMESTAMP() "
                 "WHERE lock_name = 'ONIX_GLOBAL_LOCK'",
-                (pid,),
+                (fid,),
             )
-            cur.execute(
-                "SELECT fencing_token FROM automation_lock WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
-            )
+            cur.execute("SELECT fence_token FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'")
             token = int(cur.fetchone()[0])
             # Day 1 events: DISCOVERED + QUEUED; Day 2 event: COMPLETED
             cur.execute(
-                "INSERT INTO file_processing_events "
-                "(file_id, process_id, run_id, event_type, created_at) "
-                "VALUES (%s, NULL, %s, 'DISCOVERED', UTC_TIMESTAMP()), "
-                "(%s, %s, %s, 'QUEUED', UTC_TIMESTAMP()), "
-                "(%s, %s, %s, 'COMPLETED', UTC_TIMESTAMP())",
-                (fid, run1_id, fid, pid, run1_id, fid, pid, run2_id),
+                "INSERT INTO file_history "
+                "(file_id, run_id, kind, name, started_at) "
+                "VALUES (%s, %s, 'EVENT', 'DISCOVERED', UTC_TIMESTAMP()), "
+                "(%s, %s, 'EVENT', 'QUEUED', UTC_TIMESTAMP()), "
+                "(%s, %s, 'EVENT', 'COMPLETED', UTC_TIMESTAMP())",
+                (fid, run1_id, fid, run1_id, fid, run2_id),
             )
             conn.commit()
             cur.close()
@@ -524,9 +508,10 @@ def test_mysql_stage5_low_disk_concurrent_attempts_cross_day_and_migrations(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT attempt_number FROM process_step_attempts "
-                "WHERE process_id = %s AND step_name = 'DOWNLOAD' ORDER BY attempt_number ASC",
-                (pid,),
+                "SELECT attempt_no FROM file_history "
+                "WHERE file_id = %s AND kind = 'STEP' AND name = 'DOWNLOAD' "
+                "ORDER BY attempt_no ASC",
+                (fid,),
             )
             assert [r[0] for r in cur.fetchall()] == [1, 2]
             cur.close()

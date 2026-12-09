@@ -8,14 +8,37 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from onix_automation.config import OrchestratorConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.errors import RetryableError
 from onix_automation.events import record_event
 from onix_automation.ftp_client import FtpClient, RemoteFileInfo
+from onix_automation.ordering import extract_filename_sequence, file_ordering_key
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RegisteredFileSummary:
+    """Metadata for a single newly registered file."""
+
+    name: str
+    remote_path: str
+    size: int
+    modified_at: datetime | None
+    filename_sequence: int | None
+    extension: str
+
+
+@dataclass(frozen=True)
+class RegistrationFailure:
+    """Details of a single failed file registration."""
+
+    name: str
+    remote_path: str
+    error: str
 
 
 @dataclass(frozen=True)
@@ -29,6 +52,9 @@ class ScanResult:
     already_registered: int
     total_entries_seen: int = 0
     clock_skew_count: int = 0
+    registered_files: tuple[RegisteredFileSummary, ...] = ()
+    failed_registrations: tuple[RegistrationFailure, ...] = ()
+    unstable_files: tuple[str, ...] = ()
 
 
 # Compute SHA-256 dedupe_key using whole-second UTC mtime (or '' if None).
@@ -58,7 +84,7 @@ def create_automation_run(db: DatabaseManager) -> tuple[int, str]:
         cur = conn.cursor()  # type: ignore[attr-defined]
         try:
             cur.execute(
-                "INSERT INTO automation_runs (run_reference, run_status, started_at) "
+                "INSERT INTO scan_runs (run_ref, status, started_at) "
                 "VALUES (%s, 'RUNNING', UTC_TIMESTAMP())",
                 (run_ref,),
             )
@@ -113,7 +139,7 @@ def _lookup_known_dedupe_keys(
             cur = conn.cursor()  # type: ignore[attr-defined]
             try:
                 cur.execute(
-                    f"SELECT dedupe_key FROM ftp_file_registry WHERE dedupe_key IN ({_ph})",
+                    f"SELECT dedupe_key FROM ftp_files WHERE dedupe_key IN ({_ph})",
                     tuple(_chunk),
                 )
                 return [str(r[0]) for r in cur.fetchall()]
@@ -136,6 +162,7 @@ def scan_and_register(
     ftp_clock_offset_seconds: int = 0,
     ftp_scan_max_seconds: int = 120,
     ftp_warn_file_count: int = 5000,
+    continue_on_registration_error: bool = False,
 ) -> ScanResult:
     """Scan FTP twice for stable ZIP files and register new files idempotently."""
     scan_deadline = time.monotonic() + ftp_scan_max_seconds
@@ -174,12 +201,14 @@ def scan_and_register(
     now_utc = datetime.now(UTC)
 
     stable_files: list[RemoteFileInfo] = []
+    unstable_files: list[str] = []
     skipped_unstable = 0
     clock_skew_count = 0
     for path, second_info in second_snapshot.items():
         first_info = first_snapshot.get(path)
         if first_info is None:
             skipped_unstable += 1
+            unstable_files.append(second_info.name)
             logger.info("Skipping %s: appeared mid-scan (unstable)", second_info.name)
             continue
         if second_info.modified_at is not None:
@@ -200,11 +229,12 @@ def scan_and_register(
             clock_offset_seconds=ftp_clock_offset_seconds,
         ):
             skipped_unstable += 1
+            unstable_files.append(second_info.name)
             logger.info("Skipping %s: size/mtime unstable or too fresh", second_info.name)
             continue
         stable_files.append(second_info)
 
-    candidates: list[tuple[RemoteFileInfo, str, str | None]] = []
+    candidates: list[tuple[RemoteFileInfo, str, str | None, int | None]] = []
     for info in stable_files:
         dedupe_key = compute_dedupe_key(
             info.remote_path,
@@ -217,13 +247,19 @@ def scan_and_register(
             if info.modified_at is not None
             else None
         )
-        candidates.append((info, dedupe_key, mtime_sql))
+        seq = extract_filename_sequence(info.name)
+        candidates.append((info, dedupe_key, mtime_sql, seq))
+
+    # Sort candidates deterministically: filename_sequence ASC (valid first), mtime ASC, path ASC.
+    candidates.sort(key=lambda item: file_ordering_key(item[0].name, item[0].modified_at))
 
     known_keys = _lookup_known_dedupe_keys(db, [c[1] for c in candidates]) if candidates else set()
 
     newly_registered = 0
     already_registered = 0
-    for info, dedupe_key, mtime_sql in candidates:
+    registered_files: list[RegisteredFileSummary] = []
+    failed_registrations: list[RegistrationFailure] = []
+    for info, dedupe_key, mtime_sql, seq in candidates:
         if dedupe_key in known_keys:
             already_registered += 1
             continue
@@ -236,20 +272,25 @@ def scan_and_register(
             _info: RemoteFileInfo = info,
             _dedupe: str = dedupe_key,
             _mtime: str | None = mtime_sql,
+            _seq: int | None = seq,
         ) -> bool:
             cur = conn.cursor()  # type: ignore[attr-defined]
             try:
                 cur.execute(
-                    "INSERT IGNORE INTO ftp_file_registry "
-                    "(run_id, remote_file_name, remote_file_path, file_size, "
-                    "remote_modified_at, discovered_at, file_status, dedupe_key) "
-                    "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(), 'QUEUED', %s)",
+                    "INSERT IGNORE INTO ftp_files "
+                    "(run_id, file_name, file_path, file_size, file_seq, "
+                    "remote_mtime, found_at, file_status, status, retries, "
+                    "max_retries, dedupe_key) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
+                    "'QUEUED', 'QUEUED', 0, %s, %s)",
                     (
                         run_id,
                         _info.name,
                         _info.remote_path,
                         _info.size,
+                        _seq,
                         _mtime,
+                        orch_cfg.max_retries,
                         _dedupe,
                     ),
                 )
@@ -257,13 +298,6 @@ def scan_and_register(
                     return False
 
                 file_id = int(cur.lastrowid)
-                cur.execute(
-                    "INSERT INTO process_manager "
-                    "(file_id, process_status, retry_count, max_retries) "
-                    "VALUES (%s, 'QUEUED', 0, %s)",
-                    (file_id, orch_cfg.max_retries),
-                )
-                process_id = int(cur.lastrowid)
 
                 record_event(
                     cur,
@@ -275,7 +309,7 @@ def scan_and_register(
                 record_event(
                     cur,
                     file_id=file_id,
-                    process_id=process_id,
+                    process_id=file_id,
                     run_id=run_id,
                     event_type="QUEUED",
                     event_message="Queued for processing",
@@ -284,9 +318,35 @@ def scan_and_register(
             finally:
                 cur.close()
 
-        inserted = db.run_with_retry(_register_one, operation_name="register_ftp_file")
+        try:
+            inserted = db.run_with_retry(_register_one, operation_name="register_ftp_file")
+        except Exception as exc:
+            if not continue_on_registration_error:
+                raise
+            logger.error("Failed to register %s: %s", info.remote_path, exc)
+            failed_registrations.append(
+                RegistrationFailure(name=info.name, remote_path=info.remote_path, error=str(exc))
+            )
+            continue
+
         if inserted:
             newly_registered += 1
+            logger.info(
+                "Registered new file %s (sequence=%s, modified_at=%s)",
+                info.name,
+                seq,
+                mtime_sql,
+            )
+            registered_files.append(
+                RegisteredFileSummary(
+                    name=info.name,
+                    remote_path=info.remote_path,
+                    size=info.size,
+                    modified_at=info.modified_at,
+                    filename_sequence=seq,
+                    extension=Path(info.name).suffix.lower(),
+                )
+            )
         else:
             already_registered += 1
 
@@ -299,6 +359,9 @@ def scan_and_register(
         already_registered=already_registered,
         total_entries_seen=len(second_entries),
         clock_skew_count=clock_skew_count,
+        registered_files=tuple(registered_files),
+        failed_registrations=tuple(failed_registrations),
+        unstable_files=tuple(unstable_files),
     )
 
 
@@ -314,9 +377,7 @@ def _record_scan_telemetry(
         cur = conn.cursor()  # type: ignore[attr-defined]
         try:
             cur.execute(
-                "UPDATE automation_runs "
-                "SET ftp_entries_seen = %s, clock_skew_count = %s "
-                "WHERE run_id = %s",
+                "UPDATE scan_runs " "SET ftp_entries = %s, clock_skew = %s " "WHERE run_id = %s",
                 (ftp_entries_seen, clock_skew_count, run_id),
             )
         finally:

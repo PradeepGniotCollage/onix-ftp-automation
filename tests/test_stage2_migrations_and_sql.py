@@ -28,16 +28,13 @@ GRANTS_FILE = PROJECT_ROOT / "db" / "grants.sql"
 MANAGER_REPORT_FILE = PROJECT_ROOT / "db" / "queries" / "manager_report.sql"
 ALERTS_FILE = PROJECT_ROOT / "db" / "queries" / "alerts.sql"
 
-APPROVED_NINE_TABLES = {
-    "automation_runs",
-    "ftp_file_registry",
-    "process_manager",
-    "process_step_attempts",
-    "file_artifacts",
-    "file_processing_events",
-    "extracted_file_items",
-    "file_update_log",
-    "automation_lock",
+APPROVED_SIX_TABLES = {
+    "scan_runs",
+    "ftp_files",
+    "file_history",
+    "file_items",
+    "update_logs",
+    "app_locks",
 }
 
 
@@ -60,7 +57,7 @@ def test_db_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_discover_and_order_migrations(tmp_path: Path) -> None:
     real_migs = discover_migrations(MIGRATIONS_DIR)
-    assert [m.version for m in real_migs] == [1, 2, 3, 4, 5, 6, 7]
+    assert [m.version for m in real_migs] == [1]
 
     (tmp_path / "V010__tenth.sql").write_text("SELECT 1;", encoding="utf-8")
     (tmp_path / "V002__second.sql").write_text("SELECT 1;", encoding="utf-8")
@@ -317,12 +314,12 @@ def test_database_manager_no_blind_replay_on_commit_disconnect() -> None:
     assert calls["count"] == 1
 
 
-def test_sql_migrations_define_exact_nine_tables_and_constraints() -> None:
+def test_sql_migrations_define_exact_six_tables_and_constraints() -> None:
     all_sql = "\n".join(m.sql_text for m in discover_migrations(MIGRATIONS_DIR))
     created_tables = set(
         re.findall(r"CREATE TABLE IF NOT EXISTS\s+([a-zA-Z0-9_]+)", all_sql, re.IGNORECASE)
     )
-    assert created_tables == APPROVED_NINE_TABLES
+    assert created_tables == APPROVED_SIX_TABLES
 
     for mig in discover_migrations(MIGRATIONS_DIR):
         stmts = split_sql_statements(mig.sql_text)
@@ -333,9 +330,9 @@ def test_sql_migrations_define_exact_nine_tables_and_constraints() -> None:
                 assert "CHARSET=utf8mb4" in stmt
                 assert "CHECK (" in stmt
 
-    assert "chk_step_attempts_attempt_number" in all_sql
-    assert "chk_step_attempts_duration_nonneg" in all_sql
-    assert "chk_automation_lock_lease_positive" in all_sql
+    assert "chk_file_history_attempt_positive" in all_sql
+    assert "chk_file_history_duration_nonneg" in all_sql
+    assert "chk_app_locks_lease_positive" in all_sql
     assert "ONIX_GLOBAL_LOCK" in all_sql
     assert "UTC_TIMESTAMP()" in all_sql
 
@@ -393,15 +390,15 @@ def test_report_and_alert_queries_structure_and_b3_resume_semantics() -> None:
     assert "UTC_TIMESTAMP()" in alerts_sql
     assert "schema_migrations" in alerts_sql
     assert "ONIX_GLOBAL_LOCK" in report_sql
-    assert "al.lease_timeout_seconds" in alerts_sql
+    assert "lease_sec" in alerts_sql
     assert "MISSING_OR_INVALID_GLOBAL_LOCK" in alerts_sql
 
     # B3 must NOT require parent step_attempt to be SUCCESS (preserves item-level resume counts)
     b3_section = report_sql[report_sql.index("-- B3.") :]
-    assert "psa_inner.step_status = 'SUCCESS'" not in b3_section
-    assert "ful_inner.update_status IN ('SUCCESS', 'PARTIAL')" in b3_section
+    assert "status = 'SUCCESS'" not in b3_section
+    assert "ul_inner.status IN ('SUCCESS', 'PARTIAL')" in b3_section
 
-    for tbl in APPROVED_NINE_TABLES:
+    for tbl in APPROVED_SIX_TABLES:
         assert tbl in report_sql or tbl in alerts_sql
 
 
@@ -435,7 +432,7 @@ def _mysql_cfg_from_env(
 
 @pytest.mark.mysql_integration
 def test_mysql_integration_migrations_and_schema() -> None:
-    """Apply V001..V005 on real MySQL 8 and verify 9 tables, InnoDB, utf8mb4, UTC, FKs."""
+    """Apply V001 on real MySQL 8 and verify 6 tables, InnoDB, utf8mb4, UTC, FKs."""
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
 
@@ -462,25 +459,17 @@ def test_mysql_integration_migrations_and_schema() -> None:
                 (app_cfg.database,),
             )
             table_meta = {name: (eng, coll) for name, eng, coll in cur.fetchall()}
-            assert set(table_meta.keys()) == APPROVED_NINE_TABLES | {"schema_migrations"}
+            assert set(table_meta.keys()) == APPROVED_SIX_TABLES | {"schema_migrations"}
             for name, (eng, coll) in table_meta.items():
                 assert eng == "InnoDB", f"{name} engine is {eng}"
                 assert coll == "utf8mb4_unicode_ci", f"{name} collation is {coll}"
 
             cur.execute("SELECT version, status FROM schema_migrations ORDER BY version ASC")
-            assert cur.fetchall() == [
-                (1, "APPLIED"),
-                (2, "APPLIED"),
-                (3, "APPLIED"),
-                (4, "APPLIED"),
-                (5, "APPLIED"),
-                (6, "APPLIED"),
-                (7, "APPLIED"),
-            ]
+            assert cur.fetchall() == [(1, "APPLIED")]
 
             cur.execute(
-                "SELECT lock_status, fencing_token, lease_timeout_seconds "
-                "FROM automation_lock WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "SELECT status, fence_token, lease_sec "
+                "FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
             )
             lock_status, token, lease = cur.fetchone()
             assert lock_status == "RELEASED"
@@ -505,90 +494,96 @@ def test_mysql_integration_check_constraints_and_foreign_keys() -> None:
             # 1. Invalid statuses/types rejected by CHECK constraints
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO automation_runs (run_reference, run_status) "
-                    "VALUES ('RUN-BAD-STATUS', 'BOGUS')"
+                    "INSERT INTO scan_runs (run_ref, status) " "VALUES ('RUN-BAD-STATUS', 'BOGUS')"
                 )
             conn.rollback()
 
-            # Insert valid run -> file -> process
+            # Insert valid run -> file
             cur.execute(
-                "INSERT INTO automation_runs (run_reference, run_status) "
-                "VALUES ('RUN-CHK-TEST', 'RUNNING')"
+                "INSERT INTO scan_runs (run_ref, status) " "VALUES ('RUN-CHK-TEST', 'RUNNING')"
             )
             run_id = cur.lastrowid
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO ftp_file_registry "
-                    "(run_id, remote_file_name, remote_file_path, file_size, "
+                    "INSERT INTO ftp_files "
+                    "(run_id, file_name, file_path, file_size, "
                     "file_status, dedupe_key) "
                     "VALUES (%s, 'a.zip', '/a.zip', 10, 'INVALID', %s)",
                     (run_id, "d" * 64),
                 )
 
+            with pytest.raises(MySQLError):
+                cur.execute(
+                    "INSERT INTO ftp_files "
+                    "(run_id, file_name, file_path, file_size, "
+                    "file_status, status, retries, max_retries, dedupe_key) "
+                    "VALUES (%s, 'chk_bad.zip', '/chk_bad.zip', 100, 'QUEUED', 'QUEUED', 4, 3, %s)",
+                    (run_id, "e" * 64),
+                )
+
             cur.execute(
-                "INSERT INTO ftp_file_registry "
-                "(run_id, remote_file_name, remote_file_path, file_size, file_status, dedupe_key) "
-                "VALUES (%s, 'chk.zip', '/chk.zip', 100, 'QUEUED', %s)",
+                "INSERT INTO ftp_files "
+                "(run_id, file_name, file_path, file_size, "
+                "file_status, status, retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'chk.zip', '/chk.zip', 100, 'QUEUED', 'QUEUED', 0, 3, %s)",
                 (run_id, "c" * 64),
             )
             file_id = cur.lastrowid
 
+            # CHECK constraints: attempt_no >= 1, duration_sec >= 0, lease_sec > 0
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO process_manager "
-                    "(file_id, process_status, retry_count, max_retries) "
-                    "VALUES (%s, 'QUEUED', 4, 3)",
-                    (file_id,),
-                )
-
-            cur.execute(
-                "INSERT INTO process_manager (file_id, process_status, retry_count, max_retries) "
-                "VALUES (%s, 'QUEUED', 0, 3)",
-                (file_id,),
-            )
-            process_id = cur.lastrowid
-
-            # V005 CHECK constraints: attempt_number >= 1, duration_seconds >= 0, lease > 0
-            with pytest.raises(MySQLError):
-                cur.execute(
-                    "INSERT INTO process_step_attempts "
-                    "(process_id, run_id, step_name, attempt_number, step_status) "
-                    "VALUES (%s, %s, 'DOWNLOAD', 0, 'RUNNING')",
-                    (process_id, run_id),
+                    "INSERT INTO file_history "
+                    "(file_id, run_id, kind, name, attempt_no, status) "
+                    "VALUES (%s, %s, 'STEP', 'DOWNLOAD', 0, 'RUNNING')",
+                    (file_id, run_id),
                 )
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO process_step_attempts "
-                    "(process_id, run_id, step_name, attempt_number, "
-                    "step_status, duration_seconds) "
-                    "VALUES (%s, %s, 'DOWNLOAD', 1, 'SUCCESS', -5)",
-                    (process_id, run_id),
+                    "INSERT INTO file_history "
+                    "(file_id, run_id, kind, name, attempt_no, status, duration_sec) "
+                    "VALUES (%s, %s, 'STEP', 'DOWNLOAD', 1, 'SUCCESS', -5)",
+                    (file_id, run_id),
                 )
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO automation_lock (lock_name, lock_status, lease_timeout_seconds) "
+                    "INSERT INTO app_locks (lock_name, status, lease_sec) "
                     "VALUES ('TEMP_BAD_LOCK', 'RELEASED', 0)"
                 )
 
-            # ON DELETE RESTRICT: cannot delete run referenced by ftp_file_registry
+            # ON DELETE RESTRICT: cannot delete run referenced by ftp_files
             with pytest.raises(MySQLError):
-                cur.execute("DELETE FROM automation_runs WHERE run_id = %s", (run_id,))
+                cur.execute("DELETE FROM scan_runs WHERE run_id = %s", (run_id,))
 
-            # ON DELETE SET NULL: deleting process_manager sets event.process_id to NULL
+            # ON DELETE SET NULL: deleting file_items sets update_logs.item_id to NULL
             cur.execute(
-                "INSERT INTO file_processing_events "
-                "(file_id, process_id, run_id, event_type, event_message) "
-                "VALUES (%s, %s, %s, 'QUEUED', 'fk set null check')",
-                (file_id, process_id, run_id),
+                "INSERT INTO file_history "
+                "(file_id, run_id, kind, name, attempt_no, status) "
+                "VALUES (%s, %s, 'STEP', 'ONIX_ENGINE', 1, 'SUCCESS')",
+                (file_id, run_id),
             )
-            event_id = cur.lastrowid
-            cur.execute("DELETE FROM process_manager WHERE process_id = %s", (process_id,))
+            hist_id = cur.lastrowid
             cur.execute(
-                "SELECT process_id FROM file_processing_events WHERE event_id = %s",
-                (event_id,),
+                "INSERT INTO file_items "
+                "(file_id, kind, name, path, path_hash, size, status) "
+                "VALUES (%s, 'XML', 'a.xml', 'a.xml', %s, 10, 'COMPLETED')",
+                (file_id, "a" * 64),
+            )
+            item_id = cur.lastrowid
+            cur.execute(
+                "INSERT INTO update_logs "
+                "(file_id, history_id, item_id, component, target_table, status) "
+                "VALUES (%s, %s, %s, 'ONIX_ENGINE', 'books', 'SUCCESS')",
+                (file_id, hist_id, item_id),
+            )
+            log_id = cur.lastrowid
+            cur.execute("DELETE FROM file_items WHERE item_id = %s", (item_id,))
+            cur.execute(
+                "SELECT item_id FROM update_logs WHERE log_id = %s",
+                (log_id,),
             )
             assert cur.fetchone()[0] is None
             conn.rollback()
@@ -657,8 +652,7 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
 
             # 2. Controlled test data covering all statuses + B3 item-level resume
             cur.execute(
-                "INSERT INTO automation_runs (run_reference, run_status) "
-                "VALUES ('RUN-RPT-1', 'RUNNING')"
+                "INSERT INTO scan_runs (run_ref, status) " "VALUES ('RUN-RPT-1', 'RUNNING')"
             )
             run_id = cur.lastrowid
 
@@ -669,94 +663,87 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
                 ("f_dup.zip", "DUPLICATE", "SKIPPED", "4" * 64),
                 ("f_run.zip", "DOWNLOADED", "RUNNING", "5" * 64),
             ]
-            pids: dict[str, int] = {}
             fids: dict[str, int] = {}
             for fname, fstat, pstat, dkey in specs:
-                cur.execute(
-                    "INSERT INTO ftp_file_registry "
-                    "(run_id, remote_file_name, remote_file_path, file_size, "
-                    "file_status, dedupe_key) "
-                    "VALUES (%s, %s, %s, 500, %s, %s)",
-                    (run_id, fname, f"/{fname}", fstat, dkey),
-                )
-                fid = cur.lastrowid
-                fids[fname] = fid
                 if pstat == "RUNNING":
                     cur.execute(
-                        "INSERT INTO process_manager "
-                        "(file_id, process_status, started_at, last_heartbeat_at) "
-                        "VALUES (%s, 'RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 3600 SECOND), "
+                        "INSERT INTO ftp_files "
+                        "(run_id, file_name, file_path, file_size, "
+                        "file_status, status, dedupe_key, started_at, heartbeat_at) "
+                        "VALUES (%s, %s, %s, 500, %s, 'RUNNING', %s, "
+                        "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 3600 SECOND), "
                         "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND))",
-                        (fid,),
+                        (run_id, fname, f"/{fname}", fstat, dkey),
                     )
                 elif pstat == "COMPLETED":
                     cur.execute(
-                        "INSERT INTO process_manager "
-                        "(file_id, process_status, completed_at) "
-                        "VALUES (%s, 'COMPLETED', UTC_TIMESTAMP())",
-                        (fid,),
+                        "INSERT INTO ftp_files "
+                        "(run_id, file_name, file_path, file_size, "
+                        "file_status, status, dedupe_key, completed_at) "
+                        "VALUES (%s, %s, %s, 500, %s, 'COMPLETED', %s, UTC_TIMESTAMP())",
+                        (run_id, fname, f"/{fname}", fstat, dkey),
                     )
                 else:
                     cur.execute(
-                        "INSERT INTO process_manager (file_id, process_status, error_message) "
-                        "VALUES (%s, %s, 'err')",
-                        (fid, pstat),
+                        "INSERT INTO ftp_files "
+                        "(run_id, file_name, file_path, file_size, "
+                        "file_status, status, dedupe_key, error_msg) "
+                        "VALUES (%s, %s, %s, 500, %s, %s, %s, 'err')",
+                        (run_id, fname, f"/{fname}", fstat, pstat, dkey),
                     )
-                pids[fname] = cur.lastrowid
+                fids[fname] = cur.lastrowid
 
             # B3 item-level resume scenario on f_ok.zip:
             # Attempt 1 (FAILED) succeeded on item_1, Attempt 2 (SUCCESS) succeeded on item_2
             cur.execute(
-                "INSERT INTO extracted_file_items "
-                "(file_id, process_id, item_name, item_type, storage_path, "
-                "item_path_hash, file_size, item_status) "
-                "VALUES (%s, %s, 'i1.xml', 'XML', 'i1.xml', %s, 10, 'COMPLETED')",
-                (fids["f_ok.zip"], pids["f_ok.zip"], "a" * 64),
+                "INSERT INTO file_items "
+                "(file_id, kind, name, path, path_hash, size, status) "
+                "VALUES (%s, 'XML', 'i1.xml', 'i1.xml', %s, 10, 'COMPLETED')",
+                (fids["f_ok.zip"], "a" * 64),
             )
             item1_id = cur.lastrowid
             cur.execute(
-                "INSERT INTO extracted_file_items "
-                "(file_id, process_id, item_name, item_type, storage_path, "
-                "item_path_hash, file_size, item_status) "
-                "VALUES (%s, %s, 'i2.xml', 'XML', 'i2.xml', %s, 10, 'COMPLETED')",
-                (fids["f_ok.zip"], pids["f_ok.zip"], "b" * 64),
+                "INSERT INTO file_items "
+                "(file_id, kind, name, path, path_hash, size, status) "
+                "VALUES (%s, 'XML', 'i2.xml', 'i2.xml', %s, 10, 'COMPLETED')",
+                (fids["f_ok.zip"], "b" * 64),
             )
             item2_id = cur.lastrowid
 
             cur.execute(
-                "INSERT INTO process_step_attempts "
-                "(process_id, run_id, step_name, attempt_number, step_status) "
-                "VALUES (%s, %s, 'ONIX_ENGINE', 1, 'FAILED')",
-                (pids["f_ok.zip"], run_id),
+                "INSERT INTO file_history "
+                "(file_id, run_id, kind, name, attempt_no, status) "
+                "VALUES (%s, %s, 'STEP', 'ONIX_ENGINE', 1, 'FAILED')",
+                (fids["f_ok.zip"], run_id),
             )
             att1_id = cur.lastrowid
             cur.execute(
-                "INSERT INTO process_step_attempts "
-                "(process_id, run_id, step_name, attempt_number, step_status) "
-                "VALUES (%s, %s, 'ONIX_ENGINE', 2, 'SUCCESS')",
-                (pids["f_ok.zip"], run_id),
+                "INSERT INTO file_history "
+                "(file_id, run_id, kind, name, attempt_no, status) "
+                "VALUES (%s, %s, 'STEP', 'ONIX_ENGINE', 2, 'SUCCESS')",
+                (fids["f_ok.zip"], run_id),
             )
             att2_id = cur.lastrowid
 
             cur.execute(
-                "INSERT INTO file_update_log "
-                "(process_id, file_id, step_attempt_id, item_id, component_name, target_table, "
-                "records_inserted, records_updated, records_skipped, update_status) "
-                "VALUES (%s, %s, %s, %s, 'ONIX_ENGINE', 'books', 10, 2, 1, 'SUCCESS')",
-                (pids["f_ok.zip"], fids["f_ok.zip"], att1_id, item1_id),
+                "INSERT INTO update_logs "
+                "(file_id, history_id, item_id, component, target_table, "
+                "inserted, updated, skipped, status) "
+                "VALUES (%s, %s, %s, 'ONIX_ENGINE', 'books', 10, 2, 1, 'SUCCESS')",
+                (fids["f_ok.zip"], att1_id, item1_id),
             )
             cur.execute(
-                "INSERT INTO file_update_log "
-                "(process_id, file_id, step_attempt_id, item_id, component_name, target_table, "
-                "records_inserted, records_updated, records_skipped, update_status) "
-                "VALUES (%s, %s, %s, %s, 'ONIX_ENGINE', 'books', 5, 1, 0, 'SUCCESS')",
-                (pids["f_ok.zip"], fids["f_ok.zip"], att2_id, item2_id),
+                "INSERT INTO update_logs "
+                "(file_id, history_id, item_id, component, target_table, "
+                "inserted, updated, skipped, status) "
+                "VALUES (%s, %s, %s, 'ONIX_ENGINE', 'books', 5, 1, 0, 'SUCCESS')",
+                (fids["f_ok.zip"], att2_id, item2_id),
             )
             cur.execute(
-                "INSERT INTO file_processing_events "
-                "(file_id, process_id, run_id, event_type, event_message) "
-                "VALUES (%s, %s, %s, 'MOVED_TO_HOLD', 'test hold')",
-                (fids["f_hold.zip"], pids["f_hold.zip"], run_id),
+                "INSERT INTO file_history "
+                "(file_id, run_id, kind, name, message) "
+                "VALUES (%s, %s, 'EVENT', 'MOVED_TO_HOLD', 'test hold')",
+                (fids["f_hold.zip"], run_id),
             )
 
             # Execute all manager_report.sql queries
@@ -808,13 +795,12 @@ def test_mysql_integration_grants_enforcement() -> None:
                 app_cur.execute("CREATE TABLE should_fail_priv (id INT)")
             assert exc_app.value.errno == 1142
 
-            rep_cur.execute("SELECT COUNT(*) FROM automation_lock")
+            rep_cur.execute("SELECT COUNT(*) FROM app_locks")
             assert rep_cur.fetchone()[0] == 1
 
             with pytest.raises(MySQLError) as exc_rep:
                 rep_cur.execute(
-                    "INSERT INTO automation_runs (run_reference, run_status) "
-                    "VALUES ('RUN-DENIED', 'RUNNING')"
+                    "INSERT INTO scan_runs (run_ref, status) " "VALUES ('RUN-DENIED', 'RUNNING')"
                 )
             assert exc_rep.value.errno == 1142
         finally:
