@@ -8,10 +8,15 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from onix_automation.errors import NonRetryableError
 
 logger = logging.getLogger(__name__)
+
+SKIPPED_NON_XML_FORMAT = "SKIPPED_NON_XML_FORMAT"
+SKIPPED_MALFORMED_XML = "SKIPPED_MALFORMED_XML"
+SKIPPED_UNEXPECTED_XML_ROOT = "SKIPPED_UNEXPECTED_XML_ROOT"
 
 _ONIX_ROOT_TAGS = {"ONIXMessage", "ONIXmessage"}
 _ONIX_NS_PREFIXES = (
@@ -21,6 +26,161 @@ _ONIX_NS_PREFIXES = (
     "https://www.editeur.org/onix/",
 )
 _DISALLOWED_XML_DECL_RE = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ContentDetectionResult:
+    """Result of streaming content-format detection on an extracted file."""
+
+    is_valid_onix_xml: bool
+    # VALID_ONIX_XML | SKIPPED_NON_XML_FORMAT | SKIPPED_MALFORMED_XML | SKIPPED_UNEXPECTED_XML_ROOT
+    status_code: str
+    reason: str
+    onix_version: str | None = None
+    namespace: str | None = None
+    product_count: int = 0
+
+
+def _has_disallowed_xml_decl_streaming(file_path: Path, chunk_size: int = 65536) -> bool:
+    """Scan file in bounded chunks for <!DOCTYPE or <!ENTITY without loading full file."""
+    overlap = b""
+    with file_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            window = overlap + chunk
+            if _DISALLOWED_XML_DECL_RE.search(window):
+                return True
+            overlap = window[-32:]
+    return False
+
+
+class _LeadingStripStream:
+    """Streaming binary file wrapper that strips leading UTF-8 BOM and whitespace."""
+
+    def __init__(self, raw_fh: Any) -> None:
+        self._fh = raw_fh
+        self._stripped = False
+
+    def read(self, size: int = -1) -> bytes:
+        if self._stripped:
+            return self._fh.read(size)
+        while True:
+            chunk = self._fh.read(size if size and size > 0 else 65536)
+            if not chunk:
+                self._stripped = True
+                return b""
+            if chunk.startswith(b"\xef\xbb\xbf"):
+                chunk = chunk[3:]
+            chunk = chunk.lstrip(b" \t\r\n")
+            if chunk:
+                self._stripped = True
+                return chunk
+
+
+def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:
+    """Detect actual file format via streaming inspection and validate ONIX XML root.
+
+    Handles UTF-8 BOM, leading whitespace, XML declarations, malformed XML,
+    encoding errors, and large files (O(1) memory via ElementTree.iterparse + clear()).
+    """
+    if not file_path.is_file():
+        return ContentDetectionResult(
+            is_valid_onix_xml=False,
+            status_code=SKIPPED_NON_XML_FORMAT,
+            reason=f"{SKIPPED_NON_XML_FORMAT}: Extracted file missing: {file_path.name}",
+        )
+
+    with file_path.open("rb") as fh:
+        prefix = fh.read(8192)
+
+    stripped = prefix.lstrip(b"\xef\xbb\xbf").lstrip(b" \t\r\n")
+    if not stripped:
+        return ContentDetectionResult(
+            is_valid_onix_xml=False,
+            status_code=SKIPPED_NON_XML_FORMAT,
+            reason=f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} is empty",
+        )
+    if not stripped.startswith(b"<"):
+        return ContentDetectionResult(
+            is_valid_onix_xml=False,
+            status_code=SKIPPED_NON_XML_FORMAT,
+            reason=(
+                f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} does not contain XML "
+                "(e.g. TSV/CSV/plain text)"
+            ),
+        )
+
+    if _has_disallowed_xml_decl_streaming(file_path):
+        return ContentDetectionResult(
+            is_valid_onix_xml=False,
+            status_code=SKIPPED_MALFORMED_XML,
+            reason=(
+                f"{SKIPPED_MALFORMED_XML}: File {file_path.name!r} contains disallowed "
+                "DOCTYPE/ENTITY declaration"
+            ),
+        )
+
+    root_found = False
+    local_root: str | None = None
+    ns: str | None = None
+    onix_version: str | None = None
+    depth = 0
+    product_count = 0
+
+    try:
+        with file_path.open("rb") as fh:
+            stream = _LeadingStripStream(fh)
+            for event, elem in ET.iterparse(stream, events=("start", "end")):
+                if event == "start":
+                    depth += 1
+                    if depth == 1 and not root_found:
+                        root_found = True
+                        ns, local_root = _split_tag(elem.tag)
+                        onix_version = _detect_onix_version(elem, ns)
+                    elif depth == 2:
+                        _, child_local = _split_tag(elem.tag)
+                        if child_local in {"Product", "product"}:
+                            product_count += 1
+                else:
+                    depth -= 1
+                    elem.clear()
+    except (ET.ParseError, UnicodeDecodeError) as exc:
+        return ContentDetectionResult(
+            is_valid_onix_xml=False,
+            status_code=SKIPPED_MALFORMED_XML,
+            reason=f"{SKIPPED_MALFORMED_XML}: Malformed XML in {file_path.name!r}: {exc}",
+        )
+
+    if not root_found or local_root not in _ONIX_ROOT_TAGS:
+        return ContentDetectionResult(
+            is_valid_onix_xml=False,
+            status_code=SKIPPED_UNEXPECTED_XML_ROOT,
+            reason=(
+                f"{SKIPPED_UNEXPECTED_XML_ROOT}: File {file_path.name!r} has unexpected root "
+                f"element {local_root!r} (expected ONIXMessage)"
+            ),
+        )
+
+    if ns is not None and not ns.startswith(_ONIX_NS_PREFIXES):
+        return ContentDetectionResult(
+            is_valid_onix_xml=False,
+            status_code=SKIPPED_UNEXPECTED_XML_ROOT,
+            reason=(
+                f"{SKIPPED_UNEXPECTED_XML_ROOT}: File {file_path.name!r} has non-ONIX "
+                f"XML namespace {ns!r}"
+            ),
+        )
+
+    return ContentDetectionResult(
+        is_valid_onix_xml=True,
+        status_code="VALID_ONIX_XML",
+        reason=f"ONIX v{onix_version} ({product_count} products)",
+        onix_version=onix_version,
+        namespace=ns,
+        product_count=product_count,
+    )
 
 
 @dataclass(frozen=True)

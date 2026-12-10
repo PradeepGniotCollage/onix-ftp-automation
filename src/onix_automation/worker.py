@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ftplib
 import json
 import logging
+import posixpath
 import shutil
 import signal
 import threading
@@ -40,7 +42,10 @@ from onix_automation.steps.code_updater import run_code_updater
 from onix_automation.steps.download import run_download
 from onix_automation.steps.extract import run_extract
 from onix_automation.steps.onix_engine import run_onix_engine
-from onix_automation.steps.onix_validate import identify_and_validate_onix_zip
+from onix_automation.steps.onix_validate import (
+    detect_onix_xml_file,
+    identify_and_validate_onix_zip,
+)
 from onix_automation.steps.verify import run_verify
 from onix_automation.steps.zip_validate import run_zip_validate
 
@@ -54,6 +59,15 @@ _STEP_FUNCTIONS: dict[str, Callable[[StepContext], int | None]] = {
     "ONIX_ENGINE": run_onix_engine,
     "VERIFY": run_verify,
 }
+
+UNSUPPORTED_FILE_TYPE_REASON = (
+    "UNSUPPORTED_FILE_TYPE: Only .add.zip and .upd.zip files are eligible for ONIX processing."
+)
+
+
+def is_eligible_onix_archive_filename(filename: str) -> bool:
+    """Return True only if filename ends with .add.zip or .upd.zip (case-insensitive)."""
+    return filename.strip().lower().endswith((".add.zip", ".upd.zip"))
 
 
 class InterruptedBySignalError(Exception):
@@ -438,7 +452,14 @@ def _needs_full_restart_from_download(ctx: StepContext, succeeded_steps: set[str
                 ctx.source_zip_checksum = ctx.existing_checksum
             else:
                 ctx.source_zip_checksum = sha256_file(zip_path)
-        elif ctx.app_cfg.ops.require_archive_before_complete and "VERIFY" in succeeded_steps:
+        elif (
+            (ctx.app_cfg.ops.require_archive_before_complete and "VERIFY" in succeeded_steps)
+            or (
+                ctx.app_cfg.ops.filter_eligible_zip_extensions
+                and not is_eligible_onix_archive_filename(ctx.remote_file_name)
+            )
+            or (ctx.app_cfg.ops.content_detect_onix_xml and "EXTRACT" in succeeded_steps)
+        ):
             archived = _find_verified_archive_zip(ctx)
             if archived is not None:
                 ctx.local_zip_path = archived
@@ -705,73 +726,85 @@ class Worker:
 
                 if not force_restart and step_name in succeeded_steps:
                     _create_serialized_attempt(ctx, step_name, initial_status="SKIPPED")
-                    continue
+                else:
+                    attempt_id = _create_serialized_attempt(
+                        ctx, step_name, initial_status="RUNNING"
+                    )
+                    ctx.step_attempt_id = attempt_id
+                    current_attempt_id = attempt_id
+                    started_mono = time.monotonic()
 
-                attempt_id = _create_serialized_attempt(ctx, step_name, initial_status="RUNNING")
-                ctx.step_attempt_id = attempt_id
-                current_attempt_id = attempt_id
-                started_mono = time.monotonic()
+                    try:
+                        records = _STEP_FUNCTIONS[step_name](ctx)
+                        if self.shutdown_event.is_set():
+                            raise InterruptedBySignalError(f"Interrupted during {step_name}")
+                        if ctx.lock_lost_event.is_set():
+                            raise LockLostError(f"Lock lost during {step_name}")
 
-                try:
-                    records = _STEP_FUNCTIONS[step_name](ctx)
-                    if self.shutdown_event.is_set():
-                        raise InterruptedBySignalError(f"Interrupted during {step_name}")
-                    if ctx.lock_lost_event.is_set():
-                        raise LockLostError(f"Lock lost during {step_name}")
+                        dur = max(0, int(time.monotonic() - started_mono))
+                        _finish_attempt(
+                            ctx,
+                            step_name=step_name,
+                            attempt_id=attempt_id,
+                            step_status="SUCCESS",
+                            duration_seconds=dur,
+                            records_processed=records,
+                        )
+                        current_attempt_id = None
+                    except (InterruptedBySignalError, LockLostError):
+                        raise
+                    except SkipComponentStepOutcome as skip_comp:
+                        dur = max(0, int(time.monotonic() - started_mono))
+                        _finish_attempt(
+                            ctx,
+                            step_name=step_name,
+                            attempt_id=attempt_id,
+                            step_status="SKIPPED",
+                            duration_seconds=dur,
+                            records_processed=0,
+                            error_message=skip_comp.reason,
+                        )
+                        current_attempt_id = None
+                        continue
+                    except SkipProcessOutcome as inner_skip:
+                        dur = max(0, int(time.monotonic() - started_mono))
+                        _finish_attempt(
+                            ctx,
+                            step_name=step_name,
+                            attempt_id=attempt_id,
+                            step_status="SUCCESS",
+                            duration_seconds=dur,
+                            records_processed=0,
+                        )
+                        current_attempt_id = None
+                        raise inner_skip
+                    except Exception as step_exc:
+                        dur = max(0, int(time.monotonic() - started_mono))
+                        _finish_attempt(
+                            ctx,
+                            step_name=step_name,
+                            attempt_id=attempt_id,
+                            step_status="FAILED",
+                            duration_seconds=dur,
+                            error_message=str(step_exc)[:4000],
+                        )
+                        current_attempt_id = None
+                        raise
 
-                    dur = max(0, int(time.monotonic() - started_mono))
-                    _finish_attempt(
-                        ctx,
-                        step_name=step_name,
-                        attempt_id=attempt_id,
-                        step_status="SUCCESS",
-                        duration_seconds=dur,
-                        records_processed=records,
-                    )
-                    current_attempt_id = None
-                except (InterruptedBySignalError, LockLostError):
-                    raise
-                except SkipComponentStepOutcome as skip_comp:
-                    dur = max(0, int(time.monotonic() - started_mono))
-                    _finish_attempt(
-                        ctx,
-                        step_name=step_name,
-                        attempt_id=attempt_id,
-                        step_status="SKIPPED",
-                        duration_seconds=dur,
-                        records_processed=0,
-                        error_message=skip_comp.reason,
-                    )
-                    current_attempt_id = None
-                    continue
-                except SkipProcessOutcome as inner_skip:
-                    dur = max(0, int(time.monotonic() - started_mono))
-                    _finish_attempt(
-                        ctx,
-                        step_name=step_name,
-                        attempt_id=attempt_id,
-                        step_status="SUCCESS",
-                        duration_seconds=dur,
-                        records_processed=0,
-                    )
-                    current_attempt_id = None
-                    raise inner_skip
-                except Exception as step_exc:
-                    dur = max(0, int(time.monotonic() - started_mono))
-                    _finish_attempt(
-                        ctx,
-                        step_name=step_name,
-                        attempt_id=attempt_id,
-                        step_status="FAILED",
-                        duration_seconds=dur,
-                        error_message=str(step_exc)[:4000],
-                    )
-                    current_attempt_id = None
-                    raise
+                if (
+                    step_name == "DOWNLOAD"
+                    and self.app_cfg.ops.filter_eligible_zip_extensions
+                    and not is_eligible_onix_archive_filename(ctx.remote_file_name)
+                ):
+                    self._archive_and_skip_unsupported(ctx)
+
+                if step_name == "EXTRACT" and self.app_cfg.ops.content_detect_onix_xml:
+                    self._detect_and_route_extracted_content(ctx)
 
                 if (
                     step_name == "ZIP_VALIDATE"
                     and self.app_cfg.components.validate_add_upd_xml
+                    and not self.app_cfg.ops.content_detect_onix_xml
                     and ctx.local_zip_path is not None
                 ):
                     onix_rep = identify_and_validate_onix_zip(
@@ -1079,6 +1112,217 @@ class Worker:
             self.db.run_with_retry(_op, operation_name="record_housekeeping_failed")
         except Exception as exc:
             logger.warning("Could not record HOUSEKEEPING_FAILED event: %s", exc)
+
+    # Inspect extracted files by actual content and route non-ONIX files to archive+SKIPPED.
+    def _detect_and_route_extracted_content(self, ctx: StepContext) -> None:
+        def _load_items(conn: Any) -> list[tuple[int, str, str, str]]:
+            cur = conn.cursor()
+            try:
+                ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                cur.execute(
+                    "SELECT item_id, name, kind, path FROM file_items "
+                    "WHERE file_id = %s AND kind IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
+                    "ORDER BY item_id ASC",
+                    (ctx.file_id,),
+                )
+                return [(int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()]
+            finally:
+                cur.close()
+
+        items = self.db.run_with_retry(_load_items, operation_name="load_items_for_content_detect")
+        if not items:
+            return
+
+        extracted_base = self.app_cfg.storage.extracted_dir / str(ctx.file_id)
+        valid_items: list[tuple[int, str, str]] = []
+        invalid_items: list[tuple[int, str, str, str]] = []
+
+        for item_id, item_name, _item_kind, rel_path in items:
+            item_path = extracted_base / rel_path
+            res = detect_onix_xml_file(item_path)
+            if res.is_valid_onix_xml:
+                valid_items.append((item_id, item_name, res.reason))
+            else:
+                invalid_items.append((item_id, item_name, res.status_code, res.reason))
+
+        if not invalid_items:
+            summary_msg = ", ".join(f"{name}({msg})" for _, name, msg in valid_items)
+
+            def _rec_valid(conn: Any, _msg: str = summary_msg) -> None:
+                cur = conn.cursor()
+                try:
+                    ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                    record_event(
+                        cur,
+                        file_id=ctx.file_id,
+                        process_id=ctx.process_id,
+                        run_id=ctx.run_id,
+                        event_type="STEP_SUCCESS",
+                        event_message=f"CONTENT_DETECT_ONIX_XML: {_msg}"[:4000],
+                    )
+                finally:
+                    cur.close()
+
+            self.db.run_with_retry(_rec_valid, operation_name="record_content_detect_valid")
+            return
+
+        if valid_items:
+            # Mixed ZIP: keep valid ONIX XML items for processing, exclude non-ONIX items
+            def _mark_mixed_non_onix(conn: Any) -> None:
+                cur = conn.cursor()
+                try:
+                    ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                    for item_id, _item_name, _code, reason in invalid_items:
+                        cur.execute(
+                            "UPDATE file_items SET kind = 'OTHER', error_msg = %s "
+                            "WHERE item_id = %s",
+                            (reason[:4000], item_id),
+                        )
+                        record_event(
+                            cur,
+                            file_id=ctx.file_id,
+                            process_id=ctx.process_id,
+                            run_id=ctx.run_id,
+                            event_type="STEP_SKIPPED",
+                            event_message=reason[:4000],
+                        )
+                finally:
+                    cur.close()
+
+            self.db.run_with_retry(_mark_mixed_non_onix, operation_name="mark_mixed_non_onix_items")
+            return
+
+        # All extracted items are non-ONIX -> archive original ZIP, run REMOTE_ACTION, mark SKIPPED
+        combined_reason = "; ".join(dict.fromkeys(r for _, _, _, r in invalid_items))[:4000]
+        self._archive_and_skip_unsupported(
+            ctx,
+            reason=combined_reason,
+            event_type="SKIPPED_BY_OPERATOR",
+        )
+
+    # Archive an unsupported/non-ONIX downloaded file and skip remaining ONIX pipeline steps.
+    def _archive_and_skip_unsupported(
+        self,
+        ctx: StepContext,
+        *,
+        reason: str = UNSUPPORTED_FILE_TYPE_REASON,
+        event_type: str = "SKIPPED_BY_OPERATOR",
+    ) -> None:
+        archived_path = self._archive_local_zip(ctx)
+        if archived_path is not None:
+
+            def _record_archived_source(conn: Any, _arch: Path = archived_path) -> None:
+                cur = conn.cursor()
+                try:
+                    ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                    cur.execute(
+                        "UPDATE file_items SET path = %s "
+                        "WHERE file_id = %s AND kind = 'SOURCE_ZIP'",
+                        (str(_arch), ctx.file_id),
+                    )
+                    if cur.rowcount == 0:
+                        cur.execute(
+                            "INSERT INTO file_items "
+                            "(file_id, kind, name, path, size, checksum, status) "
+                            "VALUES (%s, 'SOURCE_ZIP', %s, %s, %s, %s, NULL)",
+                            (
+                                ctx.file_id,
+                                _arch.name,
+                                str(_arch),
+                                _arch.stat().st_size,
+                                ctx.source_zip_checksum,
+                            ),
+                        )
+                finally:
+                    cur.close()
+
+            self.db.run_with_retry(
+                _record_archived_source, operation_name="record_excluded_archive"
+            )
+        if self.app_cfg.ops.remote_action != "none":
+            self._apply_excluded_remote_action(ctx)
+        raise SkipProcessOutcome(
+            reason=reason,
+            event_type=event_type,
+            registry_status="DOWNLOADED",
+        )
+
+    # Execute configured FTP remote action for an excluded file idempotently.
+    def _apply_excluded_remote_action(self, ctx: StepContext) -> None:
+        action = self.app_cfg.ops.remote_action
+
+        def _already_done(conn: Any) -> bool:
+            cur = conn.cursor()
+            try:
+                ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                cur.execute(
+                    "SELECT 1 FROM file_history "
+                    "WHERE file_id = %s AND kind = 'EVENT' AND name = 'STEP_SUCCESS' "
+                    "AND message LIKE 'REMOTE_ACTION_DONE:%' LIMIT 1",
+                    (ctx.file_id,),
+                )
+                return cur.fetchone() is not None
+            finally:
+                cur.close()
+
+        if self.db.run_with_retry(_already_done, operation_name="check_excluded_remote_action"):
+            return
+
+        if ctx.ftp_client is None:
+            raise RetryableError(f"FTP client unavailable for REMOTE_ACTION={action}")
+
+        try:
+            ctx.ftp_client.ensure_connected()
+            ctx.ftp_client.apply_remote_action(
+                ctx.remote_file_path,
+                action=action,
+                archive_dir=self.app_cfg.ops.remote_archive_dir,
+            )
+        except ftplib.error_perm as exc:
+            if not self._is_excluded_remote_action_already_applied(ctx, action):
+                raise RetryableError(
+                    f"Remote action {action!r} failed for {ctx.remote_file_path!r}: {exc}"
+                ) from exc
+        except Exception as exc:
+            raise RetryableError(
+                f"Remote action {action!r} failed for {ctx.remote_file_path!r}: {exc}"
+            ) from exc
+
+        def _record_done(conn: Any) -> None:
+            cur = conn.cursor()
+            try:
+                ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                record_event(
+                    cur,
+                    file_id=ctx.file_id,
+                    process_id=ctx.process_id,
+                    run_id=ctx.run_id,
+                    event_type="STEP_SUCCESS",
+                    event_message=f"REMOTE_ACTION_DONE:{action}:{ctx.remote_file_path}"[:4000],
+                )
+            finally:
+                cur.close()
+
+        self.db.run_with_retry(_record_done, operation_name="record_excluded_remote_action")
+
+    # Confirm whether a prior crashed attempt already completed the FTP move/delete.
+    def _is_excluded_remote_action_already_applied(self, ctx: StepContext, action: str) -> bool:
+        if ctx.ftp_client is None:
+            return False
+        try:
+            if ctx.ftp_client.stat_file(ctx.remote_file_path) is not None:
+                return False
+            if action == "delete":
+                return True
+            if action == "move":
+                dest = posixpath.join(
+                    self.app_cfg.ops.remote_archive_dir,
+                    posixpath.basename(ctx.remote_file_path),
+                )
+                return ctx.ftp_client.stat_file(dest) is not None
+        except Exception:
+            return False
+        return False
 
     # Archive local ZIP collision-safely and verify destination exists.
     def _archive_local_zip(self, ctx: StepContext) -> Path | None:

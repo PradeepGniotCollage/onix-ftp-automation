@@ -501,6 +501,8 @@ class OperationalConfig:
     health_max_failed_scans: int = 5
     download_poll_interval_seconds: int = 1800
     require_archive_before_complete: bool = False
+    filter_eligible_zip_extensions: bool = False
+    content_detect_onix_xml: bool = False
 
     # From env.
     @classmethod
@@ -571,6 +573,14 @@ class OperationalConfig:
             alert_webhook_url=webhook,
             log_level=log_level,
             log_format=log_format,
+            filter_eligible_zip_extensions=_parse_bool(
+                os.getenv("FILTER_ELIGIBLE_ZIP_EXTENSIONS", "false"),
+                "FILTER_ELIGIBLE_ZIP_EXTENSIONS",
+            ),
+            content_detect_onix_xml=_parse_bool(
+                os.getenv("CONTENT_DETECT_ONIX_XML", "true"),
+                "CONTENT_DETECT_ONIX_XML",
+            ),
         )
 
 

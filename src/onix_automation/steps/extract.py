@@ -220,11 +220,12 @@ def run_extract(ctx: StepContext) -> int | None:
                     )
                 )
 
-        expected_set = set(ctx.app_cfg.components.expected_item_types)
-        if not any(rec[1] in expected_set for rec in extracted_records):
-            raise NonRetryableError(
-                f"ZIP contains no items of EXPECTED_ITEM_TYPES={sorted(expected_set)}"
-            )
+        if not ctx.app_cfg.ops.content_detect_onix_xml:
+            expected_set = set(ctx.app_cfg.components.expected_item_types)
+            if not any(rec[1] in expected_set for rec in extracted_records):
+                raise NonRetryableError(
+                    f"ZIP contains no items of EXPECTED_ITEM_TYPES={sorted(expected_set)}"
+                )
 
         target_dir = extracted_root / str(ctx.file_id)
 

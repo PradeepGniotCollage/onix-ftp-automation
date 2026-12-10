@@ -13,3 +13,5 @@ def _isolate_from_local_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     # Preserve legacy dummy-text .add/.upd and housekeeping test fixtures unless overridden
     monkeypatch.setenv("ONIX_VALIDATE_ADD_UPD_XML", "false")
     monkeypatch.setenv("REQUIRE_ARCHIVE_BEFORE_COMPLETE", "false")
+    monkeypatch.setenv("FILTER_ELIGIBLE_ZIP_EXTENSIONS", "false")
+    monkeypatch.setenv("CONTENT_DETECT_ONIX_XML", "false")
