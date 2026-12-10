@@ -290,7 +290,7 @@ class ScheduledFtpScanner:
             try:
                 cur.execute(
                     "SELECT run_id, slot_date, slot_time, "
-                    "notif_type, notif_hash "
+                    "notif_type, notif_hash, error_msg "
                     "FROM scan_runs "
                     "WHERE slot_date IN (%s, %s) "
                     "AND status IN ('COMPLETED', 'PARTIAL') "
@@ -299,7 +299,14 @@ class ScheduledFtpScanner:
                     (today_str, yesterday_str),
                 )
                 return [
-                    (int(r[0]), str(r[1]), str(r[2]), str(r[3] or ""), str(r[4] or ""))
+                    (
+                        int(r[0]),
+                        str(r[1]),
+                        str(r[2]),
+                        str(r[3] or ""),
+                        str(r[4] or ""),
+                        str(r[5] or "") if len(r) > 5 else "",
+                    )
                     for r in cur.fetchall()
                 ]
             finally:
@@ -312,8 +319,15 @@ class ScheduledFtpScanner:
             return 0
 
         retried = 0
-        for run_id, slot_date_str, slot_time, notif_type, fingerprint in pending:
-            attempts = self._notif_retry_counts.get(run_id, 0)
+        for run_id, slot_date_str, slot_time, notif_type, fingerprint, err_msg in pending:
+            persisted_attempts = 0
+            if err_msg.startswith("notif_retries="):
+                try:
+                    persisted_attempts = int(err_msg.split("=", 1)[1].split(";", 1)[0])
+                except ValueError:
+                    persisted_attempts = 0
+            attempts = max(self._notif_retry_counts.get(run_id, 0), persisted_attempts)
+            self._notif_retry_counts[run_id] = attempts
             if attempts >= max_retries:
                 continue
 
@@ -339,7 +353,8 @@ class ScheduledFtpScanner:
             if payload is None:
                 continue
 
-            self._notif_retry_counts[run_id] = attempts + 1
+            new_attempts = attempts + 1
+            self._notif_retry_counts[run_id] = new_attempts
             email_res = send_alert_email(
                 payload.subject,
                 payload.body,
@@ -351,6 +366,7 @@ class ScheduledFtpScanner:
                 notification_status=email_res.status,
                 notification_type=payload.notification_type,
                 notification_fingerprint=payload.fingerprint,
+                notif_retries=new_attempts,
             )
             if email_res.status in {"SENT", "TEST_CAPTURED"}:
                 self._pending_notif_payloads.pop(run_id, None)
@@ -474,25 +490,44 @@ class ScheduledFtpScanner:
         notification_status: str,
         notification_type: str,
         notification_fingerprint: str,
+        notif_retries: int | None = None,
     ) -> None:
         def _op(conn: Any) -> None:
             cur = conn.cursor()
             try:
-                cur.execute(
-                    "UPDATE scan_runs "
-                    "SET notif_status = %s, notif_type = %s, "
-                    "notif_at = CASE WHEN %s IN ('SENT', 'TEST_CAPTURED') "
-                    "THEN UTC_TIMESTAMP() ELSE notif_at END, "
-                    "notif_hash = %s "
-                    "WHERE run_id = %s",
-                    (
-                        notification_status,
-                        notification_type,
-                        notification_status,
-                        notification_fingerprint,
-                        run_id,
-                    ),
-                )
+                if notif_retries is not None and notification_status == "FAILED":
+                    cur.execute(
+                        "UPDATE scan_runs "
+                        "SET notif_status = %s, notif_type = %s, "
+                        "notif_at = CASE WHEN %s IN ('SENT', 'TEST_CAPTURED') "
+                        "THEN UTC_TIMESTAMP() ELSE notif_at END, "
+                        "notif_hash = %s, error_msg = %s "
+                        "WHERE run_id = %s",
+                        (
+                            notification_status,
+                            notification_type,
+                            notification_status,
+                            notification_fingerprint,
+                            f"notif_retries={notif_retries}",
+                            run_id,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE scan_runs "
+                        "SET notif_status = %s, notif_type = %s, "
+                        "notif_at = CASE WHEN %s IN ('SENT', 'TEST_CAPTURED') "
+                        "THEN UTC_TIMESTAMP() ELSE notif_at END, "
+                        "notif_hash = %s "
+                        "WHERE run_id = %s",
+                        (
+                            notification_status,
+                            notification_type,
+                            notification_status,
+                            notification_fingerprint,
+                            run_id,
+                        ),
+                    )
             finally:
                 cur.close()
 

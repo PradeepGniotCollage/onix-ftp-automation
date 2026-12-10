@@ -346,9 +346,11 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                     if int(cur.fetchone()[0]) == 0:
                         warnings.append("no_recent_success_while_queued")
 
-                # 6. Consecutive failed scans
+                # 6. Consecutive failed scans (exclude download-worker PROC-* runs)
                 cur.execute(
-                    "SELECT status FROM scan_runs ORDER BY run_id DESC LIMIT %s",
+                    "SELECT status FROM scan_runs "
+                    "WHERE run_ref NOT LIKE 'PROC-%' "
+                    "ORDER BY run_id DESC LIMIT %s",
                     (app_cfg.ops.health_max_failed_scans,),
                 )
                 recent_statuses = [str(r[0]) for r in cur.fetchall()]
@@ -357,10 +359,12 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                 ):
                     criticals.append("consecutive_failed_scans")
 
-                # 7. Latest scan clock skew & scan_sees_nothing
+                # 7. Latest scan clock skew & scan_sees_nothing (exclude PROC-* runs)
                 cur.execute(
                     "SELECT ftp_entries, discovered, clock_skew "
-                    "FROM scan_runs ORDER BY run_id DESC LIMIT 1"
+                    "FROM scan_runs "
+                    "WHERE run_ref NOT LIKE 'PROC-%' "
+                    "ORDER BY run_id DESC LIMIT 1"
                 )
                 latest_run = cur.fetchone()
                 if latest_run is not None:
@@ -444,9 +448,11 @@ def maybe_run_download_worker(
         return last_poll_at if last_poll_at is not None else now
     try:
         if not worker.shutdown_event.is_set() and _has_eligible_queued_files(
-            db, app_cfg.orch.ordering_mode
+            db,
+            app_cfg.orch.ordering_mode,
+            lease_timeout_seconds=app_cfg.orch.lease_timeout_seconds,
         ):
-            proc_run_id, _proc_run_ref = create_automation_run(db)
+            proc_run_id, _proc_run_ref = create_automation_run(db, run_ref_prefix="PROC")
             try:
                 ftp_client = FtpClient(
                     app_cfg.ftp,
@@ -510,7 +516,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("run-once")
     p_daemon = sub.add_parser("daemon")
-    p_daemon.add_argument("--interval", type=int, default=300)
+    p_daemon.add_argument("--interval", type=int, default=None)
     p_dl = sub.add_parser("download-worker")
     p_dl.add_argument("--once", action="store_true")
 
@@ -535,12 +541,37 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 # Main command-line entry point for running this tool.Application ka main entry point
-def _has_eligible_queued_files(db: DatabaseManager, ordering_mode: str) -> bool:
-    """Return True if at least one QUEUED or retry-due FAILED file exists."""
+def _has_eligible_queued_files(
+    db: DatabaseManager,
+    ordering_mode: str,
+    *,
+    lease_timeout_seconds: int = 300,
+) -> bool:
+    """Return True if at least one QUEUED/retry-due FAILED file or stale lock/RUNNING row exists."""
 
     def _op(conn: Any) -> bool:
         cur = conn.cursor()
         try:
+            cur.execute(
+                "SELECT 1 FROM app_locks "
+                "WHERE lock_name = 'ONIX_GLOBAL_LOCK' AND status = 'LOCKED' "
+                "AND COALESCE(heartbeat_at, locked_at) < "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) LIMIT 1",
+                (lease_timeout_seconds,),
+            )
+            if cur.fetchone() is not None:
+                return True
+
+            cur.execute(
+                "SELECT 1 FROM ftp_files "
+                "WHERE status = 'RUNNING' "
+                "AND COALESCE(heartbeat_at, started_at) < "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) LIMIT 1",
+                (lease_timeout_seconds,),
+            )
+            if cur.fetchone() is not None:
+                return True
+
             if ordering_mode == "strict":
                 cur.execute(
                     "SELECT status, retry_at, retries, max_retries "
@@ -749,6 +780,11 @@ def main(argv: list[str] | None = None) -> int:
             daemon=True,
         )
         sched_thread.start()
+        daemon_wait_seconds = (
+            max(1, int(args.interval))
+            if args.interval is not None
+            else min(app_cfg.ops.download_poll_interval_seconds, 60)
+        )
         try:
             while not worker.shutdown_event.is_set():
                 try:
@@ -762,7 +798,7 @@ def main(argv: list[str] | None = None) -> int:
                         app_cfg, db, last_cleanup_at=last_cleanup_at
                     )
                     backoff = 5
-                    worker.shutdown_event.wait(min(app_cfg.ops.download_poll_interval_seconds, 60))
+                    worker.shutdown_event.wait(daemon_wait_seconds)
                 except Exception as exc:
                     logger.error("Daemon loop error (%s); backing off %ss", exc, backoff)
                     worker.shutdown_event.wait(backoff)

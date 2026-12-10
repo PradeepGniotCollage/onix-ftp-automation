@@ -83,6 +83,7 @@ def _make_stage16_cfg(
     monkeypatch.setenv("FTP_USE_FTPS", "false")
     monkeypatch.setenv("FTP_TLS_VERIFY", "false")
     monkeypatch.setenv("REMOTE_ACTION", remote_action)
+    monkeypatch.setenv("REMOTE_ACTION_ON_SKIPPED", "true")
     monkeypatch.setenv("REMOTE_ARCHIVE_DIR", remote_archive_dir)
     monkeypatch.setenv("STORAGE_DOWNLOAD_DIR", str(tmp_path / "downloads"))
     monkeypatch.setenv("STORAGE_EXTRACTED_DIR", str(tmp_path / "extracted"))
@@ -725,8 +726,19 @@ def test_mysql_nine_sample_zips_content_detection_e2e(
         pytest.skip("Set RUN_MYSQL_INTEGRATION=1 to run MySQL integration tests")
 
     sample_dir = Path("storage/ftp_root/incoming")
-    sample_zips = sorted(sample_dir.glob("*.zip"))
-    if len(sample_zips) != 9:
+    expected_names = (
+        "385122_13682_20260304_00004.add.zip",
+        "385122_13682_20260304_00005.add.zip",
+        "760725_14192_20260513_00084.upd.zip",
+        "760725_14192_20260513_00097.upd.zip",
+        "760725_14192_20260513_00098.upd.zip",
+        "760725_14204_20260514_00000.add.zip",
+        "760725_14204_20260514_00000.del.zip",
+        "760725_14204_20260514_00000.upd.zip",
+        "760725_14204_20260514_00001.upd.zip",
+    )
+    sample_zips = [sample_dir / name for name in expected_names]
+    if not all(p.is_file() for p in sample_zips):
         pytest.skip("9 sample ZIP files not present in storage/ftp_root/incoming")
 
     ftp_root = tmp_path / "ftp_root"

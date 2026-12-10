@@ -84,6 +84,7 @@ def _make_stage15_cfg(
     monkeypatch.setenv("FTP_USE_FTPS", "false")
     monkeypatch.setenv("FTP_TLS_VERIFY", "false")
     monkeypatch.setenv("REMOTE_ACTION", remote_action)
+    monkeypatch.setenv("REMOTE_ACTION_ON_SKIPPED", "true")
     monkeypatch.setenv("REMOTE_ARCHIVE_DIR", remote_archive_dir)
     monkeypatch.setenv("STORAGE_DOWNLOAD_DIR", str(tmp_path / "downloads"))
     monkeypatch.setenv("STORAGE_EXTRACTED_DIR", str(tmp_path / "extracted"))

@@ -12,6 +12,10 @@ logger = logging.getLogger(__name__)
 # Matches a trailing numeric sequence separated by '_' or '-' (or the whole stem).
 _TRAILING_SEQ_RE = re.compile(r"(?:^|[_-])(\d+)$")
 
+# Matches optional duplicate copy suffix like ' (1)' and compound ONIX/type suffixes.
+_COPY_SUFFIX_RE = re.compile(r"\s*\(\d+\)$")
+_TYPE_SUFFIX_RE = re.compile(r"(?i)\.(?:add|upd|del|xml|dd|txt|csv|tsv)$")
+
 # Matches common trailing date formats like YYYY-MM-DD, YYYY_MM_DD, DD-MM-YYYY, DD_MM_YYYY.
 _TRAILING_DATE_RE = re.compile(r"(?:^|[_-])(?:\d{4}[-_]\d{2}[-_]\d{2}|\d{2}[-_]\d{2}[-_]\d{4})$")
 
@@ -43,6 +47,8 @@ def extract_filename_sequence(filename: str) -> int | None:
         return None
 
     stem = base.rsplit(".", 1)[0] if "." in base else base
+    stem = _COPY_SUFFIX_RE.sub("", stem).strip()
+    stem = _TYPE_SUFFIX_RE.sub("", stem)
     if not stem:
         logger.warning("Cannot extract filename sequence from %r (empty stem)", filename)
         return None

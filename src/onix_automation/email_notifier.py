@@ -91,8 +91,16 @@ def validate_internal_sender_config(email_cfg: EmailConfig) -> str | None:
 
 
 def compute_notification_fingerprint(notification_type: str, subject: str, body: str) -> str:
-    """Compute SHA-256 fingerprint for duplicate notification suppression."""
-    raw = f"{notification_type}|{subject}|{body}"
+    """Compute SHA-256 fingerprint for duplicate notification suppression.
+
+    Strips volatile timestamp lines (e.g. 'Scan Date & Time: ...') so repeated
+    identical failures produce the same fingerprint.
+    """
+    stable_lines = [
+        line for line in body.splitlines() if not line.lstrip().startswith("Scan Date & Time:")
+    ]
+    stable_body = "\n".join(stable_lines)
+    raw = f"{notification_type}|{subject}|{stable_body}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

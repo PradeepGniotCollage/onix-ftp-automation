@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 
 logger = logging.getLogger(__name__)
+
+_ALERT_DEDUPE_LOCK = threading.Lock()
+_ALERT_DEDUPE_CACHE: dict[tuple[str, str, str], float] = {}
+
+
+def clear_alert_dedupe_cache() -> None:
+    """Clear in-memory webhook duplicate suppression cache (for tests)."""
+    with _ALERT_DEDUPE_LOCK:
+        _ALERT_DEDUPE_CACHE.clear()
 
 
 # POST a small JSON alert if webhook_url is set. Never raises or logs secrets.
@@ -20,9 +31,13 @@ def send_alert_webhook(
     file_name: str,
     error_summary: str,
     timeout_seconds: float = 3.0,
+    dedupe_key: str | None = None,
+    dedupe_ttl_seconds: float = 300.0,
 ) -> bool:
     """POST a small JSON alert if webhook_url is set. Never raises or logs secrets."""
-    if not webhook_url or event_type not in {
+    if not webhook_url or not isinstance(webhook_url, str):
+        return False
+    if event_type not in {
         "MOVED_TO_HOLD",
         "WORKER_LOST",
         "SCAN_EMPTY_SUSPECT",
@@ -38,6 +53,19 @@ def send_alert_webhook(
             file_id,
         )
         return False
+
+    if dedupe_key is not None and dedupe_ttl_seconds > 0:
+        now_mono = time.monotonic()
+        cache_key = (webhook_url, event_type, dedupe_key)
+        with _ALERT_DEDUPE_LOCK:
+            last_sent = _ALERT_DEDUPE_CACHE.get(cache_key)
+            if last_sent is not None and (now_mono - last_sent) < dedupe_ttl_seconds:
+                return False
+            if len(_ALERT_DEDUPE_CACHE) >= 1024:
+                cutoff = now_mono - dedupe_ttl_seconds
+                for k in [k for k, ts in _ALERT_DEDUPE_CACHE.items() if ts < cutoff]:
+                    _ALERT_DEDUPE_CACHE.pop(k, None)
+            _ALERT_DEDUPE_CACHE[cache_key] = now_mono
 
     payload = {
         "event_type": event_type,

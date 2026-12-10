@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from onix_automation.alerts import send_alert_webhook
 from onix_automation.config import OrchestratorConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.errors import RetryableError
@@ -75,9 +76,13 @@ def compute_dedupe_key(
 
 
 # Create a new RUNNING row in automation_runs using SQL UTC_TIMESTAMP().
-def create_automation_run(db: DatabaseManager) -> tuple[int, str]:
-    """Create a new RUNNING row in automation_runs using SQL UTC_TIMESTAMP()."""
-    run_ref = f"RUN-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+def create_automation_run(
+    db: DatabaseManager,
+    *,
+    run_ref_prefix: str = "RUN",
+) -> tuple[int, str]:
+    """Create a new RUNNING row in scan_runs using SQL UTC_TIMESTAMP()."""
+    run_ref = f"{run_ref_prefix}-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
 
     # Run this database operation inside a retryable transaction.
     def _op(conn: object) -> tuple[int, str]:
@@ -351,6 +356,17 @@ def scan_and_register(
             already_registered += 1
 
     _record_scan_telemetry(db, run_id, len(second_entries), clock_skew_count)
+    if clock_skew_count > 0:
+        send_alert_webhook(
+            ftp_client.alert_webhook_url,
+            event_type="FTP_CLOCK_SKEW",
+            file_id=0,
+            file_name=ftp_client.cfg.remote_dir,
+            error_summary=(
+                f"FTP clock skew suspected on {clock_skew_count} file(s) in run_id={run_id}"
+            ),
+            dedupe_key=f"FTP_CLOCK_SKEW:{run_id}",
+        )
     return ScanResult(
         total_zip_seen=len(second_snapshot),
         stable_count=len(stable_files),

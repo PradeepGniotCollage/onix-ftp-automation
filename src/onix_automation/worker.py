@@ -612,7 +612,11 @@ class Worker:
     def __init__(self, app_cfg: AppConfig, db: DatabaseManager) -> None:
         self.app_cfg = app_cfg
         self.db = db
-        self.lock_manager = LockManager(db, app_cfg.orch)
+        self.lock_manager = LockManager(
+            db,
+            app_cfg.orch,
+            alert_webhook_url=app_cfg.ops.alert_webhook_url,
+        )
         self.shutdown_event = threading.Event()
         self._active_ctx: StepContext | None = None
 
@@ -780,6 +784,19 @@ class Worker:
                         raise inner_skip
                     except Exception as step_exc:
                         dur = max(0, int(time.monotonic() - started_mono))
+                        if self.shutdown_event.is_set():
+                            _finish_attempt(
+                                ctx,
+                                step_name=step_name,
+                                attempt_id=attempt_id,
+                                step_status="FAILED",
+                                duration_seconds=dur,
+                                error_message="interrupted",
+                            )
+                            current_attempt_id = None
+                            raise InterruptedBySignalError(
+                                f"Interrupted during {step_name}"
+                            ) from step_exc
                         _finish_attempt(
                             ctx,
                             step_name=step_name,
@@ -1024,14 +1041,17 @@ class Worker:
                 cur = conn.cursor()
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                    interrupted_by_signal = self.shutdown_event.is_set()
                     res = apply_process_failure_in_tx(
                         cur,
                         process_id=ctx.process_id,
                         file_id=ctx.file_id,
                         run_id=ctx.run_id,
-                        error_message=err_text,
+                        error_message="interrupted" if interrupted_by_signal else err_text,
                         backoff_base=self.app_cfg.orch.backoff_base,
                         backoff_cap=self.app_cfg.orch.backoff_cap,
+                        event_type="INTERRUPTED" if interrupted_by_signal else "RETRY_SCHEDULED",
+                        increment_retry=not interrupted_by_signal,
                     )
                     ctx.lock_manager.release_lock(conn, ctx.fencing_token)
                     return res
@@ -1197,7 +1217,7 @@ class Worker:
         self._archive_and_skip_unsupported(
             ctx,
             reason=combined_reason,
-            event_type="SKIPPED_BY_OPERATOR",
+            event_type="STEP_SKIPPED",
         )
 
     # Archive an unsupported/non-ONIX downloaded file and skip remaining ONIX pipeline steps.
@@ -1206,7 +1226,7 @@ class Worker:
         ctx: StepContext,
         *,
         reason: str = UNSUPPORTED_FILE_TYPE_REASON,
-        event_type: str = "SKIPPED_BY_OPERATOR",
+        event_type: str = "STEP_SKIPPED",
     ) -> None:
         archived_path = self._archive_local_zip(ctx)
         if archived_path is not None:
@@ -1239,7 +1259,7 @@ class Worker:
             self.db.run_with_retry(
                 _record_archived_source, operation_name="record_excluded_archive"
             )
-        if self.app_cfg.ops.remote_action != "none":
+        if self.app_cfg.ops.remote_action != "none" and self.app_cfg.ops.remote_action_on_skipped:
             self._apply_excluded_remote_action(ctx)
         raise SkipProcessOutcome(
             reason=reason,

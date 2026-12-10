@@ -15,6 +15,7 @@ from typing import Any
 
 from mysql.connector import Error as MySQLError
 
+from onix_automation.alerts import send_alert_webhook
 from onix_automation.config import DbConfig, OrchestratorConfig
 from onix_automation.db import DatabaseManager, create_direct_connection
 from onix_automation.errors import LockLostError
@@ -153,8 +154,11 @@ def _recover_lost_process(
     run_id: int | None,
     backoff_base: int,
     backoff_cap: int,
-) -> None:
-    apply_process_failure_in_tx(
+) -> tuple[str, str]:
+    cur.execute("SELECT file_name FROM ftp_files WHERE file_id = %s", (file_id,))
+    name_row = cur.fetchone()
+    file_name = str(name_row[0]) if name_row else f"file_id={file_id}"
+    resulting_status = apply_process_failure_in_tx(
         cur,
         process_id=process_id,
         file_id=file_id,
@@ -178,6 +182,7 @@ def _recover_lost_process(
         "WHERE file_id = %s AND status = 'PROCESSING'",
         (file_id,),
     )
+    return file_name, resulting_status
 
 
 class LockManager:
@@ -189,17 +194,22 @@ class LockManager:
         db: DatabaseManager,
         orch_cfg: OrchestratorConfig,
         worker_id: str | None = None,
+        alert_webhook_url: str | None = None,
     ) -> None:
         self.db = db
         self.orch_cfg = orch_cfg
         self.worker_id = worker_id or make_worker_id()
+        self.alert_webhook_url = alert_webhook_url
 
     # Acquire ONIX_GLOBAL_LOCK (or take over stale lock) and pick next file in one tx.
     def acquire_and_pick(self, *, run_id: int) -> LockAcquisition | None:
         """Acquire ONIX_GLOBAL_LOCK (or take over stale lock) and pick next file in one tx."""
 
+        recovered_alerts: list[tuple[int, str, str]] = []
+
         # Run this database operation inside a retryable transaction.
         def _op(conn: Any) -> LockAcquisition | None:
+            recovered_alerts.clear()
             cur = conn.cursor()
             try:
                 cur.execute(
@@ -228,7 +238,7 @@ class LockManager:
                     return None
 
                 if lock_status == "LOCKED" and is_stale and old_file_id is not None:
-                    _recover_lost_process(
+                    fname, rstatus = _recover_lost_process(
                         cur,
                         process_id=int(old_file_id),
                         file_id=int(old_file_id),
@@ -236,6 +246,7 @@ class LockManager:
                         backoff_base=self.orch_cfg.backoff_base,
                         backoff_cap=self.orch_cfg.backoff_cap,
                     )
+                    recovered_alerts.append((int(old_file_id), fname, rstatus))
 
                 # Recover any orphan RUNNING processes not holding the lock
                 effective_lease = self.orch_cfg.lease_timeout_seconds
@@ -249,7 +260,7 @@ class LockManager:
                     (old_file_id, old_file_id, effective_lease),
                 )
                 for (orphan_fid,) in cur.fetchall():
-                    _recover_lost_process(
+                    fname, rstatus = _recover_lost_process(
                         cur,
                         process_id=int(orphan_fid),
                         file_id=int(orphan_fid),
@@ -257,6 +268,7 @@ class LockManager:
                         backoff_base=self.orch_cfg.backoff_base,
                         backoff_cap=self.orch_cfg.backoff_cap,
                     )
+                    recovered_alerts.append((int(orphan_fid), fname, rstatus))
 
                 candidate = pick_next_candidate(cur, self.orch_cfg.ordering_mode)
                 if candidate is None:
@@ -310,7 +322,26 @@ class LockManager:
             finally:
                 cur.close()
 
-        return self.db.run_with_retry(_op, operation_name="acquire_and_pick")
+        acq = self.db.run_with_retry(_op, operation_name="acquire_and_pick")
+        for rec_fid, rec_name, rec_status in recovered_alerts:
+            send_alert_webhook(
+                self.alert_webhook_url,
+                event_type="WORKER_LOST",
+                file_id=rec_fid,
+                file_name=rec_name,
+                error_summary=f"worker lost during run_id={run_id}; status={rec_status}",
+                dedupe_key=f"WORKER_LOST:{rec_fid}:{run_id}",
+            )
+            if rec_status == "HOLD":
+                send_alert_webhook(
+                    self.alert_webhook_url,
+                    event_type="MOVED_TO_HOLD",
+                    file_id=rec_fid,
+                    file_name=rec_name,
+                    error_summary="worker lost and retries exhausted",
+                    dedupe_key=f"MOVED_TO_HOLD:{rec_fid}",
+                )
+        return acq
 
     # Verify lock ownership and fencing_token inside the active transaction.
     def assert_fenced(self, conn: Any, fencing_token: int) -> None:

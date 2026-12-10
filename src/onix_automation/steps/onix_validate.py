@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import re
 import xml.etree.ElementTree as ET
@@ -25,7 +26,9 @@ _ONIX_NS_PREFIXES = (
     "http://www.editeur.org/onix/",
     "https://www.editeur.org/onix/",
 )
-_DISALLOWED_XML_DECL_RE = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+# Allow standard external DOCTYPE (Python expat does not fetch external DTDs),
+# while rejecting ENTITY declarations and internal DOCTYPE subsets.
+_DISALLOWED_XML_DECL_RE = re.compile(rb"<!\s*(?:ENTITY\b|DOCTYPE\b[^>\[]*\[)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -222,22 +225,94 @@ def _detect_onix_version(root: ET.Element, namespace: str | None) -> str:
     return "2.1"
 
 
-def validate_onix_xml_bytes(raw_bytes: bytes, *, entry_name: str) -> OnixFileInfo:
-    """Safely parse and validate a single .add or .upd file as ONIX XML."""
-    if not raw_bytes or not raw_bytes.strip():
-        raise NonRetryableError(f"ONIX file {entry_name!r} is empty")
+class _BoundedXmlStream:
+    """Streaming wrapper enforcing byte limits, disallowing unsafe DTDs, and stripping BOM/ws."""
 
-    if _DISALLOWED_XML_DECL_RE.search(raw_bytes):
-        raise NonRetryableError(
-            f"ONIX file {entry_name!r} contains disallowed DOCTYPE/ENTITY declaration"
-        )
+    def __init__(self, raw_fh: Any, *, max_bytes: int | None = None) -> None:
+        self._fh = raw_fh
+        self._max_bytes = max_bytes
+        self._stripped = False
+        self._overlap = b""
+        self.bytes_read = 0
+        self.saw_non_ws = False
+        self.disallowed_decl = False
+
+    def read(self, size: int = -1) -> bytes:
+        to_read = size if size and size > 0 else 65536
+        while True:
+            chunk = self._fh.read(to_read)
+            if not chunk:
+                self._stripped = True
+                return b""
+            self.bytes_read += len(chunk)
+            if self._max_bytes is not None and self.bytes_read > self._max_bytes:
+                raise NonRetryableError(
+                    "ONIX .add/.upd contents exceed MAX_UNCOMPRESSED_BYTES limit"
+                )
+            window = self._overlap + chunk
+            if _DISALLOWED_XML_DECL_RE.search(window):
+                self.disallowed_decl = True
+                raise NonRetryableError("disallowed DOCTYPE/ENTITY declaration")
+            self._overlap = window[-64:]
+            if not self._stripped:
+                if chunk.startswith(b"\xef\xbb\xbf"):
+                    chunk = chunk[3:]
+                chunk = chunk.lstrip(b" \t\r\n")
+                if not chunk:
+                    continue
+                self._stripped = True
+            if chunk.strip():
+                self.saw_non_ws = True
+            return chunk
+
+
+def _validate_onix_xml_stream(
+    raw_stream: Any,
+    *,
+    entry_name: str,
+    max_bytes: int | None = None,
+) -> tuple[OnixFileInfo, int]:
+    """Stream-parse and validate a single .add or .upd stream as ONIX XML (O(1) memory)."""
+    bounded = _BoundedXmlStream(raw_stream, max_bytes=max_bytes)
+    root_found = False
+    local_root: str | None = None
+    ns: str | None = None
+    version = "2.1"
+    depth = 0
+    product_count = 0
+    has_header = False
 
     try:
-        root = ET.fromstring(raw_bytes)
-    except ET.ParseError as exc:
+        for event, elem in ET.iterparse(bounded, events=("start", "end")):
+            if event == "start":
+                depth += 1
+                if depth == 1 and not root_found:
+                    root_found = True
+                    ns, local_root = _split_tag(elem.tag)
+                    version = _detect_onix_version(elem, ns)
+                elif depth == 2:
+                    _, child_local = _split_tag(elem.tag)
+                    if child_local in {"Product", "product"}:
+                        product_count += 1
+                    elif child_local in {"Header", "header"}:
+                        has_header = True
+            else:
+                depth -= 1
+                elem.clear()
+    except NonRetryableError as exc:
+        if bounded.disallowed_decl:
+            raise NonRetryableError(
+                f"ONIX file {entry_name!r} contains disallowed DOCTYPE/ENTITY declaration"
+            ) from exc
+        raise
+    except (ET.ParseError, UnicodeDecodeError) as exc:
+        if not bounded.saw_non_ws:
+            raise NonRetryableError(f"ONIX file {entry_name!r} is empty") from exc
         raise NonRetryableError(f"Malformed XML in ONIX file {entry_name!r}: {exc}") from exc
 
-    ns, local_root = _split_tag(root.tag)
+    if not bounded.saw_non_ws or not root_found:
+        raise NonRetryableError(f"ONIX file {entry_name!r} is empty")
+
     if local_root not in _ONIX_ROOT_TAGS:
         raise NonRetryableError(
             f"File {entry_name!r} is not valid ONIX XML (unexpected root tag {local_root!r})"
@@ -246,9 +321,6 @@ def validate_onix_xml_bytes(raw_bytes: bytes, *, entry_name: str) -> OnixFileInf
     if ns is not None and not ns.startswith(_ONIX_NS_PREFIXES):
         raise NonRetryableError(f"File {entry_name!r} has non-ONIX XML namespace {ns!r}")
 
-    child_locals = [_split_tag(child.tag)[1] for child in root]
-    product_count = sum(1 for c in child_locals if c in {"Product", "product"})
-    has_header = any(c in {"Header", "header"} for c in child_locals)
     if product_count == 0 and not has_header:
         raise NonRetryableError(
             f"ONIX file {entry_name!r} is missing expected <Header>/<Product> structure"
@@ -256,15 +328,25 @@ def validate_onix_xml_bytes(raw_bytes: bytes, *, entry_name: str) -> OnixFileInf
     if product_count == 0:
         raise NonRetryableError(f"ONIX file {entry_name!r} contains 0 <Product> records")
 
-    version = _detect_onix_version(root, ns)
     kind = "ADD" if entry_name.lower().endswith(".add") else "UPD"
-    return OnixFileInfo(
-        archive_path=entry_name,
-        kind=kind,
-        onix_version=version,
-        namespace=ns,
-        product_count=product_count,
+    return (
+        OnixFileInfo(
+            archive_path=entry_name,
+            kind=kind,
+            onix_version=version,
+            namespace=ns,
+            product_count=product_count,
+        ),
+        bounded.bytes_read,
     )
+
+
+def validate_onix_xml_bytes(raw_bytes: bytes, *, entry_name: str) -> OnixFileInfo:
+    """Safely stream-parse and validate a single .add or .upd byte payload as ONIX XML."""
+    if not raw_bytes or not raw_bytes.strip():
+        raise NonRetryableError(f"ONIX file {entry_name!r} is empty")
+    info, _ = _validate_onix_xml_stream(io.BytesIO(raw_bytes), entry_name=entry_name)
+    return info
 
 
 def identify_and_validate_onix_zip(
@@ -290,13 +372,13 @@ def identify_and_validate_onix_zip(
 
         for info in candidates:
             with zf.open(info, "r") as member:
-                data = member.read(max_uncompressed_bytes - total_read + 1)
-            total_read += len(data)
-            if total_read > max_uncompressed_bytes:
-                raise NonRetryableError(
-                    "ONIX .add/.upd contents exceed MAX_UNCOMPRESSED_BYTES limit"
+                file_info, bytes_read = _validate_onix_xml_stream(
+                    member,
+                    entry_name=info.filename,
+                    max_bytes=max_uncompressed_bytes - total_read,
                 )
-            validated.append(validate_onix_xml_bytes(data, entry_name=info.filename))
+            total_read += bytes_read
+            validated.append(file_info)
 
     logger.info(
         "Validated %d ONIX .add/.upd file(s) in %s",

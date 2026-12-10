@@ -503,6 +503,7 @@ class OperationalConfig:
     require_archive_before_complete: bool = False
     filter_eligible_zip_extensions: bool = False
     content_detect_onix_xml: bool = False
+    remote_action_on_skipped: bool = False
 
     # From env.
     @classmethod
@@ -580,6 +581,10 @@ class OperationalConfig:
             content_detect_onix_xml=_parse_bool(
                 os.getenv("CONTENT_DETECT_ONIX_XML", "true"),
                 "CONTENT_DETECT_ONIX_XML",
+            ),
+            remote_action_on_skipped=_parse_bool(
+                os.getenv("REMOTE_ACTION_ON_SKIPPED", "false"),
+                "REMOTE_ACTION_ON_SKIPPED",
             ),
         )
 
