@@ -197,12 +197,18 @@ class FtpConfig:
         elif time_source == "list":
             raise ConfigError("FTP_LIST_TIMEZONE is required when FTP_TIME_SOURCE=list")
 
+        remote_dir = os.getenv("FTP_REMOTE_DIR", "/").strip() or "/"
+        if not remote_dir.startswith("/"):
+            raise ConfigError(
+                f"FTP_REMOTE_DIR must be an absolute path starting with '/', got {remote_dir!r}"
+            )
+
         return cls(
             host=host,
             port=_parse_int(os.getenv("FTP_PORT", "21"), "FTP_PORT", minimum=1, maximum=65535),
             user=user,
             password=password,
-            remote_dir=os.getenv("FTP_REMOTE_DIR", "/").strip() or "/",
+            remote_dir=remote_dir,
             passive=_parse_bool(os.getenv("FTP_PASSIVE", "true"), "FTP_PASSIVE"),
             use_ftps=_parse_bool(os.getenv("FTP_USE_FTPS", "false"), "FTP_USE_FTPS"),
             tls_verify=_parse_bool(os.getenv("FTP_TLS_VERIFY", "true"), "FTP_TLS_VERIFY"),
@@ -740,10 +746,6 @@ class EmailConfig:
 
     enabled: bool = False
     test_mode: bool = True
-    gmail_smtp_server: str = "smtp.gmail.com"
-    gmail_smtp_port: int = 587
-    gmail_email_user: str = ""
-    gmail_email_pass: str = ""
     internal_smtp_server: str = ""
     internal_smtp_port: int = 587
     internal_email_user: str = ""
@@ -761,15 +763,6 @@ class EmailConfig:
         return cls(
             enabled=_parse_bool(os.getenv("EMAIL_ENABLED", "false"), "EMAIL_ENABLED"),
             test_mode=_parse_bool(os.getenv("EMAIL_TEST_MODE", "true"), "EMAIL_TEST_MODE"),
-            gmail_smtp_server=os.getenv("GMAIL_SMTP_SERVER", "smtp.gmail.com").strip(),
-            gmail_smtp_port=_parse_int(
-                os.getenv("GMAIL_SMTP_PORT", "587"),
-                "GMAIL_SMTP_PORT",
-                minimum=1,
-                maximum=65535,
-            ),
-            gmail_email_user=os.getenv("GMAIL_EMAIL_USER", "").strip(),
-            gmail_email_pass=os.getenv("GMAIL_EMAIL_PASS", ""),
             internal_smtp_server=os.getenv("INTERNAL_SMTP_SERVER", "").strip(),
             internal_smtp_port=_parse_int(
                 os.getenv("INTERNAL_SMTP_PORT", "587"),

@@ -131,6 +131,7 @@ def run_component_step(
         )
 
         any_failed = False
+        any_non_retryable = False
         first_error: str | None = None
         total_records: int | None = None
 
@@ -187,8 +188,16 @@ def run_component_step(
                                 cur.close()
 
                         ctx.db.run_with_retry(_reset_item, operation_name="reset_item_processing")
-                    except Exception:
-                        pass
+                    except Exception as reset_exc:
+                        logger.warning(
+                            "Failed to reset item_id=%s (file_id=%s, component=%s) "
+                            "from PROCESSING to EXTRACTED: %s",
+                            item_id,
+                            ctx.file_id,
+                            component_name,
+                            reset_exc,
+                            exc_info=True,
+                        )
                 raise
 
             if ctx.lock_lost_event.is_set():
@@ -300,12 +309,16 @@ def run_component_step(
 
             if not item_ok:
                 any_failed = True
+                if not result.retryable:
+                    any_non_retryable = True
                 if first_error is None:
                     first_error = item_err
                 if ctx.app_cfg.components.stop_on_item_failure:
                     break
 
         if any_failed:
+            if any_non_retryable:
+                raise NonRetryableError(first_error or f"{component_name} permanent item failure")
             raise RetryableError(first_error or f"{component_name} item failure")
 
         return total_records

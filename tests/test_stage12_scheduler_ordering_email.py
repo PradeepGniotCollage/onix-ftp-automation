@@ -70,7 +70,7 @@ class _FakeCursor:
             self._rows = [(k,) for k in params if k in self._state.dedupe_keys]
             return
 
-        if norm.startswith("INSERT IGNORE INTO ftp_files"):
+        if norm.startswith(("INSERT INTO ftp_files", "INSERT IGNORE INTO ftp_files")):
             run_id, fname, fpath, fsize, seq, fmtime, max_retries, dedupe_key = params
             if self._state.fail_on_filename and fname == self._state.fail_on_filename:
                 raise RuntimeError(f"Simulated DB failure for {fname}")
@@ -327,10 +327,6 @@ def _make_app_cfg(
         email=EmailConfig(
             enabled=email_enabled,
             test_mode=email_test_mode,
-            gmail_smtp_server="smtp.gmail.com",
-            gmail_smtp_port=587,
-            gmail_email_user="sender@example.com",
-            gmail_email_pass="app-pass",
             internal_smtp_server="mail.bookswagon.in",
             internal_smtp_port=587,
             internal_email_user="pradeep.jaiswal@bookswagon.in",
@@ -1111,10 +1107,10 @@ def test_smtp_stage_diagnostics_and_failures(
     if fail_at == "connect":
         with patch("onix_automation.email_notifier.smtplib.SMTP", side_effect=exc_factory()):
             res = send_email_via_smtp(
-                cfg.gmail_smtp_server,
-                cfg.gmail_smtp_port,
-                cfg.gmail_email_user,
-                cfg.gmail_email_pass,
+                cfg.internal_smtp_server,
+                cfg.internal_smtp_port,
+                cfg.internal_email_user,
+                cfg.internal_email_pass,
                 cfg.email_to,
                 cfg.email_cc,
                 MagicMock(),
@@ -1148,10 +1144,10 @@ def test_smtp_stage_diagnostics_and_failures(
 
     with patch("onix_automation.email_notifier.smtplib.SMTP", return_value=smtp_cm):
         ok, detail = send_email_via_smtp(
-            cfg.gmail_smtp_server,
-            cfg.gmail_smtp_port,
-            cfg.gmail_email_user,
-            cfg.gmail_email_pass,
+            cfg.internal_smtp_server,
+            cfg.internal_smtp_port,
+            cfg.internal_email_user,
+            cfg.internal_email_pass,
             cfg.email_to,
             cfg.email_cc,
             MagicMock(),
@@ -1170,10 +1166,6 @@ def test_smtp_no_internal_configured_blocks_gmail_and_fails(
     cfg = EmailConfig(
         enabled=base.enabled,
         test_mode=base.test_mode,
-        gmail_smtp_server=base.gmail_smtp_server,
-        gmail_smtp_port=base.gmail_smtp_port,
-        gmail_email_user=base.gmail_email_user,
-        gmail_email_pass=base.gmail_email_pass,
         internal_smtp_server="",
         internal_smtp_port=587,
         internal_email_user="",
@@ -1218,10 +1210,6 @@ def test_internal_smtp_config_loading_and_partial_config_guard(
     full_partial = EmailConfig(
         enabled=True,
         test_mode=False,
-        gmail_smtp_server="smtp.gmail.com",
-        gmail_smtp_port=587,
-        gmail_email_user="g@example.com",
-        gmail_email_pass="gpass",
         internal_smtp_server="mail.bookswagon.in",
         internal_smtp_port=587,
         internal_email_user="pradeep.jaiswal@bookswagon.in",
@@ -1249,10 +1237,6 @@ def test_internal_smtp_only_auth_failure_and_no_gmail_connection(
     cfg = EmailConfig(
         enabled=True,
         test_mode=False,
-        gmail_smtp_server="smtp.gmail.com",
-        gmail_smtp_port=587,
-        gmail_email_user="other@gmail.com",
-        gmail_email_pass="gpass",
         internal_smtp_server="mail.bookswagon.in",
         internal_smtp_port=587,
         internal_email_user="pradeep.jaiswal@bookswagon.in",
@@ -1285,7 +1269,6 @@ def test_internal_smtp_only_auth_failure_and_no_gmail_connection(
     test_cfg = EmailConfig(
         enabled=True,
         test_mode=True,
-        gmail_smtp_server="smtp.gmail.com",
         internal_smtp_server="mail.bookswagon.in",
         internal_email_user="pradeep.jaiswal@bookswagon.in",
         internal_email_pass="ipass",

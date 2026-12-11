@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from mysql.connector import Error as MySQLError
+
 from onix_automation.alerts import send_alert_webhook
 from onix_automation.config import OrchestratorConfig
 from onix_automation.db import DatabaseManager
@@ -281,24 +283,29 @@ def scan_and_register(
         ) -> bool:
             cur = conn.cursor()  # type: ignore[attr-defined]
             try:
-                cur.execute(
-                    "INSERT IGNORE INTO ftp_files "
-                    "(run_id, file_name, file_path, file_size, file_seq, "
-                    "remote_mtime, found_at, file_status, status, retries, "
-                    "max_retries, dedupe_key) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
-                    "'QUEUED', 'QUEUED', 0, %s, %s)",
-                    (
-                        run_id,
-                        _info.name,
-                        _info.remote_path,
-                        _info.size,
-                        _seq,
-                        _mtime,
-                        orch_cfg.max_retries,
-                        _dedupe,
-                    ),
-                )
+                try:
+                    cur.execute(
+                        "INSERT INTO ftp_files "
+                        "(run_id, file_name, file_path, file_size, file_seq, "
+                        "remote_mtime, found_at, file_status, status, retries, "
+                        "max_retries, dedupe_key) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
+                        "'QUEUED', 'QUEUED', 0, %s, %s)",
+                        (
+                            run_id,
+                            _info.name,
+                            _info.remote_path,
+                            _info.size,
+                            _seq,
+                            _mtime,
+                            orch_cfg.max_retries,
+                            _dedupe,
+                        ),
+                    )
+                except MySQLError as exc:
+                    if getattr(exc, "errno", None) == 1062:
+                        return False
+                    raise
                 if cur.rowcount != 1:
                     return False
 

@@ -17,6 +17,7 @@ from onix_automation.adapters.base import (
     ItemContext,
     ItemResult,
     TargetTableCount,
+    build_sanitized_child_env,
 )
 from onix_automation.errors import ConfigError
 
@@ -33,6 +34,11 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
             capture_output=True,
             check=False,
         )
+        # taskkill can fail transiently (or be unavailable in restricted runners).
+        # Ensure the adapter does not leave its caller blocked on communicate().
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
     else:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -123,11 +129,19 @@ def parse_cli_json_output(stdout: str, *, json_mode: str = "last_line") -> ItemR
     if error_message is not None and len(error_message) > 4000:
         error_message = error_message[:4000]
 
+    retryable = data.get("retryable", True)
+    if not isinstance(retryable, bool):
+        return ItemResult(
+            status="FAILED",
+            error_message="CLI JSON 'retryable' must be boolean",
+        )
+
     return ItemResult(
         status=status,
         counts=counts,
         records_processed=records_processed,
         error_message=error_message,
+        retryable=retryable,
     )
 
 
@@ -177,7 +191,7 @@ class CliAdapter(ComponentAdapter):
     # Process item.
     def process_item(self, ctx: ItemContext) -> ItemResult:
         cmd = [*self.base_cmd, str(ctx.item_path)]
-        env = dict(os.environ)
+        env = build_sanitized_child_env()
         env.update(
             {
                 "ONIX_COMPONENT_NAME": self.name,
@@ -190,6 +204,8 @@ class CliAdapter(ComponentAdapter):
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
             "env": env,
         }
         if os.name == "nt":
@@ -197,7 +213,13 @@ class CliAdapter(ComponentAdapter):
         else:
             popen_kwargs["start_new_session"] = True
 
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            return ItemResult(
+                status="FAILED",
+                error_message=f"Failed to launch {self.name} CLI: {exc}"[:4000],
+            )
         with self._lock:
             self._active_proc = proc
         try:
@@ -211,7 +233,7 @@ class CliAdapter(ComponentAdapter):
                     error_message=(f"{self.name} CLI timed out after {self.item_timeout_seconds}s"),
                 )
             if proc.returncode != 0:
-                err_tail = (stderr or stdout or "").strip()[:500]
+                err_tail = (stderr or stdout or "").strip()[-500:]
                 logger.warning(
                     "%s CLI exited with code %s: %s", self.name, proc.returncode, err_tail
                 )
@@ -220,6 +242,10 @@ class CliAdapter(ComponentAdapter):
                     error_message=f"CLI exited with code {proc.returncode}: {err_tail}"[:4000],
                 )
             return parse_cli_json_output(stdout, json_mode=self.json_mode)
+        except Exception:
+            _kill_process_group(proc)
+            raise
         finally:
+            _kill_process_group(proc)
             with self._lock:
                 self._active_proc = None

@@ -140,7 +140,7 @@ SELECT
     fh.records,
     fh.message
 FROM file_history fh
-JOIN scan_runs sr ON sr.run_id = fh.run_id
+LEFT JOIN scan_runs sr ON sr.run_id = fh.run_id
 JOIN ftp_files ff ON ff.file_id = fh.file_id
 WHERE fh.kind = 'STEP'
 ORDER BY fh.history_id DESC;

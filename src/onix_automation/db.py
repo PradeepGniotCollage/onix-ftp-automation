@@ -12,12 +12,12 @@ from contextlib import contextmanager
 from typing import Any, TypeVar
 
 import mysql.connector
+from mysql.connector import ClientFlag, pooling
 from mysql.connector import Error as MySQLError
-from mysql.connector import pooling
 from mysql.connector.errors import PoolError
 
 from onix_automation.config import DbConfig
-from onix_automation.errors import DatabaseError
+from onix_automation.errors import DatabaseError, PermanentDatabaseError
 
 logger = logging.getLogger(__name__)
 
@@ -41,13 +41,15 @@ def _conn_kwargs(cfg: DbConfig) -> dict[str, Any]:
         "autocommit": False,
         "connection_timeout": cfg.connect_timeout,
         "time_zone": "+00:00",
+        "client_flags": [ClientFlag.FOUND_ROWS],
     }
 
 
 # Create a standalone MySQL connection (not pooled) with UTC session timezone.
 def create_direct_connection(cfg: DbConfig) -> mysql.connector.MySQLConnection:
     """Create a standalone MySQL connection (not pooled) with UTC session timezone."""
-    conn = mysql.connector.connect(**_conn_kwargs(cfg))
+    kwargs = _conn_kwargs(cfg)
+    conn = mysql.connector.connect(**kwargs)
     try:
         cur = conn.cursor()
         try:
@@ -142,20 +144,24 @@ class DatabaseManager:
                 if (
                     isinstance(exc, PoolError)
                     or errno in (RETRYABLE_LOCK_ERRNOS | DISCONNECT_ERRNOS)
-                ) and attempt < attempts:
-                    delay = base * (2 ** (attempt - 1)) + random.uniform(0.0, base * 0.5)
-                    logger.warning(
-                        "%s failed with retryable MySQL errno=%s (attempt %d/%d); "
-                        "retrying in %.2fs",
-                        operation_name,
-                        errno,
-                        attempt,
-                        attempts,
-                        delay,
-                    )
-                    time.sleep(delay)
-                    continue
+                ):
+                    if attempt < attempts:
+                        delay = base * (2 ** (attempt - 1)) + random.uniform(0.0, base * 0.5)
+                        logger.warning(
+                            "%s failed with retryable MySQL errno=%s (attempt %d/%d); "
+                            "retrying in %.2fs",
+                            operation_name,
+                            errno,
+                            attempt,
+                            attempts,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise DatabaseError(f"{operation_name} failed: {exc}") from exc
 
-                raise DatabaseError(f"{operation_name} failed: {exc}") from exc
+                raise PermanentDatabaseError(
+                    f"{operation_name} failed (errno={errno}): {exc}"
+                ) from exc
 
         raise DatabaseError(f"{operation_name} exhausted {attempts} retry attempts")

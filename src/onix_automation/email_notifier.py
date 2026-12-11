@@ -208,7 +208,7 @@ def send_alert_email(
     *,
     captured_sink: list[dict[str, Any]] | None = None,
 ) -> EmailDeliveryResult:
-    """Send email using Gmail SMTP with Internal SMTP fallback (adapted from mail.py)."""
+    """Send email using Bookswagon Internal SMTP (mail.bookswagon.in:587)."""
     if not email_cfg.enabled:
         logger.info("Email notifications disabled (EMAIL_ENABLED=false); skipping %r", subject)
         return EmailDeliveryResult(sent=False, status="SKIPPED", error="EMAIL_ENABLED=false")

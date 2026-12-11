@@ -191,10 +191,6 @@ def _build_soak_config(
         email=EmailConfig(
             False,
             True,
-            "smtp.gmail.com",
-            587,
-            "",
-            "",
             "mail.bookswagon.in",
             587,
             "pradeep.jaiswal@bookswagon.in",

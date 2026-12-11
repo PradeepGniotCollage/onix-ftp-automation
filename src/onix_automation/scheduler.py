@@ -16,7 +16,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from onix_automation.config import AppConfig
-from onix_automation.db import DatabaseManager
+from onix_automation.db import DatabaseManager, create_direct_connection
 from onix_automation.email_notifier import (
     EmailDeliveryResult,
     EmailMessagePayload,
@@ -210,6 +210,7 @@ class ScheduledFtpScanner:
         self._executed_slots: set[tuple[date, str]] = set()
         self._failed_slot_cooldowns: dict[tuple[date, str], float] = {}
         self._notif_retry_counts: dict[int, int] = {}
+        self._notif_next_retry_at: dict[int, float] = {}
         self._pending_notif_payloads: dict[int, EmailMessagePayload] = {}
 
     def current_local_time(self) -> datetime:
@@ -319,16 +320,23 @@ class ScheduledFtpScanner:
             return 0
 
         retried = 0
+        now_mono = time.monotonic()
         for run_id, slot_date_str, slot_time, notif_type, fingerprint, err_msg in pending:
             persisted_attempts = 0
-            if err_msg.startswith("notif_retries="):
-                try:
-                    persisted_attempts = int(err_msg.split("=", 1)[1].split(";", 1)[0])
-                except ValueError:
-                    persisted_attempts = 0
+            for line in err_msg.splitlines():
+                if line.startswith("notif_retries="):
+                    try:
+                        persisted_attempts = int(line.split("=", 1)[1].split(";", 1)[0])
+                    except ValueError:
+                        persisted_attempts = 0
             attempts = max(self._notif_retry_counts.get(run_id, 0), persisted_attempts)
             self._notif_retry_counts[run_id] = attempts
             if attempts >= max_retries:
+                self._pending_notif_payloads.pop(run_id, None)
+                self._notif_next_retry_at.pop(run_id, None)
+                continue
+            next_due = self._notif_next_retry_at.get(run_id)
+            if next_due is not None and now_mono < next_due:
                 continue
 
             slot_date_obj = date.fromisoformat(slot_date_str)
@@ -367,9 +375,17 @@ class ScheduledFtpScanner:
                 notification_type=payload.notification_type,
                 notification_fingerprint=payload.fingerprint,
                 notif_retries=new_attempts,
+                existing_error_msg=err_msg,
             )
-            if email_res.status in {"SENT", "TEST_CAPTURED"}:
+            if (
+                email_res.status in {"SENT", "TEST_CAPTURED", "SKIPPED"}
+                or new_attempts >= max_retries
+            ):
                 self._pending_notif_payloads.pop(run_id, None)
+                self._notif_next_retry_at.pop(run_id, None)
+            else:
+                backoff_sec = min(300, 30 * (2 ** (new_attempts - 1)))
+                self._notif_next_retry_at[run_id] = time.monotonic() + backoff_sec
             retried += 1
         return retried
 
@@ -491,11 +507,19 @@ class ScheduledFtpScanner:
         notification_type: str,
         notification_fingerprint: str,
         notif_retries: int | None = None,
+        existing_error_msg: str | None = None,
     ) -> None:
         def _op(conn: Any) -> None:
             cur = conn.cursor()
             try:
                 if notif_retries is not None and notification_status == "FAILED":
+                    base_lines = [
+                        ln
+                        for ln in (existing_error_msg or "").splitlines()
+                        if ln and not ln.startswith("notif_retries=")
+                    ]
+                    base_lines.append(f"notif_retries={notif_retries}")
+                    merged_err = "\n".join(base_lines)[:4000]
                     cur.execute(
                         "UPDATE scan_runs "
                         "SET notif_status = %s, notif_type = %s, "
@@ -508,7 +532,7 @@ class ScheduledFtpScanner:
                             notification_type,
                             notification_status,
                             notification_fingerprint,
-                            f"notif_retries={notif_retries}",
+                            merged_err,
                             run_id,
                         ),
                     )
@@ -563,9 +587,19 @@ class ScheduledFtpScanner:
             db_lock_name = f"onix_scan_{slot_date.isoformat()}_{slot_time}"
             with contextlib.ExitStack() as stack:
                 db_lock_conn = None
-                if hasattr(self.db, "connection"):
+                if isinstance(self.db, DatabaseManager) or hasattr(self.db, "connection"):
                     try:
-                        db_lock_conn = stack.enter_context(self.db.connection())
+                        if isinstance(self.db, DatabaseManager):
+                            direct_conn = create_direct_connection(self.app_cfg.db)
+
+                            def _close_direct_conn(c: Any = direct_conn) -> None:
+                                with contextlib.suppress(Exception):
+                                    c.close()
+
+                            stack.callback(_close_direct_conn)
+                            db_lock_conn = direct_conn
+                        else:
+                            db_lock_conn = stack.enter_context(self.db.connection())
                         cur = db_lock_conn.cursor()
                         cur.execute("SELECT GET_LOCK(%s, 0)", (db_lock_name,))
                         got = cur.fetchone()

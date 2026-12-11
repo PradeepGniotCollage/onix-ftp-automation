@@ -13,10 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from mysql.connector import Error as MySQLError
-
-from onix_automation.alerts import send_alert_webhook
-from onix_automation.config import DbConfig, OrchestratorConfig
+from onix_automation.alerts import send_alert_webhook, send_event_alert_email
+from onix_automation.config import DbConfig, EmailConfig, OrchestratorConfig
 from onix_automation.db import DatabaseManager, create_direct_connection
 from onix_automation.errors import LockLostError
 from onix_automation.events import record_event
@@ -195,11 +193,13 @@ class LockManager:
         orch_cfg: OrchestratorConfig,
         worker_id: str | None = None,
         alert_webhook_url: str | None = None,
+        email_cfg: EmailConfig | None = None,
     ) -> None:
         self.db = db
         self.orch_cfg = orch_cfg
         self.worker_id = worker_id or make_worker_id()
         self.alert_webhook_url = alert_webhook_url
+        self.email_cfg = email_cfg
 
     # Acquire ONIX_GLOBAL_LOCK (or take over stale lock) and pick next file in one tx.
     def acquire_and_pick(self, *, run_id: int) -> LockAcquisition | None:
@@ -332,9 +332,25 @@ class LockManager:
                 error_summary=f"worker lost during run_id={run_id}; status={rec_status}",
                 dedupe_key=f"WORKER_LOST:{rec_fid}:{run_id}",
             )
+            send_event_alert_email(
+                self.email_cfg,
+                event_type="WORKER_LOST",
+                file_id=rec_fid,
+                file_name=rec_name,
+                error_summary=f"worker lost during run_id={run_id}; status={rec_status}",
+                dedupe_key=f"WORKER_LOST:{rec_fid}:{run_id}",
+            )
             if rec_status == "HOLD":
                 send_alert_webhook(
                     self.alert_webhook_url,
+                    event_type="MOVED_TO_HOLD",
+                    file_id=rec_fid,
+                    file_name=rec_name,
+                    error_summary="worker lost and retries exhausted",
+                    dedupe_key=f"MOVED_TO_HOLD:{rec_fid}",
+                )
+                send_event_alert_email(
+                    self.email_cfg,
                     event_type="MOVED_TO_HOLD",
                     file_id=rec_fid,
                     file_name=rec_name,
@@ -478,7 +494,7 @@ class HeartbeatThread:
                         first_fail_at = None
                     finally:
                         cur.close()
-                except (MySQLError, OSError) as exc:
+                except Exception as exc:
                     now = time.monotonic()
                     if first_fail_at is None:
                         first_fail_at = now
@@ -499,6 +515,8 @@ class HeartbeatThread:
                         )
                         return
         finally:
+            if not self._stop_event.is_set() and not self.lock_lost.is_set():
+                self._trigger_self_fence("Heartbeat loop exited unexpectedly")
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()

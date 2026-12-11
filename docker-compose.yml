@@ -30,7 +30,7 @@ services:
     container_name: onix-dummy-ftp
     restart: unless-stopped
     env_file:
-      - .env
+      - ${APP_ENV_FILE:-.env.app}
     environment:
       DUMMY_FTP_HOST: 0.0.0.0
       DUMMY_FTP_PORT: ${DUMMY_FTP_PORT:-2121}
@@ -55,7 +55,7 @@ services:
       mysql:
         condition: service_healthy
     env_file:
-      - .env
+      - ${APP_ENV_FILE:-.env.app}
     environment:
       PYTHONPATH: /app/src
     volumes:
@@ -66,7 +66,7 @@ services:
       timeout: 10s
       start_period: 15s
       retries: 3
-    command: ["python", "-m", "onix_automation.main", "daemon", "--interval", "300"]
+    command: ["python", "-m", "onix_automation.main", "daemon"]
 
 volumes:
   # Persistent MySQL 8 data directory (back up daily via mysqldump --single-transaction)

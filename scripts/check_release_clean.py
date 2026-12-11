@@ -30,7 +30,7 @@ def _is_forbidden_path(entry_name: str) -> str | None:
     if overlap:
         return f"forbidden path component {sorted(overlap)}"
     base = p.name
-    if base.startswith(".env") and base != ".env.example":
+    if base.startswith(".env") and base not in {".env.example", ".env.app.example"}:
         return f"forbidden env file {base!r}"
     if entry_name.endswith((".log", ".part", ".pyc", ".pyo")):
         return f"forbidden generated/runtime artifact {entry_name!r}"
@@ -84,7 +84,7 @@ def build_release_archive(repo_root: Path, output_zip: Path) -> Path:
     with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for line in res.stdout.splitlines():
             rel = line.strip()
-            if not rel:
+            if not rel or _is_forbidden_path(rel) is not None:
                 continue
             src = repo_root / rel
             if src.is_symlink() or not src.is_file():

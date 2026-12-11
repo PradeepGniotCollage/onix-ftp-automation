@@ -148,10 +148,28 @@ def parse_list_line(
         date_str = m_dos.group("date")
         time_str = m_dos.group("time").upper()
         fmt = "%m-%d-%Y %I:%M%p" if len(date_str.split("-")[-1]) == 4 else "%m-%d-%y %I:%M%p"
-        local_dt = datetime.strptime(f"{date_str} {time_str}", fmt).replace(tzinfo=tz)
+        try:
+            local_dt = datetime.strptime(f"{date_str} {time_str}", fmt).replace(tzinfo=tz)
+        except ValueError:
+            return name, size, None
         return name, size, local_dt.astimezone(UTC).replace(microsecond=0)
 
     return None
+
+
+class _SessionReuseFTP_TLS(ftplib.FTP_TLS):
+    """FTP_TLS subclass that reuses the control connection's TLS session on data sockets."""
+
+    def ntransfercmd(self, cmd: str, rest: int | None = None) -> tuple[Any, int | None]:
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            session = getattr(self.sock, "session", None)
+            conn = self.context.wrap_socket(
+                conn,
+                server_hostname=self.host,
+                session=session,
+            )
+        return conn, size
 
 
 class FtpClient:
@@ -184,7 +202,7 @@ class FtpClient:
                     ctx = ssl.create_default_context()
                     ctx.check_hostname = False
                     ctx.verify_mode = ssl.CERT_NONE
-                ftp = ftplib.FTP_TLS(context=ctx)
+                ftp = _SessionReuseFTP_TLS(context=ctx)
             else:
                 ftp = ftplib.FTP()
 
@@ -286,7 +304,12 @@ class FtpClient:
                     f"MLSD entry {name!r} has invalid 'size' fact: {raw_size!r}"
                 ) from exc
             modify = facts.get("modify")
-            mtime = parse_mlsd_modify(modify) if modify else None
+            try:
+                mtime = parse_mlsd_modify(modify) if modify else None
+            except ValueError as exc:
+                raise RetryableError(
+                    f"MLSD entry {name!r} has invalid 'modify' fact: {modify!r}"
+                ) from exc
             results.append(
                 RemoteFileInfo(
                     name=name,
@@ -339,7 +362,10 @@ class FtpClient:
                 failed_entries.append(f"{name}: SIZE returned None")
                 continue
             resp = ftp.voidcmd(f"MDTM {name}")
-            mtime = parse_mdtm_response(resp)
+            try:
+                mtime = parse_mdtm_response(resp)
+            except ValueError as exc:
+                raise RetryableError(f"Invalid MDTM timestamp for {name!r}: {resp!r}") from exc
             results.append(
                 RemoteFileInfo(
                     name=name,
@@ -423,9 +449,22 @@ class FtpClient:
                     facts[k.strip().lower()] = v.strip()
             if facts.get("type") != "file":
                 return None
-            size = int(facts["size"])
+            raw_size = facts.get("size")
+            if raw_size is None:
+                raise RetryableError(f"MLST entry {remote_path!r} is missing 'size' fact")
+            try:
+                size = int(raw_size)
+            except ValueError as exc:
+                raise RetryableError(
+                    f"MLST entry {remote_path!r} has invalid 'size' fact: {raw_size!r}"
+                ) from exc
             modify = facts.get("modify")
-            mtime = parse_mlsd_modify(modify) if modify else None
+            try:
+                mtime = parse_mlsd_modify(modify) if modify else None
+            except ValueError as exc:
+                raise RetryableError(
+                    f"MLST entry {remote_path!r} has invalid 'modify' fact: {modify!r}"
+                ) from exc
             return RemoteFileInfo(
                 name=posixpath.basename(remote_path),
                 remote_path=remote_path,
@@ -449,14 +488,23 @@ class FtpClient:
             except ftplib.error_perm as exc:
                 if mode == "mlsd":
                     # Some servers support MLSD but not MLST; preserve mlsd mode behavior
-                    ftp.cwd(remote_dir)
-                    for entry in self._list_via_mlsd(ftp, remote_dir):
-                        if entry.name == target_name:
-                            return entry
+                    try:
+                        ftp.cwd(remote_dir)
+                        for entry in self._list_via_mlsd(ftp, remote_dir):
+                            if entry.name == target_name:
+                                return entry
+                    except (*ftplib.all_errors, OSError, ssl.SSLError) as mlsd_exc:
+                        raise RetryableError(
+                            f"FTP stat_file MLSD failed for {remote_path!r}: {mlsd_exc}"
+                        ) from mlsd_exc
                     return None
                 logger.debug(
                     "MLST unavailable for %s (%s); falling back to SIZE+MDTM", remote_path, exc
                 )
+            except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
+                raise RetryableError(
+                    f"FTP stat_file MLST failed for {remote_path!r}: {exc}"
+                ) from exc
 
         if mode in {"auto", "mdtm"}:
             try:
@@ -465,7 +513,21 @@ class FtpClient:
                 if size is None:
                     return None
                 resp = ftp.voidcmd(f"MDTM {remote_path}")
-                mtime = parse_mdtm_response(resp)
+            except ftplib.error_perm as exc:
+                if mode == "mdtm":
+                    return None
+                logger.debug("SIZE+MDTM failed for %s (%s); falling back to LIST", remote_path, exc)
+            except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
+                raise RetryableError(
+                    f"FTP stat_file SIZE+MDTM failed for {remote_path!r}: {exc}"
+                ) from exc
+            else:
+                try:
+                    mtime = parse_mdtm_response(resp)
+                except ValueError as exc:
+                    raise RetryableError(
+                        f"Invalid MDTM timestamp for {remote_path!r}: {resp!r}"
+                    ) from exc
                 return RemoteFileInfo(
                     name=target_name,
                     remote_path=remote_path,
@@ -473,10 +535,6 @@ class FtpClient:
                     modified_at=mtime,
                     time_source="mdtm",
                 )
-            except ftplib.error_perm as exc:
-                if mode == "mdtm":
-                    return None
-                logger.debug("SIZE+MDTM failed for %s (%s); falling back to LIST", remote_path, exc)
 
         for entry in self.list_files(remote_dir):
             if entry.name == target_name:

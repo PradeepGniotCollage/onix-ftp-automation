@@ -15,6 +15,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+from onix_automation.adapters.base import load_adapter
 from onix_automation.cleanup import run_cleanup
 from onix_automation.config import AppConfig, DbConfig, load_env
 from onix_automation.db import DatabaseManager
@@ -47,6 +48,8 @@ class _JsonFormatter(logging.Formatter):
             "process_id": getattr(record, "process_id", None),
             "message": record.getMessage(),
         }
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload)
 
 
@@ -102,6 +105,21 @@ def requeue_hold_file(
         cur = conn.cursor()
         try:
             cur.execute(
+                "SELECT status FROM ftp_files WHERE file_id = %s FOR UPDATE",
+                (file_id,),
+            )
+            row = cur.fetchone()
+            if row is None or str(row[0]) != "HOLD":
+                return False
+
+            if from_download:
+                for p in app_cfg.storage.download_dir.glob(f"{file_id}_*"):
+                    p.unlink(missing_ok=True)
+                ext_dir = app_cfg.storage.extracted_dir / str(file_id)
+                if ext_dir.exists():
+                    shutil.rmtree(ext_dir, ignore_errors=True)
+
+            cur.execute(
                 "UPDATE ftp_files "
                 "SET status = 'QUEUED', retries = 0, "
                 "retry_at = NULL, error_msg = NULL, "
@@ -130,14 +148,7 @@ def requeue_hold_file(
         finally:
             cur.close()
 
-    updated = db.run_with_retry(_op, operation_name="requeue_hold_file")
-    if updated and from_download:
-        for p in app_cfg.storage.download_dir.glob(f"{file_id}_*"):
-            p.unlink(missing_ok=True)
-        ext_dir = app_cfg.storage.extracted_dir / str(file_id)
-        if ext_dir.exists():
-            shutil.rmtree(ext_dir, ignore_errors=True)
-    return updated
+    return db.run_with_retry(_op, operation_name="requeue_hold_file")
 
 
 # Skip a HOLD file permanently ONLY if process_status='HOLD'.HOLD file ko permanently skip karna
@@ -645,6 +656,32 @@ def main(argv: list[str] | None = None) -> int:
 
     configure_logging(app_cfg.storage.log_dir, app_cfg.ops.log_level, app_cfg.ops.log_format)
 
+    if args.command in {"run-once", "daemon", "download-worker"}:
+        try:
+            for comp_name, adapter_path, item_types in (
+                (
+                    "CODE_UPDATER",
+                    app_cfg.components.code_updater_adapter,
+                    app_cfg.components.code_updater_item_types,
+                ),
+                (
+                    "ONIX_ENGINE",
+                    app_cfg.components.onix_engine_adapter,
+                    app_cfg.components.onix_engine_item_types,
+                ),
+            ):
+                if isinstance(adapter_path, str):
+                    load_adapter(
+                        adapter_path,
+                        name=comp_name,
+                        accepted_item_types=set(item_types),
+                        item_timeout_seconds=app_cfg.components.item_timeout_seconds,
+                        business_db_cfg=app_cfg.business_db,
+                    )
+        except ConfigError as exc:
+            logger.error("Adapter configuration error: %s", exc)
+            return 2
+
     try:
         db = DatabaseManager(app_cfg.db)
     except Exception as exc:
@@ -804,6 +841,8 @@ def main(argv: list[str] | None = None) -> int:
                     worker.shutdown_event.wait(backoff)
                     backoff = min(backoff * 2, 300)
         finally:
+            if worker.shutdown_event.is_set():
+                worker.request_shutdown()
             sched_thread.join(timeout=5.0)
         return 0
 

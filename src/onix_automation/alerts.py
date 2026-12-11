@@ -9,6 +9,10 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from onix_automation.config import EmailConfig
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +91,74 @@ def send_alert_webhook(
     except Exception as exc:
         logger.warning(
             "Alert webhook delivery failed for %s file_id=%s (%s)",
+            event_type,
+            file_id,
+            type(exc).__name__,
+        )
+        return False
+
+
+def send_event_alert_email(
+    email_cfg: EmailConfig | None,
+    *,
+    event_type: str,
+    file_id: int,
+    file_name: str,
+    error_summary: str,
+    dedupe_key: str | None = None,
+    dedupe_ttl_seconds: float = 300.0,
+    captured_sink: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Send an email alert for MOVED_TO_HOLD or WORKER_LOST with dedupe suppression."""
+    if event_type not in {"MOVED_TO_HOLD", "WORKER_LOST"}:
+        return False
+    if email_cfg is None or not email_cfg.enabled:
+        logger.warning(
+            "Email alert skipped for %s file_id=%s: email notifications disabled or unconfigured",
+            event_type,
+            file_id,
+        )
+        return False
+
+    key_id = dedupe_key or f"{event_type}:{file_id}"
+    if dedupe_ttl_seconds > 0:
+        now_mono = time.monotonic()
+        cache_key = ("EMAIL", event_type, key_id)
+        with _ALERT_DEDUPE_LOCK:
+            last_sent = _ALERT_DEDUPE_CACHE.get(cache_key)
+            if last_sent is not None and (now_mono - last_sent) < dedupe_ttl_seconds:
+                return False
+            if len(_ALERT_DEDUPE_CACHE) >= 1024:
+                cutoff = now_mono - dedupe_ttl_seconds
+                for k in [k for k, ts in _ALERT_DEDUPE_CACHE.items() if ts < cutoff]:
+                    _ALERT_DEDUPE_CACHE.pop(k, None)
+            _ALERT_DEDUPE_CACHE[cache_key] = now_mono
+
+    subject = f"[ONIX Automation] {event_type}: {file_name} (file_id={file_id})"
+    body = (
+        f"Event: {event_type}\n"
+        f"File ID: {file_id}\n"
+        f"File Name: {file_name}\n"
+        f"Timestamp (UTC): {datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
+        f"Details: {(error_summary or '')[:1000]}\n"
+    )
+    try:
+        from onix_automation.email_notifier import send_alert_email
+
+        res = send_alert_email(subject, body, email_cfg, captured_sink=captured_sink)
+        if res.status in {"SENT", "TEST_CAPTURED"}:
+            return True
+        logger.warning(
+            "Email alert for %s file_id=%s did not send (status=%s, error=%s)",
+            event_type,
+            file_id,
+            res.status,
+            res.error,
+        )
+        return False
+    except Exception as exc:
+        logger.warning(
+            "Email alert delivery failed for %s file_id=%s (%s)",
             event_type,
             file_id,
             type(exc).__name__,

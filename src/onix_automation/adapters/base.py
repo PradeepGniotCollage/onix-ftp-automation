@@ -5,10 +5,50 @@ from __future__ import annotations
 import hashlib
 import importlib
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import os
+
+_ALLOWED_CHILD_ENV_EXACT = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "PYTHONHASHSEED",
+        "VIRTUAL_ENV",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+    }
+)
+
+
+def build_sanitized_child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return an explicit allow-listed environment for child parser processes."""
+    source = os.environ if environ is None else environ
+    return {
+        k: v
+        for k, v in source.items()
+        if k.upper() in _ALLOWED_CHILD_ENV_EXACT or k.startswith("BUSINESS_DB_")
+    }
 
 from onix_automation.errors import ConfigError
 
@@ -31,11 +71,14 @@ class ItemResult:
     counts: list[TargetTableCount] | None = None
     records_processed: int | None = None
     error_message: str | None = None
+    retryable: bool = True
 
     # Validate field values right after dataclass creation.
     def __post_init__(self) -> None:
         if self.status not in {"SUCCESS", "FAILED", "PARTIAL"}:
             raise ValueError(f"Invalid ItemResult status: {self.status!r}")
+        if not isinstance(self.retryable, bool):
+            raise ValueError(f"Invalid ItemResult retryable: {self.retryable!r}")
 
 
 @dataclass(frozen=True)

@@ -18,7 +18,7 @@ from typing import Any
 
 from mysql.connector import Error as MySQLError
 
-from onix_automation.alerts import send_alert_webhook
+from onix_automation.alerts import send_alert_webhook, send_event_alert_email
 from onix_automation.config import AppConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.errors import LockLostError, NonRetryableError, RetryableError
@@ -616,6 +616,7 @@ class Worker:
             db,
             app_cfg.orch,
             alert_webhook_url=app_cfg.ops.alert_webhook_url,
+            email_cfg=app_cfg.email,
         )
         self.shutdown_event = threading.Event()
         self._active_ctx: StepContext | None = None
@@ -698,17 +699,31 @@ class Worker:
         current_attempt_id: int | None = None
 
         try:
-            # Query prior SUCCESS steps for resume check
+            # Query prior SUCCESS steps for resume check:
+            # a step is done only if its latest non-SKIPPED attempt is SUCCESS
+            # and is not older than the latest successful DOWNLOAD.
             def _load_succeeded(conn: Any) -> set[str]:
                 cur = conn.cursor()
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "SELECT DISTINCT name FROM file_history "
-                        "WHERE file_id = %s AND kind = 'STEP' AND status = 'SUCCESS'",
+                        "SELECT name, status, history_id FROM file_history "
+                        "WHERE file_id = %s AND kind = 'STEP' AND status <> 'SKIPPED' "
+                        "ORDER BY history_id ASC",
                         (ctx.file_id,),
                     )
-                    return {str(r[0]) for r in cur.fetchall()}
+                    latest: dict[str, tuple[str, int]] = {}
+                    for step_n, st, hid in cur.fetchall():
+                        latest[str(step_n)] = (str(st), int(hid))
+                    dl_info = latest.get("DOWNLOAD")
+                    if dl_info is None or dl_info[0] != "SUCCESS":
+                        return set()
+                    min_hid = dl_info[1]
+                    return {
+                        step_n
+                        for step_n, (st, hid) in latest.items()
+                        if st == "SUCCESS" and hid >= min_hid
+                    }
                 finally:
                     cur.close()
 
@@ -947,6 +962,9 @@ class Worker:
             self.db.run_with_retry(_skip, operation_name="mark_skipped")
             finalized = True
             outcome = "SKIPPED"
+            ext_dir = self.app_cfg.storage.extracted_dir / str(ctx.file_id)
+            if ext_dir.exists():
+                shutil.rmtree(ext_dir, ignore_errors=True)
 
         except InterruptedBySignalError:
 
@@ -1031,6 +1049,14 @@ class Worker:
                 file_name=ctx.remote_file_name,
                 error_summary=err_text,
             )
+            send_event_alert_email(
+                self.app_cfg.email,
+                event_type="MOVED_TO_HOLD",
+                file_id=ctx.file_id,
+                file_name=ctx.remote_file_name,
+                error_summary=err_text,
+                dedupe_key=f"MOVED_TO_HOLD:{ctx.file_id}",
+            )
             outcome = "HOLD"
 
         except Exception as retry_exc:
@@ -1069,6 +1095,14 @@ class Worker:
                     file_name=ctx.remote_file_name,
                     error_summary=err_text,
                 )
+                send_event_alert_email(
+                    self.app_cfg.email,
+                    event_type="MOVED_TO_HOLD",
+                    file_id=ctx.file_id,
+                    file_name=ctx.remote_file_name,
+                    error_summary=err_text,
+                    dedupe_key=f"MOVED_TO_HOLD:{ctx.file_id}",
+                )
 
         finally:
             hb.stop(timeout=5.0)
@@ -1104,8 +1138,14 @@ class Worker:
                         finally:
                             cur.close()
                         conn.commit()
-                except Exception:
-                    pass
+                except Exception as fin_exc:
+                    logger.warning(
+                        "Defensive finalization failed for file_id=%s process_id=%s: %s",
+                        ctx.file_id,
+                        ctx.process_id,
+                        fin_exc,
+                        exc_info=True,
+                    )
 
         return outcome
 
@@ -1345,9 +1385,14 @@ class Worker:
         return False
 
     # Archive local ZIP collision-safely and verify destination exists.
-    def _archive_local_zip(self, ctx: StepContext) -> Path | None:
+    def _archive_local_zip(self, ctx: StepContext, *, verify_fencing: bool = True) -> Path | None:
         if ctx.local_zip_path is None:
             return None
+        if verify_fencing:
+            self.db.run_with_retry(
+                lambda conn: ctx.lock_manager.assert_fenced(conn, ctx.fencing_token),
+                operation_name="assert_fenced_before_archive",
+            )
         archive_dir = self.app_cfg.storage.archive_dir
         archive_dir.mkdir(parents=True, exist_ok=True)
         src = ctx.local_zip_path
@@ -1375,7 +1420,7 @@ class Worker:
         errors: list[str] = []
         if not already_archived and ctx.local_zip_path is not None and ctx.local_zip_path.exists():
             try:
-                self._archive_local_zip(ctx)
+                self._archive_local_zip(ctx, verify_fencing=False)
             except Exception as exc:
                 errors.append(f"archive move failed: {exc}")
 
@@ -1443,6 +1488,7 @@ class Worker:
                     ftp_clock_offset_seconds=self.app_cfg.ftp.clock_offset_seconds,
                     ftp_scan_max_seconds=self.app_cfg.ftp.scan_max_seconds,
                     ftp_warn_file_count=self.app_cfg.ftp.warn_file_count,
+                    continue_on_registration_error=True,
                 )
 
                 _, interrupted = self.process_queued_files(
@@ -1475,8 +1521,8 @@ def install_signal_handlers(worker: Worker) -> None:
 
     # Handle OS shutdown signals (SIGTERM/SIGINT) gracefully.
     def _handle(signum: int, _frame: Any) -> None:
-        # Avoid logging inside signal handlers to prevent re-entrant I/O deadlocks.
-        worker.request_shutdown()
+        # Only set the shutdown event in the signal handler; never acquire locks or abort here.
+        worker.shutdown_event.set()
 
     signal.signal(signal.SIGINT, _handle)
     if hasattr(signal, "SIGTERM"):

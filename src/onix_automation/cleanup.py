@@ -11,6 +11,7 @@ from typing import Any
 
 from onix_automation.config import AppConfig
 from onix_automation.db import DatabaseManager
+from onix_automation.events import record_event
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +71,16 @@ def run_cleanup(
         if dry_run:
             report.deleted_paths.append(str(p))
             return
-        if p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
-        else:
-            p.unlink(missing_ok=True)
+        try:
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
+                p.unlink(missing_ok=True)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.warning("Cleanup failed to delete %s: %s", p, exc)
+            return
         if not p.exists():
             report.deleted_paths.append(str(p))
 
@@ -113,8 +120,11 @@ def run_cleanup(
             fid = _extract_file_id_prefix(entry.name)
             if fid is not None and fid in protected_ids:
                 continue
-            if entry.is_file() and entry.stat().st_mtime < archive_cutoff:
-                _remove_path(entry)
+            try:
+                if entry.is_file() and entry.stat().st_mtime < archive_cutoff:
+                    _remove_path(entry)
+            except FileNotFoundError:
+                continue
 
     # 4. Expired process log/report files
     log_dir = app_cfg.storage.log_dir
@@ -125,8 +135,11 @@ def run_cleanup(
             fid = _extract_file_id_prefix(entry.name)
             if fid is not None and fid in protected_ids:
                 continue
-            if entry.is_file() and entry.stat().st_mtime < archive_cutoff:
-                _remove_path(entry)
+            try:
+                if entry.is_file() and entry.stat().st_mtime < archive_cutoff:
+                    _remove_path(entry)
+            except FileNotFoundError:
+                continue
 
     # 5. Optional event pruning for COMPLETED files
     if app_cfg.ops.event_retention_days > 0:
@@ -157,4 +170,103 @@ def run_cleanup(
 
         report.events_pruned = db.run_with_retry(_prune_events, operation_name="cleanup_events")
 
+    if not dry_run:
+        recover_failed_local_housekeeping(app_cfg, db)
+
     return report
+
+
+def recover_failed_local_housekeeping(app_cfg: AppConfig, db: DatabaseManager) -> int:
+    """Retry local-only housekeeping (archive leftover ZIP / clean extracted dir) for HOUSEKEEPING_FAILED."""
+
+    def _load_failed(conn: Any) -> list[tuple[int, str]]:
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "SELECT ff.file_id, ff.file_name "
+                "FROM ftp_files ff "
+                "WHERE ff.status = 'COMPLETED' "
+                "AND EXISTS ("
+                "  SELECT 1 FROM file_history fh "
+                "  WHERE fh.file_id = ff.file_id AND fh.kind = 'EVENT' "
+                "  AND fh.name = 'HOUSEKEEPING_FAILED'"
+                ") "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM file_history fh2 "
+                "  WHERE fh2.file_id = ff.file_id AND fh2.kind = 'EVENT' "
+                "  AND fh2.name = 'HOUSEKEEPING_RECOVERED'"
+                ") "
+                "LIMIT 50"
+            )
+            return [(int(r[0]), str(r[1])) for r in cur.fetchall()]
+        finally:
+            cur.close()
+
+    try:
+        candidates = db.run_with_retry(_load_failed, operation_name="load_housekeeping_failed")
+    except Exception as exc:
+        logger.warning("Failed to query HOUSEKEEPING_FAILED candidates: %s", exc)
+        return 0
+
+    recovered = 0
+    for candidate in candidates:
+        # Keep cleanup defensive if a legacy/mock DB callback returns an unexpected
+        # row shape; one malformed candidate must not abort the whole cleanup pass.
+        if not isinstance(candidate, (tuple, list)) or len(candidate) < 2:
+            logger.warning("Ignoring malformed HOUSEKEEPING_FAILED candidate: %r", candidate)
+            continue
+        file_id, _file_name = candidate[0], candidate[1]
+        try:
+            file_id = int(file_id)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring HOUSEKEEPING_FAILED candidate with invalid file_id: %r", candidate)
+            continue
+        ok = True
+        if app_cfg.ops.clean_extracted_on_success:
+            ext_dir = app_cfg.storage.extracted_dir / str(file_id)
+            if ext_dir.exists():
+                try:
+                    shutil.rmtree(ext_dir)
+                except OSError as exc:
+                    logger.warning(
+                        "Local housekeeping recovery failed removing %s: %s", ext_dir, exc
+                    )
+                    ok = False
+
+        if app_cfg.storage.download_dir.exists():
+            for p in app_cfg.storage.download_dir.glob(f"{file_id}_*"):
+                if p.is_file():
+                    try:
+                        app_cfg.storage.archive_dir.mkdir(parents=True, exist_ok=True)
+                        dest = app_cfg.storage.archive_dir / p.name
+                        if not dest.exists():
+                            shutil.move(str(p), str(dest))
+                    except OSError as exc:
+                        logger.warning(
+                            "Local housekeeping recovery failed archiving %s: %s", p, exc
+                        )
+                        ok = False
+
+        if ok:
+
+            def _mark_recovered(conn: Any, _fid: int = file_id) -> None:
+                cur = conn.cursor()
+                try:
+                    record_event(
+                        cur,
+                        file_id=_fid,
+                        process_id=_fid,
+                        event_type="HOUSEKEEPING_RECOVERED",
+                        event_message="Local housekeeping recovered during cleanup",
+                    )
+                finally:
+                    cur.close()
+
+            try:
+                db.run_with_retry(_mark_recovered, operation_name="mark_housekeeping_recovered")
+                recovered += 1
+            except Exception as exc:
+                logger.warning(
+                    "Could not record HOUSEKEEPING_RECOVERED for file_id=%s: %s", file_id, exc
+                )
+    return recovered

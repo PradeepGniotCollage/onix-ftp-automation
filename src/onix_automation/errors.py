@@ -27,3 +27,7 @@ class MigrationError(OnixAutomationError):
 
 class DatabaseError(RetryableError):
     """Raised for transient MySQL connectivity or lock/deadlock errors."""
+
+
+class PermanentDatabaseError(NonRetryableError):
+    """Raised for permanent MySQL errors (constraints, data-too-long, schema errors)."""

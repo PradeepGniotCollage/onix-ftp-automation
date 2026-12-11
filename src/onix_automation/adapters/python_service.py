@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import multiprocessing
 import os
 import queue
+import signal
+import subprocess
 import threading
 import time
 from typing import Any
@@ -15,6 +18,7 @@ from onix_automation.adapters.base import (
     ItemContext,
     ItemResult,
     TargetTableCount,
+    build_sanitized_child_env,
 )
 from onix_automation.config import BusinessDbConfig
 from onix_automation.errors import ConfigError
@@ -41,12 +45,75 @@ def _make_business_db_conn_factory(bcfg: BusinessDbConfig) -> Any:
     return _factory
 
 
-# Coerce item result.
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _kill_process_tree(pid: int | None) -> None:
+    """Kill a process and all its descendants on Windows and POSIX."""
+    if pid is None or pid <= 0:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGTERM)
+        time.sleep(0.2)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+# Coerce and validate item result.
 def _coerce_item_result(raw: Any) -> ItemResult:
     if isinstance(raw, ItemResult):
-        return raw
+        if raw.status not in {"SUCCESS", "FAILED", "PARTIAL"}:
+            return ItemResult(status="FAILED", error_message=f"Invalid status: {raw.status!r}")
+        if raw.records_processed is not None and not _is_strict_int(raw.records_processed):
+            return ItemResult(
+                status="FAILED",
+                error_message="ItemResult 'records_processed' must be integer or null",
+            )
+        if not isinstance(raw.retryable, bool):
+            return ItemResult(status="FAILED", error_message="ItemResult 'retryable' must be bool")
+        if raw.counts is not None:
+            if not isinstance(raw.counts, list):
+                return ItemResult(status="FAILED", error_message="counts must be list or None")
+            for c in raw.counts:
+                if not isinstance(c, TargetTableCount) or not isinstance(c.target_table, str):
+                    return ItemResult(
+                        status="FAILED",
+                        error_message="ItemResult 'counts' entries must be TargetTableCount",
+                    )
+                for fn in ("inserted", "updated", "skipped"):
+                    v = getattr(c, fn)
+                    if v is not None and not _is_strict_int(v):
+                        return ItemResult(
+                            status="FAILED",
+                            error_message=f"ItemResult 'counts' field {fn!r} must be int or null",
+                        )
+        err_msg = raw.error_message
+        if err_msg is not None and not isinstance(err_msg, str):
+            err_msg = str(err_msg)
+        if err_msg is not None and len(err_msg) > 4000:
+            err_msg = err_msg[:4000]
+        return ItemResult(
+            status=raw.status,
+            counts=raw.counts,
+            records_processed=raw.records_processed,
+            error_message=err_msg,
+            retryable=raw.retryable,
+        )
     if isinstance(raw, dict):
-        status = str(raw.get("status", "FAILED")).upper()
+        raw_status = raw.get("status")
+        if not isinstance(raw_status, str):
+            return ItemResult(status="FAILED", error_message=f"Invalid status: {raw_status!r}")
+        status = raw_status.upper()
         if status not in {"SUCCESS", "FAILED", "PARTIAL"}:
             return ItemResult(status="FAILED", error_message=f"Invalid status: {status!r}")
         raw_counts = raw.get("counts")
@@ -54,22 +121,51 @@ def _coerce_item_result(raw: Any) -> ItemResult:
         if raw_counts is None:
             counts = None
         elif isinstance(raw_counts, list):
-            counts = [
-                TargetTableCount(
-                    target_table=str(c["target_table"]),
-                    inserted=c.get("inserted"),
-                    updated=c.get("updated"),
-                    skipped=c.get("skipped"),
+            counts = []
+            for c in raw_counts:
+                if not isinstance(c, dict) or not isinstance(c.get("target_table"), str):
+                    return ItemResult(
+                        status="FAILED",
+                        error_message="counts entries must be dicts with string 'target_table'",
+                    )
+                for fn in ("inserted", "updated", "skipped"):
+                    v = c.get(fn)
+                    if v is not None and not _is_strict_int(v):
+                        return ItemResult(
+                            status="FAILED",
+                            error_message=f"counts field {fn!r} must be integer or null",
+                        )
+                counts.append(
+                    TargetTableCount(
+                        target_table=c["target_table"],
+                        inserted=c.get("inserted"),
+                        updated=c.get("updated"),
+                        skipped=c.get("skipped"),
+                    )
                 )
-                for c in raw_counts
-            ]
         else:
             return ItemResult(status="FAILED", error_message="counts must be list or None")
+
+        records_processed = raw.get("records_processed")
+        if records_processed is not None and not _is_strict_int(records_processed):
+            return ItemResult(
+                status="FAILED",
+                error_message="records_processed must be integer or null",
+            )
+        retryable = raw.get("retryable", True)
+        if not isinstance(retryable, bool):
+            return ItemResult(status="FAILED", error_message="retryable must be boolean")
+        err_msg = raw.get("error_message")
+        if err_msg is not None and not isinstance(err_msg, str):
+            err_msg = str(err_msg)
+        if err_msg is not None and len(err_msg) > 4000:
+            err_msg = err_msg[:4000]
         return ItemResult(
             status=status,
             counts=counts,
-            records_processed=raw.get("records_processed"),
-            error_message=raw.get("error_message"),
+            records_processed=records_processed,
+            error_message=err_msg,
+            retryable=retryable,
         )
     return ItemResult(
         status="FAILED",
@@ -87,6 +183,12 @@ def _child_worker(
     business_db_cfg: BusinessDbConfig | None,
     result_queue: Any,
 ) -> None:
+    sanitized_env = build_sanitized_child_env()
+    os.environ.clear()
+    os.environ.update(sanitized_env)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.setpgrp()
     try:
         mod_name, func_name = target_path.rsplit(".", 1)
         mod = importlib.import_module(mod_name)
@@ -146,11 +248,8 @@ class PythonServiceAdapter(ComponentAdapter):
         with self._lock:
             proc = self._active_proc
         if proc is not None and proc.is_alive():
-            proc.terminate()
+            _kill_process_tree(proc.pid)
             proc.join(timeout=2)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=1)
 
     # Process item.
     def process_item(self, ctx: ItemContext) -> ItemResult:
@@ -167,7 +266,7 @@ class PythonServiceAdapter(ComponentAdapter):
                 self.business_db_cfg,
                 q,
             ),
-            daemon=True,
+            daemon=False,
         )
         with self._lock:
             self._active_proc = proc
@@ -194,11 +293,8 @@ class PythonServiceAdapter(ComponentAdapter):
                         break
 
             if result_item is None and proc.is_alive():
-                proc.terminate()
+                _kill_process_tree(proc.pid)
                 proc.join(timeout=2)
-                if proc.is_alive():
-                    proc.kill()
-                    proc.join(timeout=2)
                 return ItemResult(
                     status="FAILED",
                     error_message=(
@@ -211,15 +307,7 @@ class PythonServiceAdapter(ComponentAdapter):
             if result_item is not None:
                 kind, payload = result_item
                 if kind == "ok":
-                    res: ItemResult = payload
-                    if res.error_message and len(res.error_message) > 4000:
-                        return ItemResult(
-                            status=res.status,
-                            counts=res.counts,
-                            records_processed=res.records_processed,
-                            error_message=res.error_message[:4000],
-                        )
-                    return res
+                    return _coerce_item_result(payload)
                 return ItemResult(status="FAILED", error_message=str(payload)[:4000])
 
             return ItemResult(
@@ -227,6 +315,9 @@ class PythonServiceAdapter(ComponentAdapter):
                 error_message=f"{self.name} child exited with code {proc.exitcode} without result",
             )
         finally:
+            if proc.is_alive():
+                _kill_process_tree(proc.pid)
+                proc.join(timeout=2)
             with self._lock:
                 self._active_proc = None
             try:

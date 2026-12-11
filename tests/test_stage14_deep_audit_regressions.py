@@ -379,10 +379,6 @@ def test_scheduler_midnight_grace_and_get_lock_null_fail_closed(tmp_path: Path) 
     app_cfg.email = EmailConfig(
         False,
         True,
-        "smtp.gmail.com",
-        587,
-        "",
-        "",
         "mail.bookswagon.in",
         587,
         "",
