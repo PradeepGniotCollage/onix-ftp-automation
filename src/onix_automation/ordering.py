@@ -6,6 +6,7 @@ import logging
 import posixpath
 import re
 from datetime import UTC, datetime
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,38 @@ def _looks_like_yyyymmdd(digits: str) -> bool:
     month = int(digits[4:6])
     day = int(digits[6:8])
     return 1900 <= year <= 2199 and 1 <= month <= 12 and 1 <= day <= 31
+
+
+def _looks_like_year(digits: str) -> bool:
+    """Return True if a 4-digit token looks like a calendar year (1990..2100)."""
+    return len(digits) == 4 and 1990 <= int(digits) <= 2100
+
+
+def extract_filename_date(filename: str) -> int | None:
+    """Extract YYYYMMDD integer date from filename if present (YYYYMMDD or YYYY-MM-DD)."""
+    base = posixpath.basename(filename.strip())
+    if not base:
+        return None
+    m_sep = re.search(r"(?:^|[_-])(\d{4})[-_](\d{2})[-_](\d{2})(?:[_.-]|$)", base)
+    if m_sep:
+        cand = f"{m_sep.group(1)}{m_sep.group(2)}{m_sep.group(3)}"
+        if _looks_like_yyyymmdd(cand):
+            return int(cand)
+    for m_compact in re.finditer(r"(?:^|[_-])(\d{8})(?:[_.-]|$)", base):
+        cand = m_compact.group(1)
+        if _looks_like_yyyymmdd(cand):
+            return int(cand)
+    return None
+
+
+def extract_type_order_rank(filename: str) -> int:
+    """Order ADD (0) before UPD (1) before other extensions (2) within the same group."""
+    low = posixpath.basename(filename.strip()).lower()
+    if low.endswith((".add.zip", ".add")):
+        return 0
+    if low.endswith((".upd.zip", ".upd")):
+        return 1
+    return 2
 
 
 def extract_filename_sequence(filename: str) -> int | None:
@@ -75,6 +108,14 @@ def extract_filename_sequence(filename: str) -> int | None:
         )
         return None
 
+    if _looks_like_year(digits):
+        logger.warning(
+            "Ignoring 4-digit year-like token %r in filename %r; not a sequence",
+            digits,
+            filename,
+        )
+        return None
+
     # Reject ISBN-10, ISBN-13, or excessively long numeric IDs (> 9 digits).
     if len(digits) >= 10:
         logger.warning(
@@ -93,11 +134,10 @@ def file_ordering_key(
     remote_modified_at: datetime | None,
     discovered_at: datetime | None = None,
     file_id: int = 0,
-) -> tuple[int, int, datetime, int, str]:
-    """Return sort key: valid sequence first, then sequence ASC, mtime ASC, file_id ASC."""
-    seq = extract_filename_sequence(name)
-    missing_flag = 1 if seq is None else 0
-    seq_val = seq if seq is not None else 0
+    *,
+    key_mode: str = "date_seq",
+) -> tuple[Any, ...]:
+    """Return deterministic sort key supporting seq, date_seq (default), and mtime modes."""
     effective_dt = remote_modified_at or discovered_at
     if effective_dt is None:
         effective_utc = datetime.max.replace(tzinfo=UTC)
@@ -105,4 +145,19 @@ def file_ordering_key(
         effective_utc = effective_dt.replace(tzinfo=UTC)
     else:
         effective_utc = effective_dt.astimezone(UTC)
-    return (missing_flag, seq_val, effective_utc, file_id, name)
+    type_rank = extract_type_order_rank(name)
+
+    if key_mode == "mtime":
+        return (effective_utc, type_rank, file_id, name)
+
+    seq = extract_filename_sequence(name)
+    missing_seq = 1 if seq is None else 0
+    seq_val = seq if seq is not None else 0
+
+    if key_mode == "seq":
+        return (missing_seq, seq_val, type_rank, effective_utc, file_id, name)
+
+    fdate = extract_filename_date(name)
+    missing_date = 1 if fdate is None else 0
+    date_val = fdate if fdate is not None else 0
+    return (missing_date, date_val, missing_seq, seq_val, type_rank, effective_utc, file_id, name)

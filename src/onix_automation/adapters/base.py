@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import os
+from onix_automation.errors import ConfigError
 
 _ALLOWED_CHILD_ENV_EXACT = frozenset(
     {
@@ -49,8 +50,6 @@ def build_sanitized_child_env(environ: Mapping[str, str] | None = None) -> dict[
         for k, v in source.items()
         if k.upper() in _ALLOWED_CHILD_ENV_EXACT or k.startswith("BUSINESS_DB_")
     }
-
-from onix_automation.errors import ConfigError
 
 
 @dataclass(frozen=True)

@@ -177,7 +177,7 @@ def run_cleanup(
 
 
 def recover_failed_local_housekeeping(app_cfg: AppConfig, db: DatabaseManager) -> int:
-    """Retry local-only housekeeping (archive leftover ZIP / clean extracted dir) for HOUSEKEEPING_FAILED."""
+    """Retry local-only housekeeping for HOUSEKEEPING_FAILED events."""
 
     def _load_failed(conn: Any) -> list[tuple[int, str]]:
         cur = conn.cursor()
@@ -212,14 +212,16 @@ def recover_failed_local_housekeeping(app_cfg: AppConfig, db: DatabaseManager) -
     for candidate in candidates:
         # Keep cleanup defensive if a legacy/mock DB callback returns an unexpected
         # row shape; one malformed candidate must not abort the whole cleanup pass.
-        if not isinstance(candidate, (tuple, list)) or len(candidate) < 2:
+        if not isinstance(candidate, tuple | list) or len(candidate) < 2:
             logger.warning("Ignoring malformed HOUSEKEEPING_FAILED candidate: %r", candidate)
             continue
         file_id, _file_name = candidate[0], candidate[1]
         try:
             file_id = int(file_id)
         except (TypeError, ValueError):
-            logger.warning("Ignoring HOUSEKEEPING_FAILED candidate with invalid file_id: %r", candidate)
+            logger.warning(
+                "Ignoring HOUSEKEEPING_FAILED candidate with invalid file_id: %r", candidate
+            )
             continue
         ok = True
         if app_cfg.ops.clean_extracted_on_success:

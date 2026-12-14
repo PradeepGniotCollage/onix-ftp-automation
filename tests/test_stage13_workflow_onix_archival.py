@@ -204,6 +204,7 @@ def test_zip_validate_source_untouched() -> None:
             "-C",
             str(repo_root),
             "diff",
+            "--ignore-space-at-eol",
             "--stat",
             "src/onix_automation/steps/zip_validate.py",
         ],

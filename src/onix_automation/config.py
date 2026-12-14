@@ -246,6 +246,8 @@ class OrchestratorConfig:
     stable_check_seconds: int
     stable_age_seconds: int
     ordering_mode: str
+    ordering_key_mode: str = "date_seq"
+    dedupe_by_content: bool = True
 
     # Load and validate Stage 3 orchestrator settings from environment.
     @classmethod
@@ -292,7 +294,7 @@ class OrchestratorConfig:
             minimum=0,
         )
         stable_age = _parse_int(
-            os.getenv("STABLE_AGE_SECONDS", "10"),
+            os.getenv("STABLE_AGE_SECONDS", "120"),
             "STABLE_AGE_SECONDS",
             minimum=0,
         )
@@ -301,6 +303,12 @@ class OrchestratorConfig:
         if ordering_mode not in {"skip_blocked", "strict"}:
             raise ConfigError(
                 f"ORDERING_MODE must be 'skip_blocked' or 'strict', got {ordering_mode!r}"
+            )
+
+        ordering_key_mode = os.getenv("ORDERING_KEY_MODE", "date_seq").strip().lower()
+        if ordering_key_mode not in {"seq", "date_seq", "mtime"}:
+            raise ConfigError(
+                f"ORDERING_KEY_MODE must be seq|date_seq|mtime, got {ordering_key_mode!r}"
             )
 
         return cls(
@@ -313,6 +321,10 @@ class OrchestratorConfig:
             stable_check_seconds=stable_check,
             stable_age_seconds=stable_age,
             ordering_mode=ordering_mode,
+            ordering_key_mode=ordering_key_mode,
+            dedupe_by_content=_parse_bool(
+                os.getenv("DEDUPE_BY_CONTENT", "true"), "DEDUPE_BY_CONTENT"
+            ),
         )
 
 
@@ -425,6 +437,7 @@ class ComponentConfig:
     stop_on_item_failure: bool
     allow_partial: bool
     validate_add_upd_xml: bool = False
+    dd_file_format: str = "auto"
 
     # From env.
     @classmethod
@@ -456,6 +469,12 @@ class ComponentConfig:
         if not cu_adapter or not oe_adapter:
             raise ConfigError("CODE_UPDATER_ADAPTER and ONIX_ENGINE_ADAPTER are required")
 
+        dd_file_format = os.getenv("DD_FILE_FORMAT", "auto").strip().lower()
+        if dd_file_format not in {"auto", "xml", "text"}:
+            raise ConfigError(
+                f"DD_FILE_FORMAT must be one of auto|xml|text, got {dd_file_format!r}"
+            )
+
         return cls(
             dd_file_patterns=_parse_csv(os.getenv("DD_FILE_PATTERNS", "*.dd,*_dd.xml,*_dd.txt")),
             upd_file_patterns=_parse_csv(
@@ -486,6 +505,7 @@ class ComponentConfig:
                 os.getenv("ONIX_VALIDATE_ADD_UPD_XML", "true"),
                 "ONIX_VALIDATE_ADD_UPD_XML",
             ),
+            dd_file_format=dd_file_format,
         )
 
 
@@ -756,6 +776,8 @@ class EmailConfig:
     email_bcc: tuple[str, ...] = ()
     smtp_timeout: int = 30
     smtp_use_tls: bool = True
+    allowed_sender: str = ""
+    allowed_smtp_host: str = ""
 
     @classmethod
     def from_env(cls) -> EmailConfig:
@@ -778,6 +800,8 @@ class EmailConfig:
             email_bcc=_parse_csv(os.getenv("EMAIL_BCC", "")),
             smtp_timeout=_parse_int(os.getenv("SMTP_TIMEOUT", "30"), "SMTP_TIMEOUT", minimum=1),
             smtp_use_tls=_parse_bool(os.getenv("SMTP_USE_TLS", "true"), "SMTP_USE_TLS"),
+            allowed_sender=os.getenv("EMAIL_ALLOWED_SENDER", "").strip(),
+            allowed_smtp_host=os.getenv("SMTP_ALLOWED_HOST", "").strip(),
         )
 
 
@@ -903,18 +927,32 @@ def validate_production_config(cfg: AppConfig) -> None:
             )
         if not cfg.email.smtp_use_tls:
             raise ConfigError("SMTP_USE_TLS must be true when APP_ENV=production")
-        if cfg.email.internal_smtp_server.strip().lower() != "mail.bookswagon.in":
+        if not cfg.email.internal_smtp_server.strip():
+            raise ConfigError("INTERNAL_SMTP_SERVER is required when EMAIL_ENABLED=true")
+        if (
+            cfg.email.allowed_smtp_host
+            and cfg.email.internal_smtp_server.strip().lower()
+            != cfg.email.allowed_smtp_host.strip().lower()
+        ):
             raise ConfigError(
-                "INTERNAL_SMTP_SERVER must be 'mail.bookswagon.in' when APP_ENV=production"
+                "INTERNAL_SMTP_SERVER must match SMTP_ALLOWED_HOST "
+                f"({cfg.email.allowed_smtp_host!r})"
             )
-        if cfg.email.internal_smtp_port != 587:
-            raise ConfigError("INTERNAL_SMTP_PORT must be 587 when APP_ENV=production")
-        if cfg.email.internal_email_user.strip().lower() != "pradeep.jaiswal@bookswagon.in":
-            raise ConfigError(
-                "INTERNAL_EMAIL_USER must be 'pradeep.jaiswal@bookswagon.in' in production"
-            )
-        if cfg.email.email_from.strip().lower() != "pradeep.jaiswal@bookswagon.in":
-            raise ConfigError("EMAIL_FROM must be 'pradeep.jaiswal@bookswagon.in' in production")
+        if not cfg.email.internal_email_user.strip():
+            raise ConfigError("INTERNAL_EMAIL_USER is required when EMAIL_ENABLED=true")
+        if not cfg.email.email_from.strip():
+            raise ConfigError("EMAIL_FROM is required when EMAIL_ENABLED=true")
+        if cfg.email.allowed_sender:
+            allowed_lower = cfg.email.allowed_sender.strip().lower()
+            if cfg.email.internal_email_user.strip().lower() != allowed_lower:
+                raise ConfigError(
+                    "INTERNAL_EMAIL_USER must match EMAIL_ALLOWED_SENDER "
+                    f"({cfg.email.allowed_sender!r})"
+                )
+            if cfg.email.email_from.strip().lower() != allowed_lower:
+                raise ConfigError(
+                    f"EMAIL_FROM must match EMAIL_ALLOWED_SENDER ({cfg.email.allowed_sender!r})"
+                )
         if not cfg.email.internal_email_pass or _is_weak_password(cfg.email.internal_email_pass):
             raise ConfigError(
                 "INTERNAL_EMAIL_PASS is missing or weak; production requires a strong password"

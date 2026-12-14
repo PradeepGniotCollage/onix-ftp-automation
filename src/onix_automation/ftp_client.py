@@ -8,6 +8,7 @@ import logging
 import posixpath
 import re
 import ssl
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -570,5 +571,16 @@ class FtpClient:
         if action == "move":
             with contextlib.suppress(ftplib.error_perm):
                 ftp.mkd(archive_dir)
-            dest = posixpath.join(archive_dir, posixpath.basename(remote_path))
+            base_name = posixpath.basename(remote_path)
+            dest = posixpath.join(archive_dir, base_name)
+            try:
+                if self.stat_file(dest) is not None:
+                    stem, dot, ext = base_name.rpartition(".")
+                    if dot:
+                        unique_name = f"{stem}__{uuid.uuid4().hex[:8]}.{ext}"
+                    else:
+                        unique_name = f"{base_name}__{uuid.uuid4().hex[:8]}"
+                    dest = posixpath.join(archive_dir, unique_name)
+            except Exception as exc:
+                logger.debug("Could not pre-stat move destination %s (%s)", dest, exc)
             ftp.rename(remote_path, dest)

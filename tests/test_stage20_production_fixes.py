@@ -1,4 +1,4 @@
-"""Regression tests for Stage 20 production audit fixes (Issues 1-19, excluding Content Detection)."""
+"""Regression tests for Stage 20 production audit fixes."""
 
 from __future__ import annotations
 
@@ -187,7 +187,7 @@ def test_issue14_env_example_complete_and_parses(monkeypatch: pytest.MonkeyPatch
 def test_issue3_hold_and_worker_lost_email_alerts_dedupe_and_smtp_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """HOLD and WORKER_LOST trigger deduped email alerts; missing config logs warning; SMTP errors safe."""
+    """HOLD and WORKER_LOST send deduped email alerts; missing config logs warning."""
     import logging
 
     from onix_automation.alerts import clear_alert_dedupe_cache, send_event_alert_email
@@ -292,17 +292,23 @@ def test_issue3_hold_and_worker_lost_email_alerts_dedupe_and_smtp_failure(
         )
 
 
-def test_issue4_db_error_classification_and_run_once_isolation(tmp_path: pytest.TempPathFactory) -> None:
-    """Transient DB errors retry and raise DatabaseError; permanent errors raise PermanentDatabaseError."""
+def test_issue4_db_error_classification_and_run_once_isolation(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """Transient DB errors retry; permanent errors raise PermanentDatabaseError."""
     import contextlib
     from datetime import UTC, datetime
-    from pathlib import Path
 
     from mysql.connector import Error as MySQLError
 
     from onix_automation.config import DbConfig, OrchestratorConfig
     from onix_automation.db import DatabaseManager
-    from onix_automation.errors import DatabaseError, NonRetryableError, PermanentDatabaseError, RetryableError
+    from onix_automation.errors import (
+        DatabaseError,
+        NonRetryableError,
+        PermanentDatabaseError,
+        RetryableError,
+    )
     from onix_automation.ftp_client import RemoteFileInfo
     from onix_automation.scanner import scan_and_register
 
@@ -356,7 +362,7 @@ def test_issue4_db_error_classification_and_run_once_isolation(tmp_path: pytest.
     assert isinstance(exc_fk.value, NonRetryableError)
     assert db_fk.calls == 1
 
-    # 5. One registration failure does not stop registration of unrelated files when continue_on_registration_error=True
+    # 5. One registration failure does not stop registration of unrelated files
     class _RegDb(DatabaseManager):
         def __init__(self) -> None:
             self.cfg = DbConfig("127.0.0.1", 3306, "t", "u", "p", 1, 5, 1, 0.0, 5)
@@ -382,8 +388,20 @@ def test_issue4_db_error_classification_and_run_once_isolation(tmp_path: pytest.
             yield conn
 
     now = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
-    f_bad = RemoteFileInfo(name="bad.add.zip", remote_path="/incoming/bad.add.zip", size=10, modified_at=now, time_source="mlsd")
-    f_ok = RemoteFileInfo(name="good.add.zip", remote_path="/incoming/good.add.zip", size=10, modified_at=now, time_source="mlsd")
+    f_bad = RemoteFileInfo(
+        name="bad.add.zip",
+        remote_path="/incoming/bad.add.zip",
+        size=10,
+        modified_at=now,
+        time_source="mlsd",
+    )
+    f_ok = RemoteFileInfo(
+        name="good.add.zip",
+        remote_path="/incoming/good.add.zip",
+        size=10,
+        modified_at=now,
+        time_source="mlsd",
+    )
     ftp = MagicMock()
     ftp.alert_webhook_url = None
     ftp.list_files.side_effect = [[f_bad, f_ok], [f_bad, f_ok]]
@@ -416,14 +434,12 @@ def test_issue5_housekeeping_failure_recorded_recovered_and_remote_action_none(
 ) -> None:
     """HOUSEKEEPING_FAILED is recovered locally without any FTP mutation when REMOTE_ACTION=none."""
     import contextlib
-    from pathlib import Path
-
-    from tests.test_stage12_scheduler_ordering_email import _make_app_cfg
+    from dataclasses import replace
 
     from onix_automation.cleanup import recover_failed_local_housekeeping
     from onix_automation.db import DatabaseManager
+    from tests.test_stage12_scheduler_ordering_email import _make_app_cfg
 
-    from dataclasses import replace
     app_cfg = _make_app_cfg(tmp_path)
     app_cfg = replace(app_cfg, ops=replace(app_cfg.ops, remote_action="none"))
     app_cfg.storage.download_dir.mkdir(parents=True, exist_ok=True)
@@ -473,15 +489,14 @@ def test_issue6_silent_exception_suppression_removed_and_logged(
     """Defensive finalization and item reset log exceptions while preserving original errors."""
     import logging
     import threading
+    from dataclasses import replace
     from pathlib import Path
-
-    from tests.test_stage12_scheduler_ordering_email import _make_app_cfg
 
     from onix_automation.adapters.base import ComponentAdapter, ItemResult
     from onix_automation.steps import StepContext
     from onix_automation.steps._component_runner import run_component_step
+    from tests.test_stage12_scheduler_ordering_email import _make_app_cfg
 
-    from dataclasses import replace
     app_cfg = _make_app_cfg(tmp_path)
     app_cfg = replace(app_cfg, ops=replace(app_cfg.ops, remote_action="none"))
     db = MagicMock()
@@ -565,9 +580,8 @@ def test_issue7_consistent_found_rows_pooled_and_direct(
 
     from pathlib import Path
 
-    from tests.test_stage18_bugfixes import _cleanup_db, _make_cfg
-
     from onix_automation.db import DatabaseManager, create_direct_connection
+    from tests.test_stage18_bugfixes import _cleanup_db, _make_cfg
 
     app_cfg = _make_cfg(Path(str(tmp_path)), ftp_port=2121, monkeypatch=monkeypatch)
     db = DatabaseManager(app_cfg.db)
@@ -576,19 +590,23 @@ def test_issue7_consistent_found_rows_pooled_and_direct(
         with db.connection() as pconn:
             pcur = pconn.cursor()
             pcur.execute(
-                "INSERT INTO scan_runs (run_ref, status, started_at) VALUES ('RUN-F7', 'RUNNING', UTC_TIMESTAMP())"
+                "INSERT INTO scan_runs (run_ref, status, started_at) "
+                "VALUES ('RUN-F7', 'RUNNING', UTC_TIMESTAMP())"
             )
             run_id = int(pcur.lastrowid)
             pcur.execute(
                 "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, found_at, file_status, status, retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'f7.add.zip', '/incoming/f7.add.zip', 10, UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', 0, 2, 'dk-f7')",
+                "(run_id, file_name, file_path, file_size, found_at, file_status, "
+                "status, retries, max_retries, dedupe_key) "
+                "VALUES (%s, 'f7.add.zip', '/incoming/f7.add.zip', 10, "
+                "UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', 0, 2, 'dk-f7')",
                 (run_id,),
             )
             file_id = int(pcur.lastrowid)
             pcur.execute(
                 "INSERT INTO file_items (file_id, kind, name, path, size, checksum, status) "
-                "VALUES (%s, 'SOURCE_ZIP', 'f7.add.zip', '/arch/f7.add.zip', 10, 'abc', 'COMPLETED')",
+                "VALUES (%s, 'SOURCE_ZIP', 'f7.add.zip', "
+                "'/arch/f7.add.zip', 10, 'abc', 'COMPLETED')",
                 (file_id,),
             )
             pconn.commit()
@@ -625,7 +643,10 @@ def test_issue8_signal_handler_only_sets_event_no_abort_or_lock() -> None:
     worker.shutdown_event = MagicMock()
     captured_handlers: dict[int, object] = {}
 
-    with patch("onix_automation.worker.signal.signal", side_effect=lambda s, h: captured_handlers.__setitem__(s, h)):
+    with patch(
+        "onix_automation.worker.signal.signal",
+        side_effect=lambda s, h: captured_handlers.__setitem__(s, h),
+    ):
         install_signal_handlers(worker)
 
     handler = captured_handlers[signal.SIGINT]
@@ -635,7 +656,7 @@ def test_issue8_signal_handler_only_sets_event_no_abort_or_lock() -> None:
 
 
 def test_issue9_ftp_remote_dir_validation_and_mdtm(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Relative FTP_REMOTE_DIR rejected at startup; absolute accepted; valid/invalid MDTM handled."""
+    """Relative FTP_REMOTE_DIR rejected; absolute accepted; valid/invalid MDTM handled."""
     from datetime import UTC, datetime
 
     from onix_automation.config import FtpConfig
@@ -653,11 +674,8 @@ def test_issue9_ftp_remote_dir_validation_and_mdtm(monkeypatch: pytest.MonkeyPat
     cfg = FtpConfig.from_env()
     assert cfg.remote_dir == "/incoming"
 
-    assert parse_mdtm_response("213 20261201102030") == datetime(2026, 12, 1, 10, 20, 30, tzinfo=UTC)
+    assert parse_mdtm_response("213 20261201102030") == datetime(
+        2026, 12, 1, 10, 20, 30, tzinfo=UTC
+    )
     with pytest.raises(ValueError):
         parse_mdtm_response("213 bad-date")
-
-
-
-
-

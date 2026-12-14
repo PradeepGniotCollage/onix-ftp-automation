@@ -78,10 +78,14 @@ def run_tls_diagnostic(server_host: str, server_port: int, timeout: int = 30) ->
 def main() -> int:
     load_env(_PROJECT_ROOT / ".env")
     cfg = EmailConfig.from_env()
-    if not cfg.gmail_smtp_server:
-        print("[FAIL] GMAIL_SMTP_SERVER is not configured")
+    if not cfg.internal_smtp_server:
+        print("[FAIL] INTERNAL_SMTP_SERVER is not configured")
         return 2
-    return run_tls_diagnostic(cfg.gmail_smtp_server, cfg.gmail_smtp_port, timeout=cfg.smtp_timeout)
+    return run_tls_diagnostic(
+        cfg.internal_smtp_server,
+        cfg.internal_smtp_port,
+        timeout=cfg.smtp_timeout,
+    )
 
 
 if __name__ == "__main__":

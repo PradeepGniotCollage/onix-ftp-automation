@@ -257,8 +257,14 @@ def scan_and_register(
         seq = extract_filename_sequence(info.name)
         candidates.append((info, dedupe_key, mtime_sql, seq))
 
-    # Sort candidates deterministically: filename_sequence ASC (valid first), mtime ASC, path ASC.
-    candidates.sort(key=lambda item: file_ordering_key(item[0].name, item[0].modified_at))
+    # Sort candidates deterministically using configured ORDERING_KEY_MODE.
+    candidates.sort(
+        key=lambda item: file_ordering_key(
+            item[0].name,
+            item[0].modified_at,
+            key_mode=orch_cfg.ordering_key_mode,
+        )
+    )
 
     known_keys = _lookup_known_dedupe_keys(db, [c[1] for c in candidates]) if candidates else set()
 

@@ -21,10 +21,6 @@ logger = logging.getLogger(__name__)
 
 _REAL_SMTP_CLS = smtplib.SMTP
 
-MANDATORY_SENDER_EMAIL = "pradeep.jaiswal@bookswagon.in"
-MANDATORY_SMTP_SERVER = "mail.bookswagon.in"
-MANDATORY_SMTP_PORT = 587
-
 
 @dataclass(frozen=True)
 class EmailMessagePayload:
@@ -56,34 +52,42 @@ def is_internal_smtp_configured(email_cfg: EmailConfig) -> bool:
 
 
 def validate_internal_sender_config(email_cfg: EmailConfig) -> str | None:
-    """Validate strict mandatory Bookswagon Internal SMTP sender identity and TLS."""
+    """Validate configured Internal SMTP sender identity, optional allowlists, and TLS."""
     if not email_cfg.internal_smtp_server:
         return "INTERNAL_SMTP_NOT_CONFIGURED"
-    if email_cfg.internal_smtp_server.strip().lower() != MANDATORY_SMTP_SERVER:
+    if (
+        email_cfg.allowed_smtp_host
+        and email_cfg.internal_smtp_server.strip().lower()
+        != email_cfg.allowed_smtp_host.strip().lower()
+    ):
         return (
             f"Unauthorized SMTP server {email_cfg.internal_smtp_server!r}; "
-            f"only {MANDATORY_SMTP_SERVER!r} is allowed"
+            f"expected {email_cfg.allowed_smtp_host!r}"
         )
-    if email_cfg.internal_smtp_port != MANDATORY_SMTP_PORT:
-        return (
-            f"Unauthorized SMTP port {email_cfg.internal_smtp_port}; "
-            f"only {MANDATORY_SMTP_PORT} is allowed"
-        )
+    if not (1 <= email_cfg.internal_smtp_port <= 65535):
+        return f"Invalid INTERNAL_SMTP_PORT {email_cfg.internal_smtp_port}"
     if not email_cfg.internal_email_user:
         return "Missing INTERNAL_EMAIL_USER"
-    if email_cfg.internal_email_user.strip().lower() != MANDATORY_SENDER_EMAIL:
+    if (
+        email_cfg.allowed_sender
+        and email_cfg.internal_email_user.strip().lower()
+        != email_cfg.allowed_sender.strip().lower()
+    ):
         return (
             f"Unauthorized INTERNAL_EMAIL_USER {email_cfg.internal_email_user!r}; "
-            f"expected {MANDATORY_SENDER_EMAIL!r}"
+            f"expected {email_cfg.allowed_sender!r}"
         )
     if not email_cfg.internal_email_pass:
         return "Missing INTERNAL_EMAIL_PASS"
     if not email_cfg.email_from:
         return "Missing EMAIL_FROM"
-    if email_cfg.email_from.strip().lower() != MANDATORY_SENDER_EMAIL:
+    if (
+        email_cfg.allowed_sender
+        and email_cfg.email_from.strip().lower() != email_cfg.allowed_sender.strip().lower()
+    ):
         return (
             f"Unauthorized EMAIL_FROM {email_cfg.email_from!r}; "
-            f"expected {MANDATORY_SENDER_EMAIL!r}"
+            f"expected {email_cfg.allowed_sender!r}"
         )
     if not email_cfg.smtp_use_tls:
         return "SMTP_USE_TLS must be true"
@@ -208,7 +212,7 @@ def send_alert_email(
     *,
     captured_sink: list[dict[str, Any]] | None = None,
 ) -> EmailDeliveryResult:
-    """Send email using Bookswagon Internal SMTP (mail.bookswagon.in:587)."""
+    """Send email using configured Internal SMTP with STARTTLS."""
     if not email_cfg.enabled:
         logger.info("Email notifications disabled (EMAIL_ENABLED=false); skipping %r", subject)
         return EmailDeliveryResult(sent=False, status="SKIPPED", error="EMAIL_ENABLED=false")

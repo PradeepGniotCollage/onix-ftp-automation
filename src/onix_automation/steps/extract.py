@@ -35,7 +35,7 @@ def classify_item(
             return "UPD"
     if name_lower.endswith(".add"):
         return "ADD"
-    if name_lower.endswith(".xml"):
+    if name_lower.endswith((".xml", ".onix")):
         return "XML"
     return "OTHER"
 

@@ -44,6 +44,8 @@ def send_alert_webhook(
     if event_type not in {
         "MOVED_TO_HOLD",
         "WORKER_LOST",
+        "UNEXPECTED_SKIPPED",
+        "REMOTE_ACTION_SKIPPED_CHANGED",
         "SCAN_EMPTY_SUSPECT",
         "FTP_CLOCK_SKEW",
     }:
@@ -110,7 +112,12 @@ def send_event_alert_email(
     captured_sink: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Send an email alert for MOVED_TO_HOLD or WORKER_LOST with dedupe suppression."""
-    if event_type not in {"MOVED_TO_HOLD", "WORKER_LOST"}:
+    if event_type not in {
+        "MOVED_TO_HOLD",
+        "WORKER_LOST",
+        "UNEXPECTED_SKIPPED",
+        "REMOTE_ACTION_SKIPPED_CHANGED",
+    }:
         return False
     if email_cfg is None or not email_cfg.enabled:
         logger.warning(

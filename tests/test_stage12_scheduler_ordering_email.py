@@ -1358,6 +1358,8 @@ def test_strict_sender_identity_rejects_mismatches() -> None:
         "email_from": "pradeep.jaiswal@bookswagon.in",
         "email_to": ("sanjeev.jha@bookswagon.in",),
         "smtp_use_tls": True,
+        "allowed_sender": "pradeep.jaiswal@bookswagon.in",
+        "allowed_smtp_host": "mail.bookswagon.in",
     }
     bad_cases = [
         {"internal_email_user": "other@bookswagon.in"},
@@ -1365,7 +1367,7 @@ def test_strict_sender_identity_rejects_mismatches() -> None:
         {"email_from": ""},
         {"internal_email_pass": ""},
         {"internal_smtp_server": "smtp.gmail.com"},
-        {"internal_smtp_port": 25},
+        {"internal_smtp_port": 0},
         {"smtp_use_tls": False},
     ]
     for override in bad_cases:
@@ -1470,7 +1472,8 @@ def test_production_config_validation_email_and_remote_action(
         AppConfig.from_env()
     monkeypatch.setenv("SMTP_USE_TLS", "true")
 
-    # Reject non-approved sender
+    # Reject non-approved sender when EMAIL_ALLOWED_SENDER is configured
+    monkeypatch.setenv("EMAIL_ALLOWED_SENDER", "pradeep.jaiswal@bookswagon.in")
     monkeypatch.setenv("EMAIL_FROM", "other@bookswagon.in")
     with pytest.raises(ConfigError, match="EMAIL_FROM"):
         AppConfig.from_env()

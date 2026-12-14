@@ -32,16 +32,38 @@ def compute_backoff_seconds(retry_count: int, backoff_base: int, backoff_cap: in
 
 
 # Build the SQL query for picking the next process under FOR UPDATE SKIP LOCKED.
-def build_pick_query(ordering_mode: str) -> str:
+def build_pick_query(ordering_mode: str, key_mode: str = "date_seq") -> str:
     """Build the SQL query for picking the next process under FOR UPDATE SKIP LOCKED.
 
-    Both modes order by (ff.file_seq IS NULL) ASC, ff.file_seq ASC,
-    COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC.
-    The defensive retry check uses '<=' so the final allowed retry (retries == max_retries)
-    is still eligible to run.
+    Supports key_mode='date_seq' (default), 'seq', and 'mtime', always ordering
+    ADD before UPD within the same group.
     """
+    type_rank_sql = (
+        "CASE "
+        "WHEN LOWER(ff.file_name) LIKE '%.add.zip' THEN 0 "
+        "WHEN LOWER(ff.file_name) LIKE '%.upd.zip' THEN 1 "
+        "ELSE 2 "
+        "END ASC"
+    )
+    if key_mode == "mtime":
+        order_by = f"COALESCE(ff.remote_mtime, ff.found_at) ASC, {type_rank_sql}, ff.file_id ASC"
+    elif key_mode == "seq":
+        order_by = (
+            f"(ff.file_seq IS NULL) ASC, ff.file_seq ASC, {type_rank_sql}, "
+            "COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC"
+        )
+    else:
+        date_expr = "REGEXP_SUBSTR(ff.file_name, '(19|20)[0-9]{2}[-_]?[01][0-9][-_]?[0-3][0-9]')"
+        date_present = f"({date_expr} IS NULL)"
+        date_norm = f"REPLACE(REPLACE(COALESCE({date_expr}, ''), '-', ''), '_', '')"
+        order_by = (
+            f"{date_present} ASC, {date_norm} ASC, "
+            f"(ff.file_seq IS NULL) ASC, ff.file_seq ASC, {type_rank_sql}, "
+            "COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC"
+        )
+
     if ordering_mode == "skip_blocked":
-        return """
+        return f"""
             SELECT
                 ff.file_id AS process_id,
                 ff.file_id,
@@ -60,14 +82,13 @@ def build_pick_query(ordering_mode: str) -> str:
                    AND ff.retries <= ff.max_retries
                    AND ff.retry_at <= UTC_TIMESTAMP()
                )
-            ORDER BY (ff.file_seq IS NULL) ASC, ff.file_seq ASC,
-                COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC
+            ORDER BY {order_by}
             LIMIT 1
             FOR UPDATE SKIP LOCKED
         """
 
     if ordering_mode == "strict":
-        return """
+        return f"""
             SELECT
                 ff.file_id AS process_id,
                 ff.file_id,
@@ -87,8 +108,7 @@ def build_pick_query(ordering_mode: str) -> str:
                 END AS is_eligible
             FROM ftp_files ff
             WHERE ff.status NOT IN ('COMPLETED', 'SKIPPED')
-            ORDER BY (ff.file_seq IS NULL) ASC, ff.file_seq ASC,
-                COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC
+            ORDER BY {order_by}
             LIMIT 1
             FOR UPDATE
         """
@@ -97,9 +117,11 @@ def build_pick_query(ordering_mode: str) -> str:
 
 
 # Execute queue selection inside an active lock transaction.
-def pick_next_candidate(cur: Any, ordering_mode: str) -> QueuedCandidate | None:
+def pick_next_candidate(
+    cur: Any, ordering_mode: str, *, key_mode: str = "date_seq"
+) -> QueuedCandidate | None:
     """Execute queue selection inside an active lock transaction."""
-    sql = build_pick_query(ordering_mode)
+    sql = build_pick_query(ordering_mode, key_mode=key_mode)
     cur.execute(sql)
     row = cur.fetchone()
     if row is None:

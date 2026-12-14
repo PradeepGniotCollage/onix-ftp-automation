@@ -125,16 +125,17 @@ def run_download(ctx: StepContext) -> int | None:
         cur = conn.cursor()
         try:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
-            cur.execute(
-                "SELECT ff.file_id FROM ftp_files ff "
-                "WHERE ff.checksum = %s AND ff.file_id <> %s "
-                "AND ff.status = 'COMPLETED' "
-                "LIMIT 1",
-                (digest, ctx.file_id),
-            )
-            dup_row = cur.fetchone()
-            if dup_row is not None:
-                return True
+            if ctx.app_cfg.orch.dedupe_by_content:
+                cur.execute(
+                    "SELECT ff.file_id FROM ftp_files ff "
+                    "WHERE ff.checksum = %s AND ff.file_id <> %s "
+                    "AND ff.status = 'COMPLETED' "
+                    "LIMIT 1",
+                    (digest, ctx.file_id),
+                )
+                dup_row = cur.fetchone()
+                if dup_row is not None:
+                    return True
 
             cur.execute(
                 "UPDATE ftp_files "

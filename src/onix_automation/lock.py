@@ -270,7 +270,11 @@ class LockManager:
                     )
                     recovered_alerts.append((int(orphan_fid), fname, rstatus))
 
-                candidate = pick_next_candidate(cur, self.orch_cfg.ordering_mode)
+                candidate = pick_next_candidate(
+                    cur,
+                    self.orch_cfg.ordering_mode,
+                    key_mode=self.orch_cfg.ordering_key_mode,
+                )
                 if candidate is None:
                     if lock_status == "LOCKED":
                         cur.execute(
@@ -470,7 +474,7 @@ class HeartbeatThread:
                     try:
                         cur.execute(
                             "UPDATE app_locks "
-                            "SET heartbeat_at = UTC_TIMESTAMP() "
+                            "SET heartbeat_at = UTC_TIMESTAMP(), last_loop_at = UTC_TIMESTAMP() "
                             "WHERE lock_name = %s AND status = 'LOCKED' "
                             "AND worker_id = %s AND fence_token = %s",
                             (GLOBAL_LOCK_NAME, self.worker_id, self.fencing_token),

@@ -69,6 +69,7 @@ class StepContext:
     local_zip_path: Path | None = None
     source_zip_checksum: str | None = None
     active_adapters: list[object] = field(default_factory=list)
+    shutdown_event: threading.Event | None = None
 
 
 # Compute hex SHA-256 digest of a file in 1 MiB chunks.

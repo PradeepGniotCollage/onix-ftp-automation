@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ftplib
 import json
 import logging
@@ -13,6 +14,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +45,9 @@ from onix_automation.steps.download import run_download
 from onix_automation.steps.extract import run_extract
 from onix_automation.steps.onix_engine import run_onix_engine
 from onix_automation.steps.onix_validate import (
+    SKIPPED_MALFORMED_XML,
+    SKIPPED_NON_XML_FORMAT,
+    _detect_bom_encoding,
     detect_onix_xml_file,
     identify_and_validate_onix_zip,
 )
@@ -649,6 +654,12 @@ class Worker:
         file_handler.setFormatter(
             logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
         )
+
+        class _FileIdFilter(logging.Filter):
+            def filter(self, record: logging.LogRecord) -> bool:
+                return get_log_context().get("file_id") == acq.file_id
+
+        file_handler.addFilter(_FileIdFilter())
         root_logger = logging.getLogger("onix_automation")
         root_logger.addHandler(file_handler)
 
@@ -673,6 +684,7 @@ class Worker:
             expected_file_size=acq.file_size,
             existing_checksum=acq.checksum,
             lock_lost_event=threading.Event(),
+            shutdown_event=self.shutdown_event,
         )
         self._active_ctx = ctx
 
@@ -1196,13 +1208,49 @@ class Worker:
         extracted_base = self.app_cfg.storage.extracted_dir / str(ctx.file_id)
         valid_items: list[tuple[int, str, str]] = []
         invalid_items: list[tuple[int, str, str, str]] = []
+        onix_extensions = (".add", ".upd", ".xml", ".onix")
+        dd_format = self.app_cfg.components.dd_file_format
 
-        for item_id, item_name, _item_kind, rel_path in items:
+        for item_id, item_name, item_kind, rel_path in items:
             item_path = extracted_base / rel_path
+            if item_kind == "DD":
+                if not item_path.is_file() or item_path.stat().st_size == 0:
+                    raise NonRetryableError(f"DD item {item_name!r} is missing or empty")
+                if dd_format == "text":
+                    valid_items.append((item_id, item_name, "DD text"))
+                    continue
+                if dd_format == "auto":
+                    with item_path.open("rb") as fh:
+                        prefix = fh.read(4096)
+                    enc, bom_len = _detect_bom_encoding(prefix)
+                    decoded = prefix[bom_len:].decode(enc, errors="ignore").lstrip()
+                    if not decoded.startswith("<"):
+                        valid_items.append((item_id, item_name, "DD text"))
+                        continue
+                # DD XML is validated separately from ONIX ADD/UPD (Header/Product not forced)
+                dd_res = detect_onix_xml_file(item_path)
+                if dd_res.is_valid_onix_xml:
+                    valid_items.append((item_id, item_name, f"DD XML ({dd_res.reason})"))
+                else:
+                    raise NonRetryableError(f"Invalid DD XML {item_name!r}: {dd_res.reason}")
+                continue
+
             res = detect_onix_xml_file(item_path)
+            is_onix_ext = item_name.lower().endswith(onix_extensions)
             if res.is_valid_onix_xml:
+                if is_onix_ext or item_kind in {"ADD", "XML", "UPD"}:
+                    if not res.has_header:
+                        raise NonRetryableError(
+                            f"ONIX file {item_name!r} is missing required <Header>"
+                        )
+                    if res.product_count == 0:
+                        raise NonRetryableError(
+                            f"ONIX file {item_name!r} contains 0 <Product> records"
+                        )
                 valid_items.append((item_id, item_name, res.reason))
             else:
+                if is_onix_ext and res.status_code == SKIPPED_MALFORMED_XML:
+                    raise NonRetryableError(res.reason)
                 invalid_items.append((item_id, item_name, res.status_code, res.reason))
 
         if not invalid_items:
@@ -1227,7 +1275,11 @@ class Worker:
             return
 
         if valid_items:
-            # Mixed ZIP: keep valid ONIX XML items for processing, exclude non-ONIX items
+            for _item_id, item_name, code, reason in invalid_items:
+                if item_name.lower().endswith(onix_extensions) and code != SKIPPED_NON_XML_FORMAT:
+                    raise NonRetryableError(reason)
+
+            # Mixed ZIP: keep valid ONIX XML items for processing, exclude truly non-ONIX items
             def _mark_mixed_non_onix(conn: Any) -> None:
                 cur = conn.cursor()
                 try:
@@ -1301,6 +1353,25 @@ class Worker:
             )
         if self.app_cfg.ops.remote_action != "none" and self.app_cfg.ops.remote_action_on_skipped:
             self._apply_excluded_remote_action(ctx)
+        if reason.startswith(
+            ("SKIPPED_MALFORMED_XML", "SKIPPED_UNEXPECTED_XML_ROOT", "UNSUPPORTED_FILE_TYPE")
+        ):
+            send_alert_webhook(
+                self.app_cfg.ops.alert_webhook_url,
+                event_type="UNEXPECTED_SKIPPED",
+                file_id=ctx.file_id,
+                file_name=ctx.remote_file_name,
+                error_summary=reason,
+                dedupe_key=f"UNEXPECTED_SKIPPED:{ctx.file_id}",
+            )
+            send_event_alert_email(
+                self.app_cfg.email,
+                event_type="UNEXPECTED_SKIPPED",
+                file_id=ctx.file_id,
+                file_name=ctx.remote_file_name,
+                error_summary=reason,
+                dedupe_key=f"UNEXPECTED_SKIPPED:{ctx.file_id}",
+            )
         raise SkipProcessOutcome(
             reason=reason,
             event_type=event_type,
@@ -1333,6 +1404,8 @@ class Worker:
 
         try:
             ctx.ftp_client.ensure_connected()
+            if not self._verify_remote_unchanged_before_action(ctx, action=action):
+                return
             ctx.ftp_client.apply_remote_action(
                 ctx.remote_file_path,
                 action=action,
@@ -1435,16 +1508,81 @@ class Worker:
         if ctx.ftp_client is not None and self.app_cfg.ops.remote_action != "none":
             try:
                 ctx.ftp_client.ensure_connected()
-                ctx.ftp_client.apply_remote_action(
-                    ctx.remote_file_path,
-                    action=self.app_cfg.ops.remote_action,
-                    archive_dir=self.app_cfg.ops.remote_archive_dir,
-                )
+                if self._verify_remote_unchanged_before_action(
+                    ctx, action=self.app_cfg.ops.remote_action
+                ):
+                    ctx.ftp_client.apply_remote_action(
+                        ctx.remote_file_path,
+                        action=self.app_cfg.ops.remote_action,
+                        archive_dir=self.app_cfg.ops.remote_archive_dir,
+                    )
             except Exception as exc:
                 errors.append(f"remote action failed: {exc}")
 
         if errors:
             raise RuntimeError("; ".join(errors))
+
+    def _verify_remote_unchanged_before_action(self, ctx: StepContext, *, action: str) -> bool:
+        """Verify remote file size and mtime match registry before delete/move (B4)."""
+        assert ctx.ftp_client is not None
+
+        def _load_reg(conn: Any) -> tuple[int, Any]:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    "SELECT file_size, remote_mtime FROM ftp_files WHERE file_id = %s",
+                    (ctx.file_id,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return ctx.expected_file_size, None
+                return int(row[0]), row[1]
+            finally:
+                cur.close()
+
+        reg_size, reg_mtime = self.db.run_with_retry(
+            _load_reg, operation_name="load_reg_for_remote"
+        )
+        remote_stat = ctx.ftp_client.stat_file(ctx.remote_file_path)
+        remote_mtime_naive = (
+            remote_stat.modified_at.astimezone(UTC).replace(tzinfo=None, microsecond=0)
+            if remote_stat is not None and remote_stat.modified_at is not None
+            else None
+        )
+        if remote_stat is None or remote_stat.size != reg_size or remote_mtime_naive != reg_mtime:
+            detail = (
+                f"Skipped REMOTE_ACTION={action} for {ctx.remote_file_path}: "
+                f"remote changed or missing (reg={reg_size}/{reg_mtime}, "
+                f"remote={remote_stat.size if remote_stat else None}/{remote_mtime_naive})"
+            )
+            logger.warning(detail)
+
+            def _rec_skip(conn: Any) -> None:
+                cur = conn.cursor()
+                try:
+                    record_event(
+                        cur,
+                        file_id=ctx.file_id,
+                        process_id=ctx.process_id,
+                        run_id=ctx.run_id,
+                        event_type="REMOTE_ACTION_SKIPPED_CHANGED",
+                        event_message=detail[:4000],
+                    )
+                finally:
+                    cur.close()
+
+            with contextlib.suppress(Exception):
+                self.db.run_with_retry(_rec_skip, operation_name="record_remote_action_skipped")
+            send_alert_webhook(
+                self.app_cfg.ops.alert_webhook_url,
+                event_type="REMOTE_ACTION_SKIPPED_CHANGED",
+                file_id=ctx.file_id,
+                file_name=ctx.remote_file_name,
+                error_summary=detail,
+                dedupe_key=f"REMOTE_ACTION_SKIPPED:{ctx.file_id}",
+            )
+            return False
+        return True
 
     # Process eligible queued files under the global lock without scanning FTP.
     def process_queued_files(

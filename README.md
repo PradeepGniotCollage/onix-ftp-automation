@@ -155,11 +155,13 @@ Provision least-privilege users using the template [`db/grants.sql`](db/grants.s
 ## 8. Deployment, Backups, Retention & Monitoring
 
 - **Staging -> Production**: Deploy to staging with `StubCodeUpdaterAdapter` / `StubOnixEngineAdapter` first, run `migrate` and `run-once`, verify `manager_report.sql`, then switch to production adapter + real FTP.
+- **Managed MySQL & Least-Privilege Production**: In production, use a managed MySQL 8.0+ instance (or bind local MySQL to `127.0.0.1` as in `docker-compose.yml`) and apply `db/grants.sql` via `scripts/render_grants.py` so the app container uses only `onix_app`.
+- **Vendor Upload Stability**: Set `STABLE_AGE_SECONDS=120` (default) and ask FTP vendors to upload to a `.part` temporary filename and atomically rename to `.zip` upon completion.
 - **Process Supervision**:
-  - Docker: `restart: unless-stopped` with `daemon --interval 300` (and built-in `HEALTHCHECK`).
-  - `systemd`: Run `python -m onix_automation.main daemon --interval 300` with `Restart=on-failure` and `KillSignal=SIGTERM` (`SIGTERM` triggers cooperative abort without incrementing `retry_count`).
+  - Docker: `restart: unless-stopped` with `daemon` (polling controlled by `DOWNLOAD_POLL_INTERVAL_SECONDS=1800` and `ORDERING_KEY_MODE=date_seq`, with built-in `HEALTHCHECK` failing only on critical exit `2`).
+  - `systemd`: Run `python -m onix_automation.main daemon` with `Restart=on-failure` and `KillSignal=SIGTERM` (`SIGTERM` triggers cooperative abort without incrementing `retry_count`).
   - Cron alternative: Run `python -m onix_automation.main run-once` on a schedule (safe due to `ONIX_GLOBAL_LOCK`).
-- **Backups**: Daily `mysqldump --single-transaction --routines --triggers onix_tracking` + regular backups of `ARCHIVE_DIR`.
+- **Backups & Archive Retention**: Daily `mysqldump --single-transaction --routines --triggers onix_tracking` + regular backups of `ARCHIVE_DIR`. Set `ARCHIVE_RETENTION_DAYS` according to your audit compliance policy (default `30` days; increase to `90`–`365` if long-term audit replay is required).
 - **Retention & Cleanup**:
   ```bash
   python -m onix_automation.main cleanup --dry-run

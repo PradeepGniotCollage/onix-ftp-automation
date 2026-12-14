@@ -423,11 +423,13 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT file_id, status FROM ftp_files ORDER BY file_id ASC")
+            cur.execute("SELECT file_id, file_name, status FROM ftp_files ORDER BY file_id ASC")
             rows = cur.fetchall()
-            fid_mix, fid_tsv = rows[0][0], rows[1][0]
-            assert rows[0][1] == "COMPLETED"
-            assert rows[1][1] == "SKIPPED"
+            by_name = {r[1]: (r[0], r[2]) for r in rows}
+            fid_mix, status_mix = by_name["001_mix.upd.zip"]
+            fid_tsv, status_tsv = by_name["002_tsv.add.zip"]
+            assert status_mix == "COMPLETED"
+            assert status_tsv == "SKIPPED"
             # Item 14: extracted/<file_id> removed for SKIPPED
             assert not (cfg.storage.extracted_dir / str(fid_tsv)).exists()
 

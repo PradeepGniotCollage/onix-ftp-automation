@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
 from onix_automation.adapters.base import (
@@ -169,8 +170,29 @@ def run_component_step(
                 fencing_token=ctx.fencing_token,
                 business_db_conn_factory=b_factory,
             )
+            item_done = threading.Event()
+            watch_thread: threading.Thread | None = None
+            if ctx.shutdown_event is not None:
+
+                def _watch_shutdown(_done: threading.Event = item_done) -> None:
+                    while not _done.is_set():
+                        if ctx.shutdown_event is not None and ctx.shutdown_event.wait(0.1):
+                            adapter.abort_active()
+                            return
+
+                watch_thread = threading.Thread(
+                    target=_watch_shutdown,
+                    name=f"onix-abort-watch-{item_id}",
+                    daemon=True,
+                )
+                watch_thread.start()
             try:
-                result: ItemResult = adapter.process_item(item_ctx)
+                try:
+                    result: ItemResult = adapter.process_item(item_ctx)
+                finally:
+                    item_done.set()
+                    if watch_thread is not None:
+                        watch_thread.join(timeout=1.0)
             except Exception:
                 if not ctx.lock_lost_event.is_set():
                     try:

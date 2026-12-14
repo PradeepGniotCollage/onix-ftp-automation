@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: onix_tracking_stage2_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Lint and format check
+        run: |
+          ruff check src tests scripts
+          black --check .
+
+      - name: Generate ephemeral CI test credentials
+        run: |
+          echo "DB_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+          echo "DB_MIGRATOR_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+          echo "DB_REPORT_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+
+      - name: Provision isolated test DB users and run migrations + full pytest suite
+        env:
+          PYTHONPATH: src
+          APP_ENV: test
+          ONIX_SKIP_DOTENV: "1"
+          RUN_MYSQL_INTEGRATION: "1"
+          ONIX_TEST_DB_NAME: onix_tracking_stage2_test
+          DB_HOST: 127.0.0.1
+          DB_PORT: "3306"
+          DB_NAME: onix_tracking_stage2_test
+          DB_USER: onix_app_s2
+          DB_MIGRATOR_USER: onix_migrator_s2
+          DB_REPORT_USER: onix_report_s2
+        run: |
+          mysql --protocol=tcp -h 127.0.0.1 -uroot -e "
+            CREATE DATABASE IF NOT EXISTS onix_tracking_stage2_test;
+            CREATE USER IF NOT EXISTS 'onix_migrator_s2'@'%' IDENTIFIED BY '${DB_MIGRATOR_PASSWORD}';
+            CREATE USER IF NOT EXISTS 'onix_app_s2'@'%' IDENTIFIED BY '${DB_PASSWORD}';
+            CREATE USER IF NOT EXISTS 'onix_report_s2'@'%' IDENTIFIED BY '${DB_REPORT_PASSWORD}';
+            GRANT ALL PRIVILEGES ON onix_tracking_stage2_test.* TO 'onix_migrator_s2'@'%';
+            GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON onix_tracking_stage2_test.* TO 'onix_app_s2'@'%';
+            GRANT SELECT ON onix_tracking_stage2_test.* TO 'onix_report_s2'@'%';
+            FLUSH PRIVILEGES;"
+          python -m onix_automation.main migrate
+          python -m pytest -q

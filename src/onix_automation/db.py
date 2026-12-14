@@ -141,9 +141,8 @@ class DatabaseManager:
                         "outcome uncertain, refusing blind replay"
                     ) from exc
 
-                if (
-                    isinstance(exc, PoolError)
-                    or errno in (RETRYABLE_LOCK_ERRNOS | DISCONNECT_ERRNOS)
+                if isinstance(exc, PoolError) or errno in (
+                    RETRYABLE_LOCK_ERRNOS | DISCONNECT_ERRNOS
                 ):
                     if attempt < attempts:
                         delay = base * (2 ** (attempt - 1)) + random.uniform(0.0, base * 0.5)

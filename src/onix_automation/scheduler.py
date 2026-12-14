@@ -209,6 +209,7 @@ class ScheduledFtpScanner:
         self._scan_lock = threading.Lock()
         self._executed_slots: set[tuple[date, str]] = set()
         self._failed_slot_cooldowns: dict[tuple[date, str], float] = {}
+        self._failed_slot_attempts: dict[tuple[date, str], int] = {}
         self._notif_retry_counts: dict[int, int] = {}
         self._notif_next_retry_at: dict[int, float] = {}
         self._pending_notif_payloads: dict[int, EmailMessagePayload] = {}
@@ -233,12 +234,17 @@ class ScheduledFtpScanner:
             for k, v in self._failed_slot_cooldowns.items()
             if k[0] in valid_dates and v > now_mono
         }
+        self._failed_slot_attempts = {
+            k: v for k, v in self._failed_slot_attempts.items() if k[0] in valid_dates
+        }
 
         grace_minutes = self.app_cfg.scan_schedule.missed_scan_grace_minutes
         candidate_dates = [yesterday, today] if grace_minutes > 0 else [today]
         for slot_date in candidate_dates:
             for slot_time in self.app_cfg.scan_schedule.scan_times:
                 if (slot_date, slot_time) in self._executed_slots:
+                    continue
+                if self._failed_slot_attempts.get((slot_date, slot_time), 0) >= 6:
                     continue
                 if self._failed_slot_cooldowns.get((slot_date, slot_time), 0.0) > now_mono:
                     continue
@@ -750,7 +756,7 @@ class ScheduledFtpScanner:
                         scan_time=scan_time,
                         ftp_directory=self.app_cfg.ftp.remote_dir,
                     )
-                except (RetryableError, ftplib.all_errors, OSError) as scan_exc:
+                except (RetryableError, *ftplib.all_errors, OSError) as scan_exc:
                     error_message = str(scan_exc)
                     run_status = "FAILED"
                     logger.error("Scheduled FTP scanner condition failed: %s", error_message)
@@ -836,8 +842,13 @@ class ScheduledFtpScanner:
         if run_status in {"COMPLETED", "PARTIAL"}:
             self._executed_slots.add((slot_date, slot_time))
             self._failed_slot_cooldowns.pop((slot_date, slot_time), None)
+            self._failed_slot_attempts.pop((slot_date, slot_time), None)
         else:
-            self._failed_slot_cooldowns[(slot_date, slot_time)] = time.monotonic() + 60.0
+            slot_key = (slot_date, slot_time)
+            attempts = self._failed_slot_attempts.get(slot_key, 0) + 1
+            self._failed_slot_attempts[slot_key] = attempts
+            backoff_sec = min(1800.0, 60.0 * (2 ** (attempts - 1)))
+            self._failed_slot_cooldowns[slot_key] = time.monotonic() + backoff_sec
 
         return ScheduledScanOutcome(
             slot_date=slot_date,

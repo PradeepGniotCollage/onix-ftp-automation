@@ -11,6 +11,7 @@ import shutil
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -158,7 +159,7 @@ def skip_hold_file(
     file_id: int,
     reason: str,
 ) -> bool:
-    """Skip a HOLD file permanently ONLY if process_status='HOLD'."""
+    """Skip a HOLD or FAILED (retry-wait) file permanently."""
 
     # Run this database operation inside a retryable transaction.
     def _op(conn: Any) -> bool:
@@ -168,7 +169,7 @@ def skip_hold_file(
                 "UPDATE ftp_files "
                 "SET status = 'SKIPPED', completed_at = UTC_TIMESTAMP(), "
                 "retry_at = NULL, error_msg = %s "
-                "WHERE file_id = %s AND status = 'HOLD'",
+                "WHERE file_id = %s AND status IN ('HOLD', 'FAILED')",
                 (reason, file_id),
             )
             if cur.rowcount != 1:
@@ -395,6 +396,42 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                         )
                         if int(cur.fetchone()[0]) > 0:
                             warnings.append("scan_sees_nothing")
+
+                # 8. Daemon loop heartbeat (if app_locks.last_loop_at is populated;
+                #    do not flag when an active worker lock has a fresh heartbeat)
+                try:
+                    cur.execute(
+                        "SELECT TIMESTAMPDIFF(SECOND, last_loop_at, UTC_TIMESTAMP()), "
+                        "status, TIMESTAMPDIFF(SECOND, heartbeat_at, UTC_TIMESTAMP()), lease_sec "
+                        "FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                    )
+                    hb_row = cur.fetchone()
+                    if hb_row is not None and hb_row[0] is not None and int(hb_row[0]) > 600:
+                        lock_st = str(hb_row[1]) if len(hb_row) > 1 and hb_row[1] else ""
+                        hb_age = (
+                            int(hb_row[2]) if len(hb_row) > 2 and hb_row[2] is not None else None
+                        )
+                        lease_s = int(hb_row[3]) if len(hb_row) > 3 and hb_row[3] is not None else 0
+                        active_healthy_worker = (
+                            lock_st == "LOCKED"
+                            and hb_age is not None
+                            and lease_s > 0
+                            and hb_age <= lease_s
+                        )
+                        if not active_healthy_worker:
+                            criticals.append(f"daemon_loop_stale:{int(hb_row[0])}s")
+                except Exception:
+                    pass
+
+                # 9. Last successful scan age (>8h)
+                cur.execute(
+                    "SELECT TIMESTAMPDIFF(SECOND, MAX(completed_at), UTC_TIMESTAMP()) "
+                    "FROM scan_runs WHERE run_ref NOT LIKE 'PROC-%' "
+                    "AND status IN ('COMPLETED', 'PARTIAL')"
+                )
+                last_ok = cur.fetchone()
+                if last_ok is not None and last_ok[0] is not None and int(last_ok[0]) > 28800:
+                    warnings.append(f"no_recent_successful_scan:{int(last_ok[0])}s")
             finally:
                 cur.close()
     except Exception as exc:
@@ -440,6 +477,93 @@ _CLEANUP_LOCK = threading.Lock()
 _DOWNLOAD_WORKER_LOCK = threading.Lock()
 
 
+def write_metrics_snapshot(app_cfg: AppConfig, db: DatabaseManager) -> Path | None:
+    """Write a JSON metrics/status snapshot (queue depth, HOLD count, last scan/completion)."""
+    raw_path = os.getenv("METRICS_FILE", "").strip()
+    metrics_path = Path(raw_path) if raw_path else (app_cfg.storage.log_dir / "metrics.json")
+
+    def _query(conn: Any) -> dict[str, Any]:
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT COUNT(*) FROM ftp_files WHERE status IN ('QUEUED', 'FAILED')")
+            queue_depth = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM ftp_files WHERE status = 'HOLD'")
+            hold_count = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT MAX(completed_at) FROM scan_runs "
+                "WHERE run_ref NOT LIKE 'PROC-%' AND status IN ('COMPLETED', 'PARTIAL')"
+            )
+            last_scan = cur.fetchone()[0]
+            cur.execute("SELECT MAX(completed_at) FROM ftp_files WHERE status = 'COMPLETED'")
+            last_comp = cur.fetchone()[0]
+            return {
+                "queue_depth": queue_depth,
+                "hold_count": hold_count,
+                "last_scan_at": last_scan.isoformat() if last_scan else None,
+                "last_completed_at": last_comp.isoformat() if last_comp else None,
+                "updated_at_utc": datetime.now(UTC).isoformat(),
+            }
+        finally:
+            cur.close()
+
+    try:
+        payload = db.run_with_retry(_query, operation_name="write_metrics_snapshot")
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        return metrics_path
+    except Exception:
+        return None
+
+
+def _wait_for_cycle_or_shutdown(
+    shutdown_event: Any,
+    wake_event: threading.Event,
+    timeout_seconds: float,
+) -> None:
+    """Wait until timeout_seconds elapses OR shutdown_event/wake_event is set."""
+    if not isinstance(shutdown_event, threading.Event):
+        shutdown_event.wait(timeout_seconds)
+        return
+    if shutdown_event.is_set() or wake_event.is_set():
+        return
+    combined = threading.Event()
+    stop_watch = threading.Event()
+
+    def _watch(ev: threading.Event) -> None:
+        while not stop_watch.is_set():
+            if ev.wait(0.05):
+                combined.set()
+                return
+
+    t1 = threading.Thread(target=_watch, args=(shutdown_event,), daemon=True)
+    t2 = threading.Thread(target=_watch, args=(wake_event,), daemon=True)
+    t1.start()
+    t2.start()
+    try:
+        combined.wait(timeout_seconds)
+    finally:
+        stop_watch.set()
+        t1.join(timeout=0.2)
+        t2.join(timeout=0.2)
+
+
+def record_daemon_heartbeat(db: DatabaseManager) -> None:
+    """Persist daemon loop heartbeat timestamp on app_locks (best-effort)."""
+
+    def _op(conn: Any) -> None:
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "UPDATE app_locks SET last_loop_at = UTC_TIMESTAMP() "
+                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+            )
+        finally:
+            cur.close()
+
+    with contextlib.suppress(Exception):
+        db.run_with_retry(_op, operation_name="record_daemon_heartbeat")
+
+
 # Poll and run sequential download/processing worker every DOWNLOAD_POLL_INTERVAL_SECONDS.
 def maybe_run_download_worker(
     app_cfg: AppConfig,
@@ -448,17 +572,18 @@ def maybe_run_download_worker(
     *,
     last_poll_at: float | None,
     now_monotonic: float | None = None,
+    force: bool = False,
 ) -> float:
     """Poll DB for eligible queued ZIPs on DOWNLOAD_POLL_INTERVAL_SECONDS without overlap."""
     interval = app_cfg.ops.download_poll_interval_seconds
     now = time.monotonic() if now_monotonic is None else now_monotonic
-    if last_poll_at is not None and (now - last_poll_at) < interval:
+    if not force and last_poll_at is not None and (now - last_poll_at) < interval:
         return last_poll_at
     if not _DOWNLOAD_WORKER_LOCK.acquire(blocking=False):
         logger.debug("Skipping download worker poll: previous poll still running")
         return last_poll_at if last_poll_at is not None else now
     try:
-        if not worker.shutdown_event.is_set() and _has_eligible_queued_files(
+        while not worker.shutdown_event.is_set() and _has_eligible_queued_files(
             db,
             app_cfg.orch.ordering_mode,
             lease_timeout_seconds=app_cfg.orch.lease_timeout_seconds,
@@ -470,8 +595,53 @@ def maybe_run_download_worker(
                     alert_webhook_url=app_cfg.ops.alert_webhook_url,
                 )
                 with ftp_client:
-                    worker.process_queued_files(run_id=proc_run_id, ftp_client=ftp_client)
+                    processed, interrupted = worker.process_queued_files(
+                        run_id=proc_run_id, ftp_client=ftp_client
+                    )
                 recompute_run_counters(db, proc_run_id)
+
+                def _recent_scan_run_ids(conn: Any) -> list[int]:
+                    cur = conn.cursor()
+                    try:
+                        cur.execute(
+                            "SELECT run_id FROM scan_runs "
+                            "WHERE run_ref NOT LIKE 'PROC-%' "
+                            "ORDER BY run_id DESC LIMIT 10"
+                        )
+                        return [int(r[0]) for r in cur.fetchall()]
+                    finally:
+                        cur.close()
+
+                with contextlib.suppress(Exception):
+                    for s_rid in db.run_with_retry(
+                        _recent_scan_run_ids, operation_name="list_recent_scan_runs"
+                    ):
+
+                        def _sync_scan_counts(conn: Any, _sid: int = s_rid) -> None:
+                            cur = conn.cursor()
+                            try:
+                                cur.execute(
+                                    "SELECT "
+                                    "COALESCE(SUM(status = 'COMPLETED'), 0), "
+                                    "COALESCE(SUM(status IN ('FAILED', 'HOLD')), 0) "
+                                    "FROM ftp_files WHERE run_id = %s",
+                                    (_sid,),
+                                )
+                                row = cur.fetchone()
+                                comp = int(row[0]) if row else 0
+                                fail = int(row[1]) if row else 0
+                                cur.execute(
+                                    "UPDATE scan_runs SET completed = %s, failed = %s "
+                                    "WHERE run_id = %s",
+                                    (comp, fail, _sid),
+                                )
+                            finally:
+                                cur.close()
+
+                        db.run_with_retry(_sync_scan_counts, operation_name="sync_scan_run_counts")
+
+                if interrupted or processed < app_cfg.ops.max_files_per_run:
+                    break
             except Exception as exc:
                 try:
                     finalize_failed_run(db, proc_run_id, str(exc))
@@ -798,12 +968,19 @@ def main(argv: list[str] | None = None) -> int:
         backoff = 5
         last_cleanup_at = time.monotonic()
         last_download_poll_at: float | None = None
+        wake_event = threading.Event()
 
         def _scheduler_loop() -> None:
             sched_backoff = 5
             while not worker.shutdown_event.is_set():
                 try:
-                    scheduler.tick()
+                    outcome = scheduler.tick()
+                    if (
+                        outcome is not None
+                        and outcome.scan_result is not None
+                        and outcome.scan_result.newly_registered > 0
+                    ):
+                        wake_event.set()
                     sched_backoff = 5
                     worker.shutdown_event.wait(app_cfg.scan_schedule.poll_interval_seconds)
                 except Exception as exc:
@@ -825,17 +1002,24 @@ def main(argv: list[str] | None = None) -> int:
         try:
             while not worker.shutdown_event.is_set():
                 try:
+                    record_daemon_heartbeat(db)
+                    write_metrics_snapshot(app_cfg, db)
+                    woken = wake_event.is_set()
+                    wake_event.clear()
                     last_download_poll_at = maybe_run_download_worker(
                         app_cfg,
                         db,
                         worker,
                         last_poll_at=last_download_poll_at,
+                        force=woken,
                     )
                     last_cleanup_at = maybe_run_daemon_cleanup(
                         app_cfg, db, last_cleanup_at=last_cleanup_at
                     )
                     backoff = 5
-                    worker.shutdown_event.wait(daemon_wait_seconds)
+                    _wait_for_cycle_or_shutdown(
+                        worker.shutdown_event, wake_event, daemon_wait_seconds
+                    )
                 except Exception as exc:
                     logger.error("Daemon loop error (%s); backing off %ss", exc, backoff)
                     worker.shutdown_event.wait(backoff)

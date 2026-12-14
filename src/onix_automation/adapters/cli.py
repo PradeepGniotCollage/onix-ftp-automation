@@ -227,11 +227,21 @@ class CliAdapter(ComponentAdapter):
                 stdout, stderr = proc.communicate(timeout=self.item_timeout_seconds)
             except subprocess.TimeoutExpired:
                 _kill_process_group(proc)
-                proc.communicate()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(Exception):
+                            stream.close()
                 return ItemResult(
                     status="FAILED",
                     error_message=(f"{self.name} CLI timed out after {self.item_timeout_seconds}s"),
                 )
+            max_chars = 1_048_576
+            if stdout and len(stdout) > max_chars:
+                stdout = stdout[-max_chars:]
+            if stderr and len(stderr) > max_chars:
+                stderr = stderr[-max_chars:]
             if proc.returncode != 0:
                 err_tail = (stderr or stdout or "").strip()[-500:]
                 logger.warning(

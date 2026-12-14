@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fnmatch import fnmatch
+from pathlib import Path
 from typing import Any
 
 from onix_automation.errors import NonRetryableError, RetryableError
@@ -127,6 +129,25 @@ def run_verify(ctx: StepContext) -> int | None:
                 raise NonRetryableError(
                     "VERIFY failed: at least one component must process >= 1 item"
                 )
+
+            # 3. No ONIX-extension or DD-pattern item may remain ignored in kind='OTHER'
+            cur.execute(
+                "SELECT item_id, name FROM file_items "
+                "WHERE file_id = %s AND kind = 'OTHER' "
+                "AND (error_msg IS NULL OR error_msg NOT LIKE 'SKIPPED_NON_XML_FORMAT%')",
+                (ctx.file_id,),
+            )
+            dd_patterns = ctx.app_cfg.components.dd_file_patterns
+            for oth_id, oth_name in cur.fetchall():
+                low = str(oth_name).lower()
+                base = Path(str(oth_name)).name.lower()
+                if low.endswith((".add", ".upd", ".xml", ".onix")) or any(
+                    fnmatch(base, pat.lower()) for pat in dd_patterns
+                ):
+                    raise NonRetryableError(
+                        f"VERIFY failed: ONIX/DD item_id={oth_id} ({oth_name}) was left in OTHER"
+                    )
+
             return total_verified_items
         finally:
             cur.close()

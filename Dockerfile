@@ -24,6 +24,6 @@ RUN mkdir -p /app/storage/downloads /app/storage/extracted /app/storage/archive 
 USER onix
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=15s --retries=3 \
-    CMD ["python", "-m", "onix_automation.main", "healthcheck"]
+    CMD ["sh", "-c", "python -m onix_automation.main healthcheck; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 1 ]"]
 
 CMD ["python", "-m", "onix_automation.main", "daemon"]

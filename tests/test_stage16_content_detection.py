@@ -261,7 +261,7 @@ def test_mysql_content_detection_routes_xml_vs_non_xml(
 
         assert summary.files_discovered == 7
         assert summary.files_completed == 3
-        assert summary.files_failed == 0
+        assert summary.files_failed == 1
         # Only the 3 valid ONIX XML files (1 ADD -> CODE_UPDATER, 2 UPD/DD -> ONIX_ENGINE)
         assert cu_spy.call_count == 1
         assert oe_spy.call_count == 2
@@ -278,7 +278,7 @@ def test_mysql_content_detection_routes_xml_vs_non_xml(
             assert SKIPPED_NON_XML_FORMAT in (status_map["004_tsv.add.zip"][1] or "")
             assert status_map["005_tsv.upd.zip"][0] == "SKIPPED"
             assert SKIPPED_NON_XML_FORMAT in (status_map["005_tsv.upd.zip"][1] or "")
-            assert status_map["006_bad.upd.zip"][0] == "SKIPPED"
+            assert status_map["006_bad.upd.zip"][0] == "HOLD"
             assert SKIPPED_MALFORMED_XML in (status_map["006_bad.upd.zip"][1] or "")
             assert status_map["007_root.add.zip"][0] == "SKIPPED"
             assert SKIPPED_UNEXPECTED_XML_ROOT in (status_map["007_root.add.zip"][1] or "")
@@ -287,8 +287,8 @@ def test_mysql_content_detection_routes_xml_vs_non_xml(
             assert cur.fetchone() == ("RELEASED",)
             cur.close()
 
-        # All 7 ZIPs archived in archive_dir
-        assert len(list(cfg.storage.archive_dir.glob("*.zip"))) == 7
+        # 6 non-HOLD ZIPs archived in archive_dir (006_bad.upd.zip moved to HOLD)
+        assert len(list(cfg.storage.archive_dir.glob("*.zip"))) == 6
     finally:
         server.close_all()
         thread.join(timeout=2)
