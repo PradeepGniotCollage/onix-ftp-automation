@@ -6,6 +6,8 @@ import contextvars
 import logging
 from typing import Any
 
+from onix_automation.tables import TAB_FILE_HISTORY
+
 _log_run_ref: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "onix_run_reference", default=None
 )
@@ -61,10 +63,10 @@ def record_event(
     process_id: int | None = None,
     run_id: int | None = None,
 ) -> None:
-    """Insert an immutable event row into file_history using UTC_TIMESTAMP()."""
+    """Insert an immutable event row into tab_file_history using UTC_TIMESTAMP()."""
     cur.execute(
-        "INSERT INTO file_history "
-        "(file_id, run_id, kind, name, started_at, message) "
+        f"INSERT INTO {TAB_FILE_HISTORY} "
+        "(FILE_ID, RUN_ID, KIND, NAME, STARTED_AT, MESSAGE) "
         "VALUES (%s, %s, 'EVENT', %s, UTC_TIMESTAMP(), %s)",
         (file_id, run_id, event_type, event_message),
     )

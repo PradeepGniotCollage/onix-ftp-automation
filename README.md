@@ -9,8 +9,8 @@ Production-grade ONIX FTP Automation service in **Python 3.11+** and **MySQL 8.0
 ```mermaid
 flowchart LR
     FTP["FTP / FTPS Server"] -->|"MLSD / MDTM / LIST (UTC)"| SCAN["Scanner (2-pass stability)"]
-    SCAN -->|"INSERT IGNORE dedupe_key"| REG[("MySQL 8 Tracking DB")]
-    LOCK["LockManager + HeartbeatThread (dedicated conn)"] <-->|"ONIX_GLOBAL_LOCK + fencing_token"| REG
+    SCAN -->|"INSERT IGNORE DEDUPE_KEY"| REG[("MySQL 8 Tracking DB")]
+    LOCK["LockManager + HeartbeatThread (dedicated conn)"] <-->|"ONIX_GLOBAL_LOCK + FENCE_TOKEN"| REG
     LOCK -->|"1 file at a time"| PIPE["6-Step Pipeline"]
     subgraph PIPE["Pipeline Steps (Fenced)"]
         S1["1. DOWNLOAD"] --> S2["2. ZIP_VALIDATE"]
@@ -26,14 +26,14 @@ flowchart LR
 
 ```mermaid
 stateDiagram-v2
-    [*] --> QUEUED: Scanner registers stable ZIP
-    QUEUED --> RUNNING: LockManager acquires ONIX_GLOBAL_LOCK
+    [*] --> SCHEDULED: Scanner registers stable ZIP
+    SCHEDULED --> RUNNING: LockManager acquires ONIX_GLOBAL_LOCK
     RUNNING --> COMPLETED: All 6 steps & VERIFY succeed
     RUNNING --> SKIPPED: SUPERSEDED or DUPLICATE_SKIPPED
     RUNNING --> FAILED: Retryable error / SIGTERM / WORKER_LOST
-    FAILED --> RUNNING: next_retry_at <= UTC_TIMESTAMP() & retry_count <= max_retries
+    FAILED --> RUNNING: RETRY_AT <= UTC_TIMESTAMP() & proc retries <= MAX_RETRIES
     RUNNING --> HOLD: NonRetryableError or retries exhausted
-    HOLD --> QUEUED: Operator CLI requeue
+    HOLD --> SCHEDULED: Operator CLI requeue
     HOLD --> SKIPPED: Operator CLI skip
 ```
 
@@ -45,7 +45,7 @@ stateDiagram-v2
 ```bash
 cp .env.example .env
 docker compose up -d --build
-docker compose exec app python -m onix_automation.main migrate
+docker compose exec app python -m onix_automation.main init-db
 docker compose exec app python scripts/generate_dummy_files.py --clean
 docker compose exec app python -m onix_automation.main run-once
 ```
@@ -63,7 +63,7 @@ python scripts/dummy_ftp_server.py
 
 In a second terminal (with MySQL 8 running):
 ```bash
-python -m onix_automation.main migrate
+python -m onix_automation.main init-db
 python -m onix_automation.main run-once
 python -m onix_automation.main status
 ```
@@ -108,11 +108,11 @@ Configure `CODE_UPDATER_ADAPTER` and `ONIX_ENGINE_ADAPTER` in `.env`:
 
 ## 5. Choosing `ORDERING_MODE`
 
-- `skip_blocked` (default): `HOLD` or waiting-for-retry (`FAILED`) files do not block newer `QUEUED` files. Best when daily ONIX batches are independent.
-- `strict`: Processes the oldest non-`COMPLETED`/non-`SKIPPED` file strictly in `(file_seq IS NULL) ASC, file_seq ASC, COALESCE(remote_mtime, found_at) ASC, file_id ASC` order (numeric filename sequence primary, FTP modified time secondary, `file_id ASC` tie-breaker; unsequenced filenames sort after valid sequenced files). If the head file is `HOLD`, `RUNNING`, or waiting for `retry_at`, no newer file is picked (and `healthcheck` reports a warning). Use this when full/update ONIX files must apply in strict chronological/sequence order.
+- `skip_blocked` (default): `HOLD` or waiting-for-retry (`FAILED`) files do not block newer `SCHEDULED` files. Best when daily ONIX batches are independent.
+- `strict`: Processes the oldest non-`COMPLETED`/non-`SKIPPED` file strictly in `(FILE_SEQ IS NULL) ASC, FILE_SEQ ASC, COALESCE(REMOTE_MTIME, FOUND_AT) ASC, FILE_ID ASC` order (numeric filename sequence primary, FTP modified time secondary, `FILE_ID ASC` tie-breaker; unsequenced filenames sort after valid sequenced files). If the head file is `HOLD`, `RUNNING`, or waiting for `RETRY_AT`, no newer file is picked (and `healthcheck` reports a warning). Use this when full/update ONIX files must apply in strict chronological/sequence order.
 
 ### 5.1 Scheduled 3x Daily FTP Scanning & Internal SMTP Notifications
-- **Scheduled Scanner (`daemon`)**: Executes FTP discovery, two-pass stability checks, sequence sorting, and registration on **3 unique daily slots** configured via `FTP_SCAN_TIMES` (default `10:00,14:00,18:00`) in `FTP_SCAN_TIMEZONE` (default `Asia/Kolkata`), separate from `Worker.process_queued_files()`. Slot execution and notification state are persisted on `scan_runs`, and `GET_LOCK` fails closed if DB locking fails.
+- **Scheduled Scanner (`daemon`)**: Executes FTP discovery, two-pass stability checks, sequence sorting, and registration on **3 unique daily slots** configured via `FTP_SCAN_TIMES` (default `10:00,14:00,18:00`) in `FTP_SCAN_TIMEZONE` (default `Asia/Kolkata`), separate from `Worker.process_queued_files()`. Slot execution and notification state are persisted on `tab_scan`, and `GET_LOCK` fails closed if DB locking fails.
 - **Email Notifications**: Uses **Internal SMTP only** (`mail.bookswagon.in:587`) with `STARTTLS` + `ssl.create_default_context()` and strict mandatory sender identity (`INTERNAL_EMAIL_USER=pradeep.jaiswal@bookswagon.in`, `EMAIL_FROM=pradeep.jaiswal@bookswagon.in`). Gmail SMTP is never used. `EMAIL_ENABLED=false` and `EMAIL_TEST_MODE=true` are the safe defaults; in `APP_ENV=production`, if `EMAIL_ENABLED=true`, `EMAIL_TEST_MODE` must be `false` and `SMTP_USE_TLS` must be `true`. Failed notifications for completed/partial scans are retried boundedly without re-scanning FTP or duplicating accepted notifications.
 
 ---
@@ -124,28 +124,42 @@ Configure `CODE_UPDATER_ADAPTER` and `ONIX_ENGINE_ADAPTER` in `.env`:
 
 ---
 
-## 7. Least-Privilege Database Users, Consolidated Schema & Migrations
+## 7. Least-Privilege Database Users, Schema Initialization & Controlled Upgrade
 
-The tracking schema lives in [`db/migrations/V001__core_schema.sql`](db/migrations/V001__core_schema.sql) (6 operational InnoDB tables: `scan_runs`, `ftp_files`, `file_history`, `file_items`, `update_logs`, `app_locks` + `schema_migrations`), applied under `GET_LOCK('onix_migrations', timeout)` with SHA-256 checksum verification:
+The tracking schema lives in [`db/schema/schema.sql`](db/schema/schema.sql) (exactly 6 operational InnoDB tables with 75 normalized `UPPER_SNAKE_CASE` columns across `tab_scan`, `tab_fto_files`, `tab_file_history`, `tab_file_items`, `tab_update_logs`, `tab_app_locks`, plus the mandatory `ONIX_GLOBAL_LOCK` seed row; no `schema_migrations` tracking table exists). On an empty database, initialize explicitly via:
 
 ```bash
-python -m onix_automation.main migrate
+python -m onix_automation.main init-db
+```
+
+`init-db` refuses to run if any ONIX table (or any existing table) already exists, and application startup (`daemon` / `run-once`) never creates, alters, or drops tables.
+
+For existing databases:
+- Pre-rename V001..V003 databases (`ftp_files`, `scan_runs`, ..., `schema_migrations`):
+  `python scripts/upgrade_schema.py --confirm-maintenance --backup-dir ./backups`
+- Existing 85-column `tab_*` databases applying V004 column reduction (`db/upgrade/V004__column_reduction.sql`, irreversible metadata loss unless backed up):
+  `python scripts/upgrade_schema.py --mode reduce --confirm-maintenance --backup-dir ./backups`
+
+Reverse structural rollback (`--rollback` for legacy V001..V003 or `--mode rollback-reduce` for 85-column `tab_*`) requires maintenance mode and a verified backup:
+
+```bash
+python scripts/upgrade_schema.py --rollback --confirm-maintenance --confirm-rollback --backup-file ./backups/<backup>.sql
+python scripts/upgrade_schema.py --mode rollback-reduce --confirm-maintenance --confirm-rollback --backup-file ./backups/<backup>.sql
 ```
 
 ```mermaid
 erDiagram
-    scan_runs ||--o{ ftp_files : "discovers"
-    scan_runs ||--o{ file_history : "logs"
-    ftp_files ||--o{ file_history : "tracks"
-    ftp_files ||--o{ file_items : "contains"
-    ftp_files ||--o{ update_logs : "records"
-    ftp_files ||--o{ app_locks : "locked_by"
-    file_history ||--o{ update_logs : "attempt"
-    file_items ||--o{ update_logs : "updates"
+    tab_scan ||--o{ tab_fto_files : "discovers"
+    tab_scan ||--o{ tab_file_history : "logs"
+    tab_fto_files ||--o{ tab_file_history : "tracks"
+    tab_fto_files ||--o{ tab_file_items : "contains"
+    tab_fto_files ||--o{ tab_app_locks : "locked_by"
+    tab_file_history ||--o{ tab_update_logs : "records"
+    tab_file_items ||--o{ tab_update_logs : "updates"
 ```
 
 Provision least-privilege users using the template [`db/grants.sql`](db/grants.sql) and [`scripts/render_grants.py`](scripts/render_grants.py):
-- `onix_migrator`: DDL + DML on `${DB_NAME}.*` only.
+- `onix_migrator`: DBA/setup privileges (`SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES`) on `${DB_NAME}.*` only (used for `init-db` and controlled upgrades).
 - `onix_app`: DML (`SELECT, INSERT, UPDATE, DELETE`) on `${DB_NAME}.*` only (no DDL, no business DB rights).
 - `onix_report`: `SELECT` only on `${DB_NAME}.*`.
 - Set `DB_ALLOWED_HOST` to a restricted subnet/host (e.g. `10.0.%`) in production. The parser's business-DB user is managed separately.
@@ -154,12 +168,12 @@ Provision least-privilege users using the template [`db/grants.sql`](db/grants.s
 
 ## 8. Deployment, Backups, Retention & Monitoring
 
-- **Staging -> Production**: Deploy to staging with `StubCodeUpdaterAdapter` / `StubOnixEngineAdapter` first, run `migrate` and `run-once`, verify `manager_report.sql`, then switch to production adapter + real FTP.
+- **Staging -> Production**: Deploy to staging with `StubCodeUpdaterAdapter` / `StubOnixEngineAdapter` first, run `init-db` on a fresh DB (or `scripts/upgrade_schema.py` on an existing DB) and `run-once`, verify `manager_report.sql`, then switch to production adapter + real FTP.
 - **Managed MySQL & Least-Privilege Production**: In production, use a managed MySQL 8.0+ instance (or bind local MySQL to `127.0.0.1` as in `docker-compose.yml`) and apply `db/grants.sql` via `scripts/render_grants.py` so the app container uses only `onix_app`.
 - **Vendor Upload Stability**: Set `STABLE_AGE_SECONDS=120` (default) and ask FTP vendors to upload to a `.part` temporary filename and atomically rename to `.zip` upon completion.
 - **Process Supervision**:
-  - Docker: `restart: unless-stopped` with `daemon` (polling controlled by `DOWNLOAD_POLL_INTERVAL_SECONDS=1800` and `ORDERING_KEY_MODE=date_seq`, with built-in `HEALTHCHECK` failing only on critical exit `2`).
-  - `systemd`: Run `python -m onix_automation.main daemon` with `Restart=on-failure` and `KillSignal=SIGTERM` (`SIGTERM` triggers cooperative abort without incrementing `retry_count`).
+  - Docker: `restart: unless-stopped` with `daemon` (polling controlled by `DOWNLOAD_POLL_INTERVAL_SECONDS=1800` and `ORDERING_KEY_MODE=date_seq`, with built-in `HEALTHCHECK` failing only on critical exit `2`). Uses named volume `app_storage:/app/storage` by default (if switching to a `./storage:/app/storage` bind mount on Linux, `chown -R 10001:10001 ./storage` so the non-root `onix` user can write).
+  - `systemd`: Run `python -m onix_automation.main daemon` with `Restart=on-failure` and `KillSignal=SIGTERM` (`SIGTERM` triggers cooperative abort without incrementing `RETRIES`).
   - Cron alternative: Run `python -m onix_automation.main run-once` on a schedule (safe due to `ONIX_GLOBAL_LOCK`).
 - **Backups & Archive Retention**: Daily `mysqldump --single-transaction --routines --triggers onix_tracking` + regular backups of `ARCHIVE_DIR`. Set `ARCHIVE_RETENTION_DAYS` according to your audit compliance policy (default `30` days; increase to `90`–`365` if long-term audit replay is required).
 - **Retention & Cleanup**:
@@ -179,12 +193,12 @@ Provision least-privilege users using the template [`db/grants.sql`](db/grants.s
 
 | Symptom | Cause | Resolution |
 |---|---|---|
-| `healthcheck` returns `2` (`stale_lock_beyond_lease`) | Worker crashed or lost network | Next `run-once` / `daemon` cycle automatically takes over the stale lock, increments `fence_token`, marks `RUNNING` attempts `FAILED` (`worker lost`), resets `PROCESSING` items to `EXTRACTED`, and schedules retry or `HOLD`. |
-| File stuck in `HOLD` | Corrupt/malicious ZIP or retries exhausted | Inspect `error_msg` in `ftp_files` / `status`. Fix upstream or run `requeue --file-id N [--from-download]`, or permanently bypass with `skip --file-id N --reason "..."`. |
-| `strict` mode not picking new files | Head file is `HOLD` or waiting for retry | Run `status` to identify the blocking `file_id`, then `requeue` or `skip` it. |
+| `healthcheck` returns `2` (`stale_lock_beyond_lease`) | Worker crashed or lost network | Next `run-once` / `daemon` cycle automatically takes over the stale lock, increments `FENCE_TOKEN`, marks `RUNNING` attempts `FAILED` (`worker lost`), resets `PROCESSING` items to `EXTRACTED`, and schedules retry or `HOLD`. |
+| File stuck in `HOLD` | Corrupt/malicious ZIP or retries exhausted | Inspect `ERROR_MSG` in `tab_fto_files` / `status`. Fix upstream or run `requeue --file-id N [--from-download]`, or permanently bypass with `skip --file-id N --reason "..."`. |
+| `strict` mode not picking new files | Head file is `HOLD` or waiting for retry | Run `status` to identify the blocking `FILE_ID`, then `requeue` or `skip` it. |
 | Leftover `.old-*` or `.staging-*` dirs | Crash during `EXTRACT` publish | Automatically recovered/cleaned on the next `EXTRACT` run or via `cleanup`. |
-| `Insufficient disk space` (`FAILED`) | Volume below `MIN_FREE_DISK_BYTES` | Free disk space or run `cleanup`; file will automatically retry after `retry_at`. |
-| `MigrationError: half-applied DDL` or checksum mismatch | Manual edit to applied SQL or crash mid-DDL | Inspect `schema_migrations` (`status IN ('STARTED','FAILED')`) and database state; never edit an already-applied migration file (add a new `V002__*.sql` instead). |
+| `Insufficient disk space` (`FAILED`) | Volume below `MIN_FREE_DISK_BYTES` | Free disk space or run `cleanup`; file will automatically retry after `RETRY_AT`. |
+| `SchemaInitError` during `init-db` | Target DB is non-empty or already initialized | `init-db` only runs on empty DBs; use `scripts/upgrade_schema.py` only when upgrading a legacy V001..V003 database. |
 
 ---
 

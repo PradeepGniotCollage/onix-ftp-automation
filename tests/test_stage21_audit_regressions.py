@@ -121,8 +121,7 @@ def test_b1_b2_b3_data_correctness_scenarios(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO scan_runs (run_ref, status, started_at) "
-                "VALUES ('RUN-B1-B3', 'RUNNING', UTC_TIMESTAMP())"
+                "INSERT INTO tab_scan (STATUS, STARTED_AT) VALUES ('RUNNING', UTC_TIMESTAMP())"
             )
             run_id = int(cur.lastrowid)
             conn.commit()
@@ -146,7 +145,7 @@ def test_b1_b2_b3_data_correctness_scenarios(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT file_name, status FROM ftp_files")
+            cur.execute("SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS FROM tab_fto_files")
             status_map = {r[0]: r[1] for r in cur.fetchall()}
             assert status_map["001_mixed_corrupt.upd.zip"] == "HOLD"
             assert status_map["002_truncated.add.zip"] == "HOLD"
@@ -159,9 +158,10 @@ def test_b1_b2_b3_data_correctness_scenarios(
 
             # Verify x_dd.txt was classified as DD and completed
             cur.execute(
-                "SELECT fi.kind, fi.status FROM file_items fi "
-                "JOIN ftp_files ff ON ff.file_id = fi.file_id "
-                "WHERE ff.file_name = '006_with_dd.upd.zip' AND fi.name = 'x_dd.txt'"
+                "SELECT fi.KIND, fi.STATUS FROM tab_file_items fi "
+                "JOIN tab_fto_files ff ON ff.FILE_ID = fi.FILE_ID "
+                "WHERE SUBSTRING_INDEX(ff.FILE_PATH, '/', -1) = '006_with_dd.upd.zip' "
+                "AND fi.NAME = 'x_dd.txt'"
             )
             assert cur.fetchone() == ("DD", "COMPLETED")
             cur.close()
@@ -221,8 +221,7 @@ def test_b4_remote_action_delete_preserves_reuploaded_file(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO scan_runs (run_ref, status, started_at) "
-                "VALUES ('RUN-B4', 'RUNNING', UTC_TIMESTAMP())"
+                "INSERT INTO tab_scan (STATUS, STARTED_AT) VALUES ('RUNNING', UTC_TIMESTAMP())"
             )
             run_id = int(cur.lastrowid)
             conn.commit()
@@ -252,8 +251,8 @@ def test_b4_remote_action_delete_preserves_reuploaded_file(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT COUNT(*) FROM file_history "
-                "WHERE kind = 'EVENT' AND name = 'REMOTE_ACTION_SKIPPED_CHANGED'"
+                "SELECT COUNT(*) FROM tab_file_history "
+                "WHERE KIND = 'EVENT' AND NAME = 'REMOTE_ACTION_SKIPPED_CHANGED'"
             )
             assert int(cur.fetchone()[0]) == 1
             cur.close()
@@ -427,10 +426,10 @@ def test_b8_ftp_outage_exponential_backoff_and_max_6_attempts(tmp_path: Path) ->
     assert attempts == 6
 
 
-def test_b9_b10_healthcheck_heartbeat_and_poll_default_1800(
+def test_b9_b10_healthcheck_heartbeat_and_poll_default_60(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B9: Stale app_locks.last_loop_at triggers critical; B10: default poll is 1800s."""
+    """B9: Stale tab_app_locks.LAST_LOOP_AT triggers critical; B10: default poll is 60s."""
     from onix_automation.config import OperationalConfig
     from onix_automation.main import evaluate_healthcheck
 
@@ -450,11 +449,11 @@ def test_b9_b10_healthcheck_heartbeat_and_poll_default_1800(
 
     def _fetchone() -> Any:
         s = last_sql["sql"]
-        if "app_locks" in s and "last_loop_at" in s:
+        if "tab_app_locks" in s and "LAST_LOOP_AT" in s:
             return (700,)
-        if "MAX(completed_at)" in s:
+        if "MAX(COMPLETED_AT)" in s:
             return (100,)
-        if "FROM scan_runs" in s:
+        if "FROM tab_scan" in s:
             return None
         return (0,)
 
@@ -494,7 +493,7 @@ def test_b11_b12_b14_b15_b18_b19_b20_phase3_config_and_ops(
     # B11: production email accepts custom sender/host when allowlist unset, enforces when set
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("ONIX_SKIP_DOTENV", "0")
-    monkeypatch.setenv("DB_HOST", "db.internal")
+    monkeypatch.setenv("DB_HOST", "mysql")
     monkeypatch.setenv("DB_NAME", "onix_tracking")
     monkeypatch.setenv("DB_USER", "onix_app")
     monkeypatch.setenv("DB_PASSWORD", "StrongProdDbPass#2026")
@@ -535,7 +534,7 @@ def test_b11_b12_b14_b15_b18_b19_b20_phase3_config_and_ops(
 
     db.run_with_retry.side_effect = _run
     assert skip_hold_file(db, file_id=5, reason="skip retry-wait") is True
-    assert any("status IN ('HOLD', 'FAILED')" in s for s in executed)
+    assert any("STATUS IN ('HOLD', 'FAILED')" in s for s in executed)
 
     # B18 / B19 / B20 static checks
     dockerfile = Path("Dockerfile").read_text(encoding="utf-8")

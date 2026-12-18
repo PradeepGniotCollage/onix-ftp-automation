@@ -1,4 +1,4 @@
-"""Stage 2 tests: migration runner, DB manager, SQL schema/constraints, grants, and reports."""
+"""Stage 2 tests: schema initialization, DB manager, SQL constraints, grants, and reports."""
 
 from __future__ import annotations
 
@@ -14,27 +14,31 @@ from scripts.render_grants import render_grants_sql
 
 from onix_automation.config import DbConfig
 from onix_automation.db import DatabaseManager
-from onix_automation.errors import ConfigError, DatabaseError, MigrationError
-from onix_automation.migrations import (
-    MigrationRunner,
-    compute_sql_checksum,
-    discover_migrations,
-    split_sql_statements,
+from onix_automation.errors import ConfigError, DatabaseError
+from onix_automation.init_db import SchemaInitError, init_database
+from onix_automation.sql_utils import split_sql_statements
+from onix_automation.tables import (
+    TAB_APP_LOCKS,
+    TAB_FILE_HISTORY,
+    TAB_FILE_ITEMS,
+    TAB_FTO_FILES,
+    TAB_SCAN,
+    TAB_UPDATE_LOGS,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-MIGRATIONS_DIR = PROJECT_ROOT / "db" / "migrations"
+SCHEMA_FILE = PROJECT_ROOT / "db" / "schema" / "schema.sql"
 GRANTS_FILE = PROJECT_ROOT / "db" / "grants.sql"
 MANAGER_REPORT_FILE = PROJECT_ROOT / "db" / "queries" / "manager_report.sql"
 ALERTS_FILE = PROJECT_ROOT / "db" / "queries" / "alerts.sql"
 
 APPROVED_SIX_TABLES = {
-    "scan_runs",
-    "ftp_files",
-    "file_history",
-    "file_items",
-    "update_logs",
-    "app_locks",
+    TAB_SCAN,
+    TAB_FTO_FILES,
+    TAB_FILE_HISTORY,
+    TAB_FILE_ITEMS,
+    TAB_UPDATE_LOGS,
+    TAB_APP_LOCKS,
 }
 
 
@@ -53,34 +57,6 @@ def test_db_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DB_HOST")
     with pytest.raises(ConfigError):
         DbConfig.from_env()
-
-
-def test_discover_and_order_migrations(tmp_path: Path) -> None:
-    real_migs = discover_migrations(MIGRATIONS_DIR)
-    assert [m.version for m in real_migs] == [1, 2]
-
-    (tmp_path / "V010__tenth.sql").write_text("SELECT 1;", encoding="utf-8")
-    (tmp_path / "V002__second.sql").write_text("SELECT 1;", encoding="utf-8")
-    (tmp_path / "V001__first.sql").write_text("SELECT 1;", encoding="utf-8")
-    ordered = discover_migrations(tmp_path)
-    assert [m.version for m in ordered] == [1, 2, 10]
-
-    (tmp_path / "V002__duplicate.sql").write_text("SELECT 1;", encoding="utf-8")
-    with pytest.raises(MigrationError, match="Duplicate migration version 2"):
-        discover_migrations(tmp_path)
-
-
-def test_discover_rejects_invalid_filename(tmp_path: Path) -> None:
-    (tmp_path / "001_bad_name.sql").write_text("SELECT 1;", encoding="utf-8")
-    with pytest.raises(MigrationError, match="Invalid migration filename"):
-        discover_migrations(tmp_path)
-
-
-def test_checksum_normalization_lf_vs_crlf() -> None:
-    lf = "CREATE TABLE t (id INT);\nINSERT INTO t VALUES (1);\n"
-    crlf = "CREATE TABLE t (id INT);\r\nINSERT INTO t VALUES (1);\r\n"
-    assert compute_sql_checksum(lf) == compute_sql_checksum(crlf)
-    assert compute_sql_checksum(lf) != compute_sql_checksum(lf + "SELECT 1;\n")
 
 
 def test_split_sql_statements_quotes_and_comments() -> None:
@@ -117,128 +93,37 @@ def _dummy_db_cfg() -> DbConfig:
     )
 
 
-def _mock_conn_with_history(
-    applied_rows: list[tuple[Any, ...]],
-    get_lock_result: int = 1,
-) -> tuple[MagicMock, MagicMock]:
+def test_init_database_applies_schema_on_empty_and_refuses_non_empty() -> None:
     conn = MagicMock()
     cur = MagicMock()
     conn.cursor.return_value = cur
-    cur.fetchone.return_value = (get_lock_result,)
-    cur.fetchall.return_value = applied_rows
-    return conn, cur
 
-
-def test_migration_runner_started_to_applied_and_skip_on_rerun(tmp_path: Path) -> None:
-    (tmp_path / "V001__init.sql").write_text("CREATE TABLE t1 (id INT);", "utf-8")
-    mig1 = discover_migrations(tmp_path)[0]
-
-    # First run: empty history -> STARTED -> APPLIED
-    conn1, cur1 = _mock_conn_with_history([], get_lock_result=1)
-    executed1: list[tuple[str, Any]] = []
-
-    def exec1(sql: str, params: Any = None) -> None:
-        executed1.append((sql, params))
-
-    cur1.execute.side_effect = exec1
-
-    with patch("onix_automation.migrations.create_direct_connection", return_value=conn1):
-        applied1 = MigrationRunner(_dummy_db_cfg(), tmp_path).run()
-
-    assert applied1 == [1]
-    assert any("VALUES (%s, %s, %s, 'STARTED'" in sql for sql, _ in executed1)
-    assert any("SET status = 'APPLIED'" in sql for sql, _ in executed1)
-
-    # Second run: V001 already APPLIED -> skipped
-    history = [(1, mig1.filename, mig1.checksum, "APPLIED", None)]
-    conn2, cur2 = _mock_conn_with_history(history, get_lock_result=1)
-    executed2: list[str] = []
-    cur2.execute.side_effect = lambda sql, params=None: executed2.append(sql)
-
-    with patch("onix_automation.migrations.create_direct_connection", return_value=conn2):
-        applied2 = MigrationRunner(_dummy_db_cfg(), tmp_path).run()
-
-    assert applied2 == []
-    assert not any("CREATE TABLE t1" in sql for sql in executed2)
-
-
-def test_migration_runner_aborts_on_modified_checksum() -> None:
-    real_migs = discover_migrations(MIGRATIONS_DIR)
-    first = real_migs[0]
-    history = [(first.version, first.filename, "0" * 64, "APPLIED", None)]
-    conn, _cur = _mock_conn_with_history(history, get_lock_result=1)
-
-    with patch("onix_automation.migrations.create_direct_connection", return_value=conn):
-        runner = MigrationRunner(_dummy_db_cfg(), MIGRATIONS_DIR)
-        with pytest.raises(MigrationError, match="Checksum mismatch"):
-            runner.run()
-
-
-@pytest.mark.parametrize("bad_status", ["STARTED", "FAILED"])
-def test_migration_runner_aborts_on_half_applied(bad_status: str) -> None:
-    real_migs = discover_migrations(MIGRATIONS_DIR)
-    first = real_migs[0]
-    history = [(first.version, first.filename, first.checksum, bad_status, "err")]
-    conn, _cur = _mock_conn_with_history(history, get_lock_result=1)
-
-    with patch("onix_automation.migrations.create_direct_connection", return_value=conn):
-        runner = MigrationRunner(_dummy_db_cfg(), MIGRATIONS_DIR)
-        with pytest.raises(MigrationError, match="half-applied DDL detected"):
-            runner.run()
-
-
-@pytest.mark.parametrize("bad_status", ["STARTED", "FAILED"])
-def test_migration_runner_aborts_on_orphan_half_applied_row(
-    tmp_path: Path, bad_status: str
-) -> None:
-    (tmp_path / "V001__ok.sql").write_text("SELECT 1;", "utf-8")
-    # Version 99 is in schema_migrations as STARTED/FAILED even though V099 file is missing
-    history = [(99, "V099__deleted_or_renamed.sql", "a" * 64, bad_status, "crash")]
-    conn, _cur = _mock_conn_with_history(history, get_lock_result=1)
-
-    with patch("onix_automation.migrations.create_direct_connection", return_value=conn):
-        runner = MigrationRunner(_dummy_db_cfg(), tmp_path)
-        with pytest.raises(MigrationError, match="V099"):
-            runner.run()
-
-
-def test_migration_runner_aborts_when_get_lock_fails() -> None:
-    conn, _cur = _mock_conn_with_history([], get_lock_result=0)
-
-    with patch("onix_automation.migrations.create_direct_connection", return_value=conn):
-        runner = MigrationRunner(_dummy_db_cfg(), MIGRATIONS_DIR)
-        with pytest.raises(MigrationError, match="Timed out acquiring MySQL advisory lock"):
-            runner.run()
-
-
-def test_migration_runner_records_failed_and_stops_on_sql_error(tmp_path: Path) -> None:
-    (tmp_path / "V001__ok.sql").write_text("CREATE TABLE IF NOT EXISTS t1 (id INT);", "utf-8")
-    (tmp_path / "V002__boom.sql").write_text("CREATE TABLE bad_syntax (;", "utf-8")
-    (tmp_path / "V003__never.sql").write_text("CREATE TABLE IF NOT EXISTS t3 (id INT);", "utf-8")
-
-    conn = MagicMock()
-    cur = MagicMock()
-    conn.cursor.return_value = cur
+    # Empty DB -> no existing tables -> runs schema.sql & verifies 6 tables + seed row
+    cur.fetchall.side_effect = [
+        [],  # _fetch_existing_tables before init
+        [(t,) for t in sorted(APPROVED_SIX_TABLES)],  # _fetch_existing_tables after init
+        [(TAB_SCAN, "RUN_ID"), (TAB_FTO_FILES, "FILE_ID")],  # information_schema.COLUMNS check
+    ]
     cur.fetchone.return_value = (1,)
-    cur.fetchall.return_value = []
 
-    executed_sql: list[str] = []
+    with patch("onix_automation.init_db.create_direct_connection", return_value=conn):
+        created = init_database(_dummy_db_cfg())
+    assert set(created) == APPROVED_SIX_TABLES
+    conn.commit.assert_called_once()
 
-    def execute_side_effect(sql: str, params: Any = None) -> None:
-        executed_sql.append(sql)
-        if "CREATE TABLE bad_syntax" in sql:
-            raise RuntimeError("Simulated MySQL syntax error")
+    # Non-empty DB -> refuses with SchemaInitError and never runs DDL
+    conn2 = MagicMock()
+    cur2 = MagicMock()
+    conn2.cursor.return_value = cur2
+    cur2.fetchall.return_value = [(TAB_SCAN,)]
 
-    cur.execute.side_effect = execute_side_effect
-
-    with patch("onix_automation.migrations.create_direct_connection", return_value=conn):
-        runner = MigrationRunner(_dummy_db_cfg(), tmp_path)
-        with pytest.raises(MigrationError, match="V002"):
-            runner.run()
-
-    assert any("SET status = 'FAILED'" in s for s in executed_sql)
-    assert not any("t3" in s for s in executed_sql)
-    assert any("RELEASE_LOCK" in s for s in executed_sql)
+    with (
+        patch("onix_automation.init_db.create_direct_connection", return_value=conn2),
+        pytest.raises(SchemaInitError, match="non-empty database"),
+    ):
+        init_database(_dummy_db_cfg())
+    assert cur2.execute.call_count == 1
+    conn2.commit.assert_not_called()
 
 
 def test_database_manager_ping_utc_reconnect_and_unique_pool_names() -> None:
@@ -314,31 +199,34 @@ def test_database_manager_no_blind_replay_on_commit_disconnect() -> None:
     assert calls["count"] == 1
 
 
-def test_sql_migrations_define_exact_six_tables_and_constraints() -> None:
-    all_sql = "\n".join(m.sql_text for m in discover_migrations(MIGRATIONS_DIR))
+def test_sql_schema_defines_exact_six_tables_and_constraints() -> None:
+    schema_sql = SCHEMA_FILE.read_text(encoding="utf-8")
     created_tables = set(
-        re.findall(r"CREATE TABLE IF NOT EXISTS\s+([a-zA-Z0-9_]+)", all_sql, re.IGNORECASE)
+        re.findall(
+            r"CREATE TABLE(?:\s+IF NOT EXISTS)?\s+([a-zA-Z0-9_]+)",
+            schema_sql,
+            re.IGNORECASE,
+        )
     )
     assert created_tables == APPROVED_SIX_TABLES
+    assert "schema_migrations" not in schema_sql
 
-    for mig in discover_migrations(MIGRATIONS_DIR):
-        stmts = split_sql_statements(mig.sql_text)
-        assert len(stmts) >= 1
-        for stmt in stmts:
-            if stmt.upper().startswith("CREATE TABLE"):
-                assert "ENGINE=InnoDB" in stmt
-                assert "CHARSET=utf8mb4" in stmt
-                assert "CHECK (" in stmt
+    stmts = split_sql_statements(schema_sql)
+    assert len(stmts) >= 7
+    for stmt in stmts:
+        if stmt.upper().startswith("CREATE TABLE"):
+            assert "ENGINE=InnoDB" in stmt
+            assert "CHARSET=utf8mb4" in stmt
+            assert "CHECK (" in stmt
 
-    assert "chk_file_history_attempt_positive" in all_sql
-    assert "chk_file_history_duration_nonneg" in all_sql
-    assert "chk_app_locks_lease_positive" in all_sql
-    assert "ONIX_GLOBAL_LOCK" in all_sql
-    assert "UTC_TIMESTAMP()" in all_sql
+    assert "chk_tab_file_history_attempt_positive" in schema_sql
+    assert "chk_tab_file_history_duration_nonneg" in schema_sql
+    assert "chk_tab_app_locks_lease_positive" in schema_sql
+    assert "ONIX_GLOBAL_LOCK" in schema_sql
+    assert "UTC_TIMESTAMP()" in schema_sql
 
 
 def test_grants_template_validation_and_least_privilege() -> None:
-    # Rejects missing DB_ALLOWED_HOST or placeholder passwords
     bad_env = {
         "DB_NAME": "onix_tracking",
         "DB_ALLOWED_HOST": "10.0.%",
@@ -388,15 +276,14 @@ def test_report_and_alert_queries_structure_and_b3_resume_semantics() -> None:
     assert "COALESCE(SUM(" in report_sql
     assert "UTC_TIMESTAMP()" in report_sql
     assert "UTC_TIMESTAMP()" in alerts_sql
-    assert "schema_migrations" in alerts_sql
+    assert "schema_migrations" not in alerts_sql
     assert "ONIX_GLOBAL_LOCK" in report_sql
-    assert "lease_sec" in alerts_sql
+    assert "LEASE_SEC" in alerts_sql
     assert "MISSING_OR_INVALID_GLOBAL_LOCK" in alerts_sql
 
-    # B3 must NOT require parent step_attempt to be SUCCESS (preserves item-level resume counts)
     b3_section = report_sql[report_sql.index("-- B3.") :]
-    assert "status = 'SUCCESS'" not in b3_section
-    assert "ul_inner.status IN ('SUCCESS', 'PARTIAL')" in b3_section
+    assert "STATUS = 'SUCCESS'" not in b3_section
+    assert "ul_inner.STATUS IN ('SUCCESS', 'PARTIAL')" in b3_section
 
     for tbl in APPROVED_SIX_TABLES:
         assert tbl in report_sql or tbl in alerts_sql
@@ -431,16 +318,14 @@ def _mysql_cfg_from_env(
 
 
 @pytest.mark.mysql_integration
-def test_mysql_integration_migrations_and_schema() -> None:
-    """Apply V001 on real MySQL 8 and verify 6 tables, InnoDB, utf8mb4, UTC, FKs."""
+def test_mysql_integration_schema_and_uppercase_columns() -> None:
+    """Verify exact 6 tables, InnoDB, utf8mb4, UTC, uppercase columns, and init-db refusal."""
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
 
     mig_cfg = _mysql_cfg_from_env("DB_MIGRATOR_USER", "DB_MIGRATOR_PASSWORD")
-    runner = MigrationRunner(db_cfg=mig_cfg, migrations_dir=MIGRATIONS_DIR)
-    runner.run()
-    # Second run must be idempotent (0 newly applied)
-    assert runner.run() == []
+    with pytest.raises(SchemaInitError, match="non-empty database"):
+        init_database(mig_cfg)
 
     app_cfg = _mysql_cfg_from_env("DB_USER", "DB_PASSWORD")
     db = DatabaseManager(app_cfg)
@@ -459,17 +344,22 @@ def test_mysql_integration_migrations_and_schema() -> None:
                 (app_cfg.database,),
             )
             table_meta = {name: (eng, coll) for name, eng, coll in cur.fetchall()}
-            assert set(table_meta.keys()) == APPROVED_SIX_TABLES | {"schema_migrations"}
+            assert set(table_meta.keys()) == APPROVED_SIX_TABLES
+            assert "schema_migrations" not in table_meta
             for name, (eng, coll) in table_meta.items():
                 assert eng == "InnoDB", f"{name} engine is {eng}"
                 assert coll == "utf8mb4_unicode_ci", f"{name} collation is {coll}"
 
-            cur.execute("SELECT version, status FROM schema_migrations ORDER BY version ASC")
-            assert cur.fetchall() == [(1, "APPLIED")]
+            cur.execute(
+                "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = %s AND BINARY COLUMN_NAME <> BINARY UPPER(COLUMN_NAME)",
+                (app_cfg.database,),
+            )
+            assert cur.fetchall() == []
 
             cur.execute(
-                "SELECT status, fence_token, lease_sec "
-                "FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                f"SELECT STATUS, FENCE_TOKEN, LEASE_SEC "
+                f"FROM {TAB_APP_LOCKS} WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             lock_status, token, lease = cur.fetchone()
             assert lock_status == "RELEASED"
@@ -491,98 +381,100 @@ def test_mysql_integration_check_constraints_and_foreign_keys() -> None:
     with db.connection() as conn:
         cur = conn.cursor()
         try:
-            # 1. Invalid statuses/types rejected by CHECK constraints
             with pytest.raises(MySQLError):
-                cur.execute(
-                    "INSERT INTO scan_runs (run_ref, status) " "VALUES ('RUN-BAD-STATUS', 'BOGUS')"
-                )
+                cur.execute(f"INSERT INTO {TAB_SCAN} (STATUS) VALUES ('BOGUS')")
             conn.rollback()
 
-            # Insert valid run -> file
-            cur.execute(
-                "INSERT INTO scan_runs (run_ref, status) " "VALUES ('RUN-CHK-TEST', 'RUNNING')"
-            )
+            cur.execute(f"INSERT INTO {TAB_SCAN} (STATUS) VALUES ('RUNNING')")
             run_id = cur.lastrowid
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO ftp_files "
-                    "(run_id, file_name, file_path, file_size, "
-                    "file_status, dedupe_key) "
-                    "VALUES (%s, 'a.zip', '/a.zip', 10, 'INVALID', %s)",
+                    f"INSERT INTO {TAB_FTO_FILES} "
+                    "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                    "FILE_STATUS, STATUS, DEDUPE_KEY) "
+                    "VALUES (%s, '/a.zip', 10, 'INVALID', 'SCHEDULED', %s)",
                     (run_id, "d" * 64),
+                )
+
+            # QUEUED is no longer accepted for STATUS (only SCHEDULED)
+            with pytest.raises(MySQLError):
+                cur.execute(
+                    f"INSERT INTO {TAB_FTO_FILES} "
+                    "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                    "FILE_STATUS, STATUS, DEDUPE_KEY) "
+                    "VALUES (%s, '/old_q.zip', 10, 'QUEUED', 'QUEUED', %s)",
+                    (run_id, "f" * 64),
                 )
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO ftp_files "
-                    "(run_id, file_name, file_path, file_size, "
-                    "file_status, status, retries, max_retries, dedupe_key) "
-                    "VALUES (%s, 'chk_bad.zip', '/chk_bad.zip', 100, 'QUEUED', 'QUEUED', 4, 3, %s)",
+                    f"INSERT INTO {TAB_FTO_FILES} "
+                    "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                    "FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                    "VALUES (%s, '/chk_bad.zip', 100, "
+                    "'QUEUED', 'SCHEDULED', 4, 3, %s)",
                     (run_id, "e" * 64),
                 )
 
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, "
-                "file_status, status, retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'chk.zip', '/chk.zip', 100, 'QUEUED', 'QUEUED', 0, 3, %s)",
+                f"INSERT INTO {TAB_FTO_FILES} "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                "FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, '/chk.zip', 100, 'QUEUED', 'SCHEDULED', 0, 3, %s)",
                 (run_id, "c" * 64),
             )
             file_id = cur.lastrowid
 
-            # CHECK constraints: attempt_no >= 1, duration_sec >= 0, lease_sec > 0
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO file_history "
-                    "(file_id, run_id, kind, name, attempt_no, status) "
+                    f"INSERT INTO {TAB_FILE_HISTORY} "
+                    "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS) "
                     "VALUES (%s, %s, 'STEP', 'DOWNLOAD', 0, 'RUNNING')",
                     (file_id, run_id),
                 )
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO file_history "
-                    "(file_id, run_id, kind, name, attempt_no, status, duration_sec) "
+                    f"INSERT INTO {TAB_FILE_HISTORY} "
+                    "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS, DURATION_SEC) "
                     "VALUES (%s, %s, 'STEP', 'DOWNLOAD', 1, 'SUCCESS', -5)",
                     (file_id, run_id),
                 )
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    "INSERT INTO app_locks (lock_name, status, lease_sec) "
+                    f"INSERT INTO {TAB_APP_LOCKS} (LOCK_NAME, STATUS, LEASE_SEC) "
                     "VALUES ('TEMP_BAD_LOCK', 'RELEASED', 0)"
                 )
 
-            # ON DELETE RESTRICT: cannot delete run referenced by ftp_files
             with pytest.raises(MySQLError):
-                cur.execute("DELETE FROM scan_runs WHERE run_id = %s", (run_id,))
+                cur.execute(f"DELETE FROM {TAB_SCAN} WHERE RUN_ID = %s", (run_id,))
 
-            # ON DELETE SET NULL: deleting file_items sets update_logs.item_id to NULL
             cur.execute(
-                "INSERT INTO file_history "
-                "(file_id, run_id, kind, name, attempt_no, status) "
+                f"INSERT INTO {TAB_FILE_HISTORY} "
+                "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS) "
                 "VALUES (%s, %s, 'STEP', 'ONIX_ENGINE', 1, 'SUCCESS')",
                 (file_id, run_id),
             )
             hist_id = cur.lastrowid
             cur.execute(
-                "INSERT INTO file_items "
-                "(file_id, kind, name, path, path_hash, size, status) "
+                f"INSERT INTO {TAB_FILE_ITEMS} "
+                "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, STATUS) "
                 "VALUES (%s, 'XML', 'a.xml', 'a.xml', %s, 10, 'COMPLETED')",
                 (file_id, "a" * 64),
             )
             item_id = cur.lastrowid
             cur.execute(
-                "INSERT INTO update_logs "
-                "(file_id, history_id, item_id, component, target_table, status) "
-                "VALUES (%s, %s, %s, 'ONIX_ENGINE', 'books', 'SUCCESS')",
-                (file_id, hist_id, item_id),
+                f"INSERT INTO {TAB_UPDATE_LOGS} "
+                "(HISTORY_ID, ITEM_ID, COMPONENT, TARGET_TABLE, STATUS) "
+                "VALUES (%s, %s, 'ONIX_ENGINE', 'books', 'SUCCESS')",
+                (hist_id, item_id),
             )
             log_id = cur.lastrowid
-            cur.execute("DELETE FROM file_items WHERE item_id = %s", (item_id,))
+            cur.execute(f"DELETE FROM {TAB_FILE_ITEMS} WHERE ITEM_ID = %s", (item_id,))
             cur.execute(
-                "SELECT item_id FROM update_logs WHERE log_id = %s",
+                f"SELECT ITEM_ID FROM {TAB_UPDATE_LOGS} WHERE LOG_ID = %s",
                 (log_id,),
             )
             assert cur.fetchone()[0] is None
@@ -645,19 +537,15 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
     with db.connection() as conn:
         cur = conn.cursor()
         try:
-            # 1. Empty registry returns 0 (not NULL) in A1
             cur.execute(report_stmts[0])
             empty_summary = cur.fetchone()
             assert empty_summary == (0, 0, 0, 0, 0, 0)
 
-            # 2. Controlled test data covering all statuses + B3 item-level resume
-            cur.execute(
-                "INSERT INTO scan_runs (run_ref, status) " "VALUES ('RUN-RPT-1', 'RUNNING')"
-            )
+            cur.execute(f"INSERT INTO {TAB_SCAN} (STATUS) VALUES ('RUNNING')")
             run_id = cur.lastrowid
 
             specs = [
-                ("f_queued.zip", "QUEUED", "QUEUED", "1" * 64),
+                ("f_queued.zip", "QUEUED", "SCHEDULED", "1" * 64),
                 ("f_ok.zip", "DOWNLOADED", "COMPLETED", "2" * 64),
                 ("f_hold.zip", "FAILED", "HOLD", "3" * 64),
                 ("f_dup.zip", "DUPLICATE", "SKIPPED", "4" * 64),
@@ -667,86 +555,83 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
             for fname, fstat, pstat, dkey in specs:
                 if pstat == "RUNNING":
                     cur.execute(
-                        "INSERT INTO ftp_files "
-                        "(run_id, file_name, file_path, file_size, "
-                        "file_status, status, dedupe_key, started_at, heartbeat_at) "
-                        "VALUES (%s, %s, %s, 500, %s, 'RUNNING', %s, "
+                        f"INSERT INTO {TAB_FTO_FILES} "
+                        "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                        "FILE_STATUS, STATUS, DEDUPE_KEY, STARTED_AT, HEARTBEAT_AT) "
+                        "VALUES (%s, %s, 500, %s, 'RUNNING', %s, "
                         "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 3600 SECOND), "
                         "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND))",
-                        (run_id, fname, f"/{fname}", fstat, dkey),
+                        (run_id, f"/{fname}", fstat, dkey),
                     )
                 elif pstat == "COMPLETED":
                     cur.execute(
-                        "INSERT INTO ftp_files "
-                        "(run_id, file_name, file_path, file_size, "
-                        "file_status, status, dedupe_key, completed_at) "
-                        "VALUES (%s, %s, %s, 500, %s, 'COMPLETED', %s, UTC_TIMESTAMP())",
-                        (run_id, fname, f"/{fname}", fstat, dkey),
+                        f"INSERT INTO {TAB_FTO_FILES} "
+                        "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                        "FILE_STATUS, STATUS, DEDUPE_KEY, COMPLETED_AT) "
+                        "VALUES (%s, %s, 500, %s, 'COMPLETED', %s, UTC_TIMESTAMP())",
+                        (run_id, f"/{fname}", fstat, dkey),
                     )
                 else:
                     cur.execute(
-                        "INSERT INTO ftp_files "
-                        "(run_id, file_name, file_path, file_size, "
-                        "file_status, status, dedupe_key, error_msg) "
-                        "VALUES (%s, %s, %s, 500, %s, %s, %s, 'err')",
-                        (run_id, fname, f"/{fname}", fstat, pstat, dkey),
+                        f"INSERT INTO {TAB_FTO_FILES} "
+                        "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                        "FILE_STATUS, STATUS, DEDUPE_KEY, ERROR_MSG) "
+                        "VALUES (%s, %s, 500, %s, %s, %s, 'err')",
+                        (run_id, f"/{fname}", fstat, pstat, dkey),
                     )
                 fids[fname] = cur.lastrowid
 
-            # B3 item-level resume scenario on f_ok.zip:
-            # Attempt 1 (FAILED) succeeded on item_1, Attempt 2 (SUCCESS) succeeded on item_2
             cur.execute(
-                "INSERT INTO file_items "
-                "(file_id, kind, name, path, path_hash, size, status) "
+                f"INSERT INTO {TAB_FILE_ITEMS} "
+                "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, STATUS) "
                 "VALUES (%s, 'XML', 'i1.xml', 'i1.xml', %s, 10, 'COMPLETED')",
                 (fids["f_ok.zip"], "a" * 64),
             )
             item1_id = cur.lastrowid
             cur.execute(
-                "INSERT INTO file_items "
-                "(file_id, kind, name, path, path_hash, size, status) "
+                f"INSERT INTO {TAB_FILE_ITEMS} "
+                "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, STATUS) "
                 "VALUES (%s, 'XML', 'i2.xml', 'i2.xml', %s, 10, 'COMPLETED')",
                 (fids["f_ok.zip"], "b" * 64),
             )
             item2_id = cur.lastrowid
 
             cur.execute(
-                "INSERT INTO file_history "
-                "(file_id, run_id, kind, name, attempt_no, status) "
+                f"INSERT INTO {TAB_FILE_HISTORY} "
+                "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS) "
                 "VALUES (%s, %s, 'STEP', 'ONIX_ENGINE', 1, 'FAILED')",
                 (fids["f_ok.zip"], run_id),
             )
             att1_id = cur.lastrowid
             cur.execute(
-                "INSERT INTO file_history "
-                "(file_id, run_id, kind, name, attempt_no, status) "
+                f"INSERT INTO {TAB_FILE_HISTORY} "
+                "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS) "
                 "VALUES (%s, %s, 'STEP', 'ONIX_ENGINE', 2, 'SUCCESS')",
                 (fids["f_ok.zip"], run_id),
             )
             att2_id = cur.lastrowid
 
             cur.execute(
-                "INSERT INTO update_logs "
-                "(file_id, history_id, item_id, component, target_table, "
-                "inserted, updated, skipped, status) "
-                "VALUES (%s, %s, %s, 'ONIX_ENGINE', 'books', 10, 2, 1, 'SUCCESS')",
-                (fids["f_ok.zip"], att1_id, item1_id),
+                f"INSERT INTO {TAB_UPDATE_LOGS} "
+                "(HISTORY_ID, ITEM_ID, COMPONENT, TARGET_TABLE, "
+                "INSERTED, UPDATED, SKIPPED, STATUS) "
+                "VALUES (%s, %s, 'ONIX_ENGINE', 'books', 10, 2, 1, 'SUCCESS')",
+                (att1_id, item1_id),
             )
             cur.execute(
-                "INSERT INTO update_logs "
-                "(file_id, history_id, item_id, component, target_table, "
-                "inserted, updated, skipped, status) "
-                "VALUES (%s, %s, %s, 'ONIX_ENGINE', 'books', 5, 1, 0, 'SUCCESS')",
-                (fids["f_ok.zip"], att2_id, item2_id),
+                f"INSERT INTO {TAB_UPDATE_LOGS} "
+                "(HISTORY_ID, ITEM_ID, COMPONENT, TARGET_TABLE, "
+                "INSERTED, UPDATED, SKIPPED, STATUS) "
+                "VALUES (%s, %s, 'ONIX_ENGINE', 'books', 5, 1, 0, 'SUCCESS')",
+                (att2_id, item2_id),
             )
             cur.execute(
-                "INSERT INTO file_history "
-                "(file_id, run_id, kind, name, message) "
+                f"INSERT INTO {TAB_FILE_HISTORY} "
+                "(FILE_ID, RUN_ID, KIND, NAME, MESSAGE) "
                 "VALUES (%s, %s, 'EVENT', 'MOVED_TO_HOLD', 'test hold')",
                 (fids["f_hold.zip"], run_id),
             )
 
-            # Execute all manager_report.sql queries
             cur.execute(report_stmts[0])  # A1
             assert cur.fetchone() == (5, 1, 1, 1, 1, 1)
 
@@ -758,7 +643,6 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
             b3_rows = cur.fetchall()
             assert b3_rows == [("ONIX_ENGINE", "books", 2, 15, 3, 1)]
 
-            # Execute all alerts.sql queries
             cur.execute(alert_stmts[0])  # HOLD
             assert len(cur.fetchall()) == 1
             cur.execute(alert_stmts[2])  # stuck RUNNING
@@ -795,13 +679,11 @@ def test_mysql_integration_grants_enforcement() -> None:
                 app_cur.execute("CREATE TABLE should_fail_priv (id INT)")
             assert exc_app.value.errno == 1142
 
-            rep_cur.execute("SELECT COUNT(*) FROM app_locks")
+            rep_cur.execute(f"SELECT COUNT(*) FROM {TAB_APP_LOCKS}")
             assert rep_cur.fetchone()[0] == 1
 
             with pytest.raises(MySQLError) as exc_rep:
-                rep_cur.execute(
-                    "INSERT INTO scan_runs (run_ref, status) " "VALUES ('RUN-DENIED', 'RUNNING')"
-                )
+                rep_cur.execute(f"INSERT INTO {TAB_SCAN} (STATUS) VALUES ('RUNNING')")
             assert exc_rep.value.errno == 1142
         finally:
             app_cur.close()

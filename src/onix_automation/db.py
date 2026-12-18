@@ -30,7 +30,7 @@ DISCONNECT_ERRNOS = {2006, 2013, 2055}  # server gone away, lost connection
 
 # Conn kwargs.
 def _conn_kwargs(cfg: DbConfig) -> dict[str, Any]:
-    return {
+    kwargs: dict[str, Any] = {
         "host": cfg.host,
         "port": cfg.port,
         "database": cfg.database,
@@ -43,6 +43,11 @@ def _conn_kwargs(cfg: DbConfig) -> dict[str, Any]:
         "time_zone": "+00:00",
         "client_flags": [ClientFlag.FOUND_ROWS],
     }
+    if cfg.ssl_ca:
+        kwargs["ssl_ca"] = cfg.ssl_ca
+        kwargs["ssl_verify_cert"] = True
+        kwargs["ssl_verify_identity"] = cfg.ssl_verify_identity
+    return kwargs
 
 
 # Create a standalone MySQL connection (not pooled) with UTC session timezone.
@@ -80,8 +85,20 @@ class DatabaseManager:
     # Borrow a pooled connection, ensure it is healthy, and set UTC timezone.
     @contextmanager
     def connection(self) -> Iterator[mysql.connector.MySQLConnection]:
-        """Borrow a pooled connection, ensure it is healthy, and set UTC timezone."""
-        conn = self._pool.get_connection()
+        """Borrow a pooled connection, waiting briefly on pool exhaustion, and set UTC."""
+        wait_cap = min(5.0, max(0.5, float(self.cfg.connect_timeout)))
+        deadline = time.monotonic() + wait_cap
+        delay = 0.05
+        while True:
+            try:
+                conn = self._pool.get_connection()
+                break
+            except PoolError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2.0, 0.25)
         try:
             if not conn.is_connected():
                 conn.reconnect(attempts=1, delay=0)

@@ -5,20 +5,20 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from mysql.connector import Error as MySQLError
 
-from onix_automation.alerts import send_alert_webhook
-from onix_automation.config import OrchestratorConfig
+from onix_automation.alerts import send_alert_webhook, send_event_alert_email
+from onix_automation.config import EmailConfig, OrchestratorConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.errors import RetryableError
 from onix_automation.events import record_event
 from onix_automation.ftp_client import FtpClient, RemoteFileInfo
 from onix_automation.ordering import extract_filename_sequence, file_ordering_key
+from onix_automation.tables import TAB_FTO_FILES, TAB_SCAN
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,7 @@ class ScanResult:
     registered_files: tuple[RegisteredFileSummary, ...] = ()
     failed_registrations: tuple[RegistrationFailure, ...] = ()
     unstable_files: tuple[str, ...] = ()
+    ignored_entries: tuple[str, ...] = ()
 
 
 # Compute SHA-256 dedupe_key using whole-second UTC mtime (or '' if None).
@@ -83,28 +84,51 @@ def create_automation_run(
     *,
     run_ref_prefix: str = "RUN",
 ) -> tuple[int, str]:
-    """Create a new RUNNING row in scan_runs using SQL UTC_TIMESTAMP()."""
-    run_ref = f"{run_ref_prefix}-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+    """Create a new RUNNING row in tab_scan using SQL UTC_TIMESTAMP()."""
 
     # Run this database operation inside a retryable transaction.
     def _op(conn: object) -> tuple[int, str]:
         cur = conn.cursor()  # type: ignore[attr-defined]
         try:
             cur.execute(
-                "INSERT INTO scan_runs (run_ref, status, started_at) "
-                "VALUES (%s, 'RUNNING', UTC_TIMESTAMP())",
-                (run_ref,),
+                f"INSERT INTO {TAB_SCAN} (STATUS, STARTED_AT) "
+                "VALUES ('RUNNING', UTC_TIMESTAMP())",
             )
-            return int(cur.lastrowid), run_ref
+            run_id = int(cur.lastrowid)
+            return run_id, f"{run_ref_prefix}-{run_id}"
         finally:
             cur.close()
 
     return db.run_with_retry(_op, operation_name="create_automation_run")
 
 
-# Filter zips.
-def _filter_zips(entries: list[RemoteFileInfo]) -> dict[str, RemoteFileInfo]:
-    return {e.remote_path: e for e in entries if e.name.lower().endswith(".zip")}
+# Filter zips / allowed extensions (excluding 0-byte files).
+def _filter_zips(
+    entries: list[RemoteFileInfo],
+    allowed_extensions: tuple[str, ...] = (".zip",),
+) -> dict[str, RemoteFileInfo]:
+    exts = tuple(e.lower() for e in allowed_extensions)
+    return {e.remote_path: e for e in entries if e.name.lower().endswith(exts) and e.size > 0}
+
+
+def _collect_ignored_entries(
+    entries: list[RemoteFileInfo],
+    *,
+    ignored_dirs: list[str],
+    allowed_extensions: tuple[str, ...] = (".zip",),
+) -> list[str]:
+    exts = tuple(e.lower() for e in allowed_extensions)
+    ignored: list[str] = []
+    for d in ignored_dirs:
+        ignored.append(f"subfolder:{d}")
+    for e in entries:
+        if e.name.startswith(".onix_clock_probe_"):
+            continue
+        if not e.name.lower().endswith(exts):
+            ignored.append(f"non_zip:{e.remote_path}")
+        elif e.size == 0:
+            ignored.append(f"zero_byte:{e.remote_path}")
+    return sorted(dict.fromkeys(ignored))
 
 
 # Is stable.
@@ -146,7 +170,7 @@ def _lookup_known_dedupe_keys(
             cur = conn.cursor()  # type: ignore[attr-defined]
             try:
                 cur.execute(
-                    f"SELECT dedupe_key FROM ftp_files WHERE dedupe_key IN ({_ph})",
+                    f"SELECT DEDUPE_KEY FROM {TAB_FTO_FILES} WHERE DEDUPE_KEY IN ({_ph})",
                     tuple(_chunk),
                 )
                 return [str(r[0]) for r in cur.fetchall()]
@@ -170,9 +194,33 @@ def scan_and_register(
     ftp_scan_max_seconds: int = 120,
     ftp_warn_file_count: int = 5000,
     continue_on_registration_error: bool = False,
+    ftp_clock_offset_auto: bool = False,
+    ftp_allowed_extensions: tuple[str, ...] | None = None,
+    email_cfg: EmailConfig | None = None,
 ) -> ScanResult:
     """Scan FTP twice for stable ZIP files and register new files idempotently."""
     scan_deadline = time.monotonic() + ftp_scan_max_seconds
+    ftp_cfg = getattr(ftp_client, "cfg", None)
+    raw_cfg_exts = getattr(ftp_cfg, "allowed_extensions", None)
+    if ftp_allowed_extensions is not None:
+        allowed_exts = ftp_allowed_extensions
+    elif isinstance(raw_cfg_exts, tuple | list):
+        allowed_exts = tuple(raw_cfg_exts)
+    else:
+        allowed_exts = (".zip",)
+    effective_offset = ftp_clock_offset_seconds
+    if ftp_clock_offset_auto and effective_offset == 0:
+        detect_fn = getattr(ftp_client, "detect_clock_offset_seconds", None)
+        if callable(detect_fn):
+            try:
+                effective_offset = int(detect_fn())
+            except Exception as exc:
+                logger.warning("FTP auto clock offset detection failed: %s", exc)
+    raw_remote_dir = getattr(ftp_cfg, "remote_dir", None)
+    remote_dir_label = raw_remote_dir if isinstance(raw_remote_dir, str) else "/incoming"
+    raw_ignored_dirs = getattr(ftp_client, "last_ignored_dirs", None)
+    ignored_dirs_list = list(raw_ignored_dirs) if isinstance(raw_ignored_dirs, list | tuple) else []
+
     first_entries = ftp_client.list_files()
     if len(first_entries) > ftp_warn_file_count:
         logger.warning(
@@ -181,10 +229,31 @@ def scan_and_register(
             len(first_entries),
             ftp_warn_file_count,
         )
-    first_snapshot = _filter_zips(first_entries)
+    first_snapshot = _filter_zips(first_entries, allowed_exts)
     if not first_snapshot:
-        _record_scan_telemetry(db, run_id, len(first_entries), 0)
-        return ScanResult(0, 0, 0, 0, 0, total_entries_seen=len(first_entries), clock_skew_count=0)
+        ignored_first = _collect_ignored_entries(
+            first_entries,
+            ignored_dirs=ignored_dirs_list,
+            allowed_extensions=allowed_exts,
+        )
+        if ignored_first:
+            _emit_unexpected_entries_alert(
+                ftp_client=ftp_client,
+                email_cfg=email_cfg,
+                remote_dir=remote_dir_label,
+                ignored_entries=ignored_first,
+            )
+        _record_scan_telemetry(db, run_id, 0)
+        return ScanResult(
+            0,
+            0,
+            0,
+            0,
+            0,
+            total_entries_seen=len(first_entries),
+            clock_skew_count=0,
+            ignored_entries=tuple(ignored_first),
+        )
 
     has_missing_mtime = any(f.modified_at is None for f in first_snapshot.values())
     wait_seconds = (
@@ -204,7 +273,16 @@ def scan_and_register(
     second_entries = ftp_client.list_files()
     if time.monotonic() > scan_deadline:
         raise RetryableError(f"FTP scan exceeded FTP_SCAN_MAX_SECONDS={ftp_scan_max_seconds}s")
-    second_snapshot = _filter_zips(second_entries)
+    second_snapshot = _filter_zips(second_entries, allowed_exts)
+    raw_ignored_dirs_2 = getattr(ftp_client, "last_ignored_dirs", None)
+    ignored_dirs_list_2 = (
+        list(raw_ignored_dirs_2) if isinstance(raw_ignored_dirs_2, list | tuple) else []
+    )
+    ignored_entries = _collect_ignored_entries(
+        second_entries,
+        ignored_dirs=ignored_dirs_list_2,
+        allowed_extensions=allowed_exts,
+    )
     now_utc = datetime.now(UTC)
 
     stable_files: list[RemoteFileInfo] = []
@@ -219,7 +297,7 @@ def scan_and_register(
             logger.info("Skipping %s: appeared mid-scan (unstable)", second_info.name)
             continue
         if second_info.modified_at is not None:
-            effective_mtime = second_info.modified_at + timedelta(seconds=ftp_clock_offset_seconds)
+            effective_mtime = second_info.modified_at + timedelta(seconds=effective_offset)
             skew = (effective_mtime - now_utc).total_seconds()
             if skew > 60:
                 clock_skew_count += 1
@@ -233,7 +311,7 @@ def scan_and_register(
             second_info,
             now_utc=now_utc,
             stable_age_seconds=orch_cfg.stable_age_seconds,
-            clock_offset_seconds=ftp_clock_offset_seconds,
+            clock_offset_seconds=effective_offset,
         ):
             skipped_unstable += 1
             unstable_files.append(second_info.name)
@@ -287,19 +365,22 @@ def scan_and_register(
             _mtime: str | None = mtime_sql,
             _seq: int | None = seq,
         ) -> bool:
+            if not _info.name or len(_info.name) > 255:
+                raise ValueError(
+                    f"Filename exceeds maximum 255 characters or is empty: {_info.name!r}"
+                )
             cur = conn.cursor()  # type: ignore[attr-defined]
             try:
                 try:
                     cur.execute(
-                        "INSERT INTO ftp_files "
-                        "(run_id, file_name, file_path, file_size, file_seq, "
-                        "remote_mtime, found_at, file_status, status, retries, "
-                        "max_retries, dedupe_key) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
-                        "'QUEUED', 'QUEUED', 0, %s, %s)",
+                        f"INSERT INTO {TAB_FTO_FILES} "
+                        "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, "
+                        "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, "
+                        "MAX_RETRIES, DEDUPE_KEY) "
+                        "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
+                        "'QUEUED', 'SCHEDULED', 0, %s, %s)",
                         (
                             run_id,
-                            _info.name,
                             _info.remote_path,
                             _info.size,
                             _seq,
@@ -368,17 +449,31 @@ def scan_and_register(
         else:
             already_registered += 1
 
-    _record_scan_telemetry(db, run_id, len(second_entries), clock_skew_count)
+    _record_scan_telemetry(db, run_id, clock_skew_count)
     if clock_skew_count > 0:
+        skew_summary = f"FTP clock skew suspected on {clock_skew_count} file(s) in run_id={run_id}"
         send_alert_webhook(
             ftp_client.alert_webhook_url,
             event_type="FTP_CLOCK_SKEW",
             file_id=0,
-            file_name=ftp_client.cfg.remote_dir,
-            error_summary=(
-                f"FTP clock skew suspected on {clock_skew_count} file(s) in run_id={run_id}"
-            ),
+            file_name=remote_dir_label,
+            error_summary=skew_summary,
             dedupe_key=f"FTP_CLOCK_SKEW:{run_id}",
+        )
+        send_event_alert_email(
+            email_cfg,
+            event_type="FTP_CLOCK_SKEW",
+            file_id=0,
+            file_name=remote_dir_label,
+            error_summary=skew_summary,
+            dedupe_key=f"FTP_CLOCK_SKEW:{remote_dir_label}",
+        )
+    if ignored_entries:
+        _emit_unexpected_entries_alert(
+            ftp_client=ftp_client,
+            email_cfg=email_cfg,
+            remote_dir=remote_dir_label,
+            ignored_entries=ignored_entries,
         )
     return ScanResult(
         total_zip_seen=len(second_snapshot),
@@ -391,6 +486,39 @@ def scan_and_register(
         registered_files=tuple(registered_files),
         failed_registrations=tuple(failed_registrations),
         unstable_files=tuple(unstable_files),
+        ignored_entries=tuple(ignored_entries),
+    )
+
+
+def _emit_unexpected_entries_alert(
+    *,
+    ftp_client: FtpClient,
+    email_cfg: EmailConfig | None,
+    remote_dir: str,
+    ignored_entries: list[str],
+) -> None:
+    if not ignored_entries:
+        return
+    preview = ", ".join(ignored_entries[:10])
+    msg = f"Ignored {len(ignored_entries)} unexpected FTP entry(s) in {remote_dir}: {preview}"
+    logger.warning(msg)
+    digest = hashlib.sha256("|".join(sorted(ignored_entries)).encode("utf-8")).hexdigest()
+    dedupe_key = f"FTP_UNEXPECTED_ENTRY:{digest}"
+    send_alert_webhook(
+        ftp_client.alert_webhook_url,
+        event_type="FTP_UNEXPECTED_ENTRY",
+        file_id=0,
+        file_name=remote_dir,
+        error_summary=msg,
+        dedupe_key=dedupe_key,
+    )
+    send_event_alert_email(
+        email_cfg,
+        event_type="FTP_UNEXPECTED_ENTRY",
+        file_id=0,
+        file_name=remote_dir,
+        error_summary=msg,
+        dedupe_key=dedupe_key,
     )
 
 
@@ -398,7 +526,6 @@ def scan_and_register(
 def _record_scan_telemetry(
     db: DatabaseManager,
     run_id: int,
-    ftp_entries_seen: int,
     clock_skew_count: int,
 ) -> None:
     # Run this database operation inside a retryable transaction.
@@ -406,8 +533,8 @@ def _record_scan_telemetry(
         cur = conn.cursor()  # type: ignore[attr-defined]
         try:
             cur.execute(
-                "UPDATE scan_runs " "SET ftp_entries = %s, clock_skew = %s " "WHERE run_id = %s",
-                (ftp_entries_seen, clock_skew_count, run_id),
+                f"UPDATE {TAB_SCAN} SET CLOCK_SKEW = %s WHERE RUN_ID = %s",
+                (clock_skew_count, run_id),
             )
         finally:
             cur.close()

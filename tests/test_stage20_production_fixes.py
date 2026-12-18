@@ -374,8 +374,10 @@ def test_issue4_db_error_classification_and_run_once_isolation(
             cur = MagicMock()
 
             def _exec(sql: str, params=None) -> None:
-                if "INSERT INTO ftp_files" in sql and params:
-                    fname = params[1]
+                if "INSERT INTO tab_fto_files" in sql and params:
+                    import posixpath
+
+                    fname = posixpath.basename(str(params[1]))
                     if "bad" in fname:
                         raise MySQLError(errno=1406, msg="Data too long")
                     self.inserted.append(fname)
@@ -590,21 +592,20 @@ def test_issue7_consistent_found_rows_pooled_and_direct(
         with db.connection() as pconn:
             pcur = pconn.cursor()
             pcur.execute(
-                "INSERT INTO scan_runs (run_ref, status, started_at) "
-                "VALUES ('RUN-F7', 'RUNNING', UTC_TIMESTAMP())"
+                "INSERT INTO tab_scan (STATUS, STARTED_AT) VALUES ('RUNNING', UTC_TIMESTAMP())"
             )
             run_id = int(pcur.lastrowid)
             pcur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, found_at, file_status, "
-                "status, retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'f7.add.zip', '/incoming/f7.add.zip', 10, "
-                "UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', 0, 2, 'dk-f7')",
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, FOUND_AT, FILE_STATUS, "
+                "STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, '/incoming/f7.add.zip', 10, "
+                "UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 2, 'dk-f7')",
                 (run_id,),
             )
             file_id = int(pcur.lastrowid)
             pcur.execute(
-                "INSERT INTO file_items (file_id, kind, name, path, size, checksum, status) "
+                "INSERT INTO tab_file_items (FILE_ID, KIND, NAME, PATH, SIZE, CHECKSUM, STATUS) "
                 "VALUES (%s, 'SOURCE_ZIP', 'f7.add.zip', "
                 "'/arch/f7.add.zip', 10, 'abc', 'COMPLETED')",
                 (file_id,),
@@ -612,7 +613,7 @@ def test_issue7_consistent_found_rows_pooled_and_direct(
             pconn.commit()
             # Same-value UPDATE on pooled connection must return rowcount == 1
             pcur.execute(
-                "UPDATE file_items SET path = %s WHERE file_id = %s AND kind = 'SOURCE_ZIP'",
+                "UPDATE tab_file_items SET PATH = %s WHERE FILE_ID = %s AND KIND = 'SOURCE_ZIP'",
                 ("/arch/f7.add.zip", file_id),
             )
             assert pcur.rowcount == 1
@@ -622,7 +623,7 @@ def test_issue7_consistent_found_rows_pooled_and_direct(
         try:
             dcur = dconn.cursor()
             dcur.execute(
-                "UPDATE file_items SET path = %s WHERE file_id = %s AND kind = 'SOURCE_ZIP'",
+                "UPDATE tab_file_items SET PATH = %s WHERE FILE_ID = %s AND KIND = 'SOURCE_ZIP'",
                 ("/arch/f7.add.zip", file_id),
             )
             assert dcur.rowcount == 1

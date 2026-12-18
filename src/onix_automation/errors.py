@@ -13,6 +13,10 @@ class RetryableError(OnixAutomationError):
     """Raised for transient failures eligible for retry with backoff."""
 
 
+class NetworkRetryableError(RetryableError):
+    """Raised for transient FTP/network/connectivity failures with extended retry budget."""
+
+
 class NonRetryableError(OnixAutomationError):
     """Raised for permanent failures that move the file to HOLD immediately."""
 

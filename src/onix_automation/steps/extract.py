@@ -14,6 +14,7 @@ from typing import Any
 from onix_automation.errors import NonRetryableError, RetryableError
 from onix_automation.steps import StepContext, sha256_file
 from onix_automation.steps.zip_validate import validate_zip_archive
+from onix_automation.tables import TAB_FILE_ITEMS
 
 logger = logging.getLogger(__name__)
 
@@ -243,20 +244,20 @@ def run_extract(ctx: StepContext) -> int | None:
                     item_checksum,
                 ) in extracted_records:
                     cur.execute(
-                        "INSERT INTO file_items "
-                        "(file_id, kind, name, path, path_hash, size, checksum, "
-                        "status, created_at) "
+                        f"INSERT INTO {TAB_FILE_ITEMS} "
+                        "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, CHECKSUM, "
+                        "STATUS, CREATED_AT) "
                         "VALUES (%s, %s, %s, %s, %s, %s, %s, 'EXTRACTED', UTC_TIMESTAMP()) "
                         "ON DUPLICATE KEY UPDATE "
-                        "name = VALUES(name), "
-                        "kind = VALUES(kind), "
-                        "path = VALUES(path), "
-                        "size = VALUES(size), "
-                        "status = IF(checksum <> VALUES(checksum) OR checksum IS NULL "
-                        "OR status <> 'COMPLETED', 'EXTRACTED', 'COMPLETED'), "
-                        "error_msg = IF(checksum <> VALUES(checksum) OR checksum IS NULL "
-                        "OR status <> 'COMPLETED', NULL, error_msg), "
-                        "checksum = VALUES(checksum)",
+                        "NAME = VALUES(NAME), "
+                        "KIND = VALUES(KIND), "
+                        "PATH = VALUES(PATH), "
+                        "SIZE = VALUES(SIZE), "
+                        "STATUS = IF(CHECKSUM <> VALUES(CHECKSUM) OR CHECKSUM IS NULL "
+                        "OR STATUS <> 'COMPLETED', 'EXTRACTED', 'COMPLETED'), "
+                        "ERROR_MSG = IF(CHECKSUM <> VALUES(CHECKSUM) OR CHECKSUM IS NULL "
+                        "OR STATUS <> 'COMPLETED', NULL, ERROR_MSG), "
+                        "CHECKSUM = VALUES(CHECKSUM)",
                         (
                             ctx.file_id,
                             item_type,
@@ -270,25 +271,25 @@ def run_extract(ctx: StepContext) -> int | None:
                     if item_type == "XML":
                         final_item_path = str(target_dir / rel_path)
                         cur.execute(
-                            "SELECT item_id FROM file_items "
-                            "WHERE file_id = %s "
-                            "AND kind = 'EXTRACTED_XML' AND path = %s "
+                            f"SELECT ITEM_ID FROM {TAB_FILE_ITEMS} "
+                            "WHERE FILE_ID = %s "
+                            "AND KIND = 'EXTRACTED_XML' AND PATH = %s "
                             "LIMIT 1",
                             (ctx.file_id, final_item_path),
                         )
                         existing_art = cur.fetchone()
                         if existing_art is not None:
                             cur.execute(
-                                "UPDATE file_items "
-                                "SET size = %s, checksum = %s "
-                                "WHERE item_id = %s",
+                                f"UPDATE {TAB_FILE_ITEMS} "
+                                "SET SIZE = %s, CHECKSUM = %s "
+                                "WHERE ITEM_ID = %s",
                                 (item_size, item_checksum, existing_art[0]),
                             )
                         else:
                             cur.execute(
-                                "INSERT INTO file_items "
-                                "(file_id, kind, name, path, path_hash, size, "
-                                "checksum, status, created_at) "
+                                f"INSERT INTO {TAB_FILE_ITEMS} "
+                                "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, "
+                                "CHECKSUM, STATUS, CREATED_AT) "
                                 "VALUES (%s, 'EXTRACTED_XML', %s, %s, NULL, %s, "
                                 "%s, NULL, UTC_TIMESTAMP())",
                                 (

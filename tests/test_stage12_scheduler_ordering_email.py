@@ -32,9 +32,9 @@ from onix_automation.email_notifier import (
     send_email_via_smtp,
 )
 from onix_automation.errors import ConfigError
+from onix_automation.file_scheduler import build_pick_query
 from onix_automation.ftp_client import RemoteFileInfo
 from onix_automation.ordering import extract_filename_sequence, file_ordering_key
-from onix_automation.queue import build_pick_query
 from onix_automation.scanner import ScanResult, scan_and_register
 from onix_automation.scheduler import ScheduledFtpScanner
 
@@ -66,12 +66,15 @@ class _FakeCursor:
         self.rowcount = 0
         self._rows = []
 
-        if norm.startswith("SELECT dedupe_key FROM ftp_files WHERE dedupe_key IN"):
+        if norm.startswith("SELECT DEDUPE_KEY FROM tab_fto_files WHERE DEDUPE_KEY IN"):
             self._rows = [(k,) for k in params if k in self._state.dedupe_keys]
             return
 
-        if norm.startswith(("INSERT INTO ftp_files", "INSERT IGNORE INTO ftp_files")):
-            run_id, fname, fpath, fsize, seq, fmtime, max_retries, dedupe_key = params
+        if norm.startswith(("INSERT INTO tab_fto_files", "INSERT IGNORE INTO tab_fto_files")):
+            import posixpath
+
+            run_id, fpath, fsize, seq, fmtime, max_retries, dedupe_key = params
+            fname = posixpath.basename(str(fpath))
             if self._state.fail_on_filename and fname == self._state.fail_on_filename:
                 raise RuntimeError(f"Simulated DB failure for {fname}")
             if dedupe_key in self._state.dedupe_keys:
@@ -88,7 +91,7 @@ class _FakeCursor:
                     "remote_file_path": fpath,
                     "file_size": fsize,
                     "remote_modified_at": fmtime,
-                    "dedupe_key": dedupe_key,
+                    "DEDUPE_KEY": dedupe_key,
                     "filename_sequence": seq,
                 }
             )
@@ -96,7 +99,7 @@ class _FakeCursor:
                 {
                     "process_id": fid,
                     "file_id": fid,
-                    "process_status": "QUEUED",
+                    "process_status": "SCHEDULED",
                     "retry_count": 0,
                     "max_retries": max_retries,
                 }
@@ -105,30 +108,28 @@ class _FakeCursor:
             self.rowcount = 1
             return
 
-        if norm.startswith("INSERT INTO file_history"):
+        if norm.startswith("INSERT INTO tab_file_history"):
             self._state.events.append({"sql": norm, "params": params})
             self.rowcount = 1
             return
 
-        if norm.startswith("UPDATE scan_runs SET ftp_entries"):
-            entries_seen, skew_cnt, run_id = params
+        if norm.startswith("UPDATE tab_scan SET CLOCK_SKEW"):
+            skew_cnt, run_id = params
             if run_id in self._state.runs:
-                self._state.runs[run_id]["ftp_entries_seen"] = entries_seen
                 self._state.runs[run_id]["clock_skew_count"] = skew_cnt
             self.rowcount = 1
             return
 
-        if norm.startswith("INSERT INTO scan_runs (run_ref, status, started_at, slot_date"):
-            run_ref, slot_date, slot_time, tz_name = params
+        if norm.startswith("INSERT INTO tab_scan (STATUS, STARTED_AT, SLOT_DATE"):
+            slot_date, slot_time = params
             rid = self._state.next_run_id
             self._state.next_run_id += 1
             self._state.runs[rid] = {
                 "run_id": rid,
-                "run_reference": run_ref,
+                "run_reference": f"SCAN-{rid}",
                 "run_status": "RUNNING",
                 "scan_slot_date": slot_date,
                 "scan_slot_time": slot_time,
-                "scan_timezone": tz_name,
                 "notification_status": None,
                 "notification_type": None,
                 "notification_fingerprint": None,
@@ -137,7 +138,7 @@ class _FakeCursor:
             self.rowcount = 1
             return
 
-        if norm.startswith("SELECT status, started_at FROM scan_runs WHERE slot_date"):
+        if norm.startswith("SELECT STATUS, STARTED_AT FROM tab_scan WHERE SLOT_DATE"):
             slot_date, slot_time = params
             matches = [
                 r
@@ -152,8 +153,8 @@ class _FakeCursor:
             return
 
         if norm.startswith(
-            "SELECT COUNT(*) FROM scan_runs "
-            "WHERE slot_date = %s AND slot_time = %s AND status = 'RUNNING'"
+            "SELECT COUNT(*) FROM tab_scan "
+            "WHERE SLOT_DATE = %s AND SLOT_TIME = %s AND STATUS = 'RUNNING'"
         ):
             slot_date, slot_time, _ = params
             cnt = sum(
@@ -166,7 +167,7 @@ class _FakeCursor:
             self._rows = [(cnt,)]
             return
 
-        if norm.startswith("SELECT run_id, slot_date, slot_time, notif_type"):
+        if norm.startswith("SELECT RUN_ID, SLOT_DATE, SLOT_TIME, NOTIF_TYPE"):
             today_str = params[0]
             self._rows = [
                 (
@@ -183,8 +184,8 @@ class _FakeCursor:
             ]
             return
 
-        if norm.startswith("UPDATE scan_runs SET notif_status = %s"):
-            notif_status, notif_type, _cmp, notif_fp, run_id = params
+        if norm.startswith("UPDATE tab_scan SET NOTIF_STATUS = %s"):
+            notif_status, notif_type, notif_fp, run_id = params
             r = self._state.runs[run_id]
             r["notification_status"] = notif_status
             r["notification_type"] = notif_type
@@ -192,11 +193,10 @@ class _FakeCursor:
             self.rowcount = 1
             return
 
-        if norm.startswith("SELECT file_name, file_path, file_size"):
+        if norm.startswith("SELECT FILE_PATH, FILE_SIZE"):
             run_id = params[0]
             self._rows = [
                 (
-                    f["remote_file_name"],
                     f["remote_file_path"],
                     f["file_size"],
                     f["remote_modified_at"],
@@ -208,7 +208,7 @@ class _FakeCursor:
             return
 
         if norm.startswith(
-            "SELECT COUNT(*) FROM scan_runs WHERE slot_date = %s AND slot_time = %s AND notif_hash"
+            "SELECT COUNT(*) FROM tab_scan WHERE SLOT_DATE = %s AND SLOT_TIME = %s AND NOTIF_HASH"
         ):
             slot_date, slot_time, fp = params
             cnt = sum(
@@ -222,7 +222,7 @@ class _FakeCursor:
             self._rows = [(cnt,)]
             return
 
-        if norm.startswith("UPDATE scan_runs SET status = %s, completed_at = UTC_TIMESTAMP()"):
+        if norm.startswith("UPDATE tab_scan SET STATUS = %s, COMPLETED_AT = UTC_TIMESTAMP()"):
             (
                 run_status,
                 files_discovered,
@@ -230,7 +230,6 @@ class _FakeCursor:
                 err_msg,
                 notif_status,
                 notif_type,
-                _notif_status_cmp,
                 notif_fp,
                 run_id,
             ) = params
@@ -337,6 +336,7 @@ def _make_app_cfg(
             email_bcc=("bcc1@example.com",),
             smtp_timeout=15,
             smtp_use_tls=True,
+            email_no_new_files="every_scan",
         ),
     )
 
@@ -389,8 +389,8 @@ def test_ordering_priority_sequence_then_mtime_then_missing() -> None:
 def test_build_pick_query_includes_sequence_and_preserves_modes() -> None:
     for mode in ("skip_blocked", "strict"):
         q = build_pick_query(mode)
-        assert "(ff.file_seq IS NULL) ASC, ff.file_seq ASC" in q
-        assert "COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC" in q
+        assert "(ff.FILE_SEQ IS NULL) ASC, ff.FILE_SEQ ASC" in q
+        assert "COALESCE(ff.REMOTE_MTIME, ff.FOUND_AT) ASC, ff.FILE_ID ASC" in q
     assert "FOR UPDATE SKIP LOCKED" in build_pick_query("skip_blocked")
     assert "FOR UPDATE SKIP LOCKED" not in build_pick_query("strict")
 
@@ -767,16 +767,16 @@ def _cleanup_mysql_tables(db: Any) -> None:
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE app_locks "
-                "SET status = 'RELEASED', file_id = NULL, worker_id = NULL, "
-                "locked_at = NULL, heartbeat_at = NULL, released_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks "
+                "SET STATUS = 'RELEASED', FILE_ID = NULL, WORKER_ID = NULL, "
+                "LOCKED_AT = NULL, HEARTBEAT_AT = NULL "
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
-            cur.execute("DELETE FROM update_logs")
-            cur.execute("DELETE FROM file_items")
-            cur.execute("DELETE FROM file_history")
-            cur.execute("DELETE FROM ftp_files")
-            cur.execute("DELETE FROM scan_runs")
+            cur.execute("DELETE FROM tab_update_logs")
+            cur.execute("DELETE FROM tab_file_items")
+            cur.execute("DELETE FROM tab_file_history")
+            cur.execute("DELETE FROM tab_fto_files")
+            cur.execute("DELETE FROM tab_scan")
             conn.commit()
         finally:
             cur.close()
@@ -790,8 +790,8 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
 
+    from onix_automation.file_scheduler import pick_next_candidate
     from onix_automation.lock import LockManager
-    from onix_automation.queue import pick_next_candidate
 
     db = _mysql_test_db()
     _cleanup_mysql_tables(db)
@@ -801,24 +801,23 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
             try:
                 cur.execute(
                     "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ftp_files' "
-                    "AND COLUMN_NAME = 'file_seq'"
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tab_fto_files' "
+                    "AND COLUMN_NAME = 'FILE_SEQ'"
                 )
                 assert cur.fetchone() is not None
 
                 cur.execute(
                     "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'scan_runs' "
-                    "AND COLUMN_NAME IN ('slot_date', 'slot_time', 'timezone', "
-                    "'notif_status', 'notif_type', 'notif_at', "
-                    "'notif_hash')"
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tab_scan' "
+                    "AND COLUMN_NAME IN ('SLOT_DATE', 'SLOT_TIME', "
+                    "'NOTIF_STATUS', 'NOTIF_TYPE', 'NOTIF_HASH')"
                 )
-                assert len(cur.fetchall()) == 7
+                assert len(cur.fetchall()) == 5
 
                 # Insert rows simulating queue ordering + tie-breaker records
                 cur.execute(
-                    "INSERT INTO scan_runs (run_ref, status, started_at) "
-                    "VALUES ('RUN-ORD-1', 'RUNNING', UTC_TIMESTAMP())"
+                    "INSERT INTO tab_scan (STATUS, STARTED_AT) "
+                    "VALUES ('RUNNING', UTC_TIMESTAMP())"
                 )
                 run_id = int(cur.lastrowid)
 
@@ -838,13 +837,13 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
                 file_ids: dict[str, int] = {}
                 for idx, (fname, mtime, seq) in enumerate(rows, start=1):
                     cur.execute(
-                        "INSERT INTO ftp_files "
-                        "(run_id, file_name, file_path, file_size, "
-                        "remote_mtime, found_at, file_status, status, retries, max_retries, "
-                        "dedupe_key, file_seq) "
-                        "VALUES (%s, %s, %s, 100, %s, UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', "
+                        "INSERT INTO tab_fto_files "
+                        "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                        "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, "
+                        "DEDUPE_KEY, FILE_SEQ) "
+                        "VALUES (%s, %s, 100, %s, UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', "
                         "0, 3, %s, %s)",
-                        (run_id, fname, f"/incoming/{fname}", mtime, f"{idx:064d}", seq),
+                        (run_id, f"/incoming/{fname}", mtime, f"{idx:064d}", seq),
                     )
                     file_ids[fname] = int(cur.lastrowid)
                 conn.commit()
@@ -857,22 +856,22 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
                 # 1. Even if a lower-sequence file (ONIX_000.zip, seq=0) arrives later,
                 #    LockManager.acquire_and_pick() returns None because ONIX_GLOBAL_LOCK is held.
                 cur.execute(
-                    "UPDATE ftp_files SET status = 'RUNNING' WHERE file_id = %s",
+                    "UPDATE tab_fto_files SET STATUS = 'RUNNING' WHERE FILE_ID = %s",
                     (file_ids["BOOK_001.zip"],),
                 )
                 cur.execute(
-                    "UPDATE app_locks SET status = 'LOCKED', "
+                    "UPDATE tab_app_locks SET STATUS = 'LOCKED', "
                     "worker_id = 'w1', heartbeat_at = UTC_TIMESTAMP(), locked_at = UTC_TIMESTAMP() "
-                    "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                    "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
                 )
                 # Later scan discovers ONIX_003.zip (seq=3) and ONIX_000.zip (seq=0)
                 cur.execute(
-                    "INSERT INTO ftp_files "
-                    "(run_id, file_name, file_path, file_size, "
-                    "remote_mtime, found_at, file_status, status, retries, max_retries, "
-                    "dedupe_key, file_seq) "
-                    "VALUES (%s, 'ONIX_003.zip', '/incoming/ONIX_003.zip', 100, "
-                    "'2026-12-08 15:00:00', UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', 0, 3, %s, 3)",
+                    "INSERT INTO tab_fto_files "
+                    "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                    "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, "
+                    "DEDUPE_KEY, FILE_SEQ) "
+                    "VALUES (%s, '/incoming/ONIX_003.zip', 100, "
+                    "'2026-12-08 15:00:00', UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 3, %s, 3)",
                     (run_id, f"{98:064d}"),
                 )
                 conn.commit()
@@ -892,11 +891,11 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
 
                 # Release lock and complete BOOK_001.zip + ONIX_001.zip -> TIE_A_001.zip comes next
                 cur.execute(
-                    "UPDATE app_locks SET status = 'RELEASED', worker_id = NULL "
-                    "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                    "UPDATE tab_app_locks SET STATUS = 'RELEASED', WORKER_ID = NULL "
+                    "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
                 )
                 cur.execute(
-                    "UPDATE ftp_files SET status = 'COMPLETED' WHERE file_id IN (%s, %s)",
+                    "UPDATE tab_fto_files SET STATUS = 'COMPLETED' WHERE FILE_ID IN (%s, %s)",
                     (file_ids["BOOK_001.zip"], file_ids["ONIX_001.zip"]),
                 )
                 conn.commit()
@@ -1026,7 +1025,10 @@ def test_mysql_scheduler_with_real_ftp_concurrency_and_restart(tmp_path: Any) ->
         with db.connection() as conn:
             cur = conn.cursor()
             try:
-                cur.execute("SELECT file_name, file_seq " "FROM ftp_files ORDER BY file_id ASC")
+                cur.execute(
+                    "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), FILE_SEQ "
+                    "FROM tab_fto_files ORDER BY FILE_ID ASC"
+                )
                 assert cur.fetchall() == [
                     ("ONIX_Daily_001.zip", 1),
                     ("ONIX_Daily_002.zip", 2),
@@ -1433,7 +1435,7 @@ def test_production_config_validation_email_and_remote_action(
     """APP_ENV=production enforces internal SMTP, TLS, test_mode=false, and REMOTE_ACTION."""
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("ONIX_SKIP_DOTENV", "0")
-    monkeypatch.setenv("DB_HOST", "db.internal")
+    monkeypatch.setenv("DB_HOST", "mysql")
     monkeypatch.setenv("DB_NAME", "onix_tracking")
     monkeypatch.setenv("DB_USER", "onix_app")
     monkeypatch.setenv("DB_PASSWORD", "StrongProdDbPass#2026")

@@ -56,7 +56,7 @@ class StepContext:
     db: DatabaseManager
     lock_manager: LockManager
     ftp_client: FtpClient | None
-    run_id: int
+    run_id: int | None
     process_id: int
     file_id: int
     fencing_token: int

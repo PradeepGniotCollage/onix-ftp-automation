@@ -18,7 +18,13 @@ from onix_automation.config import DbConfig, EmailConfig, OrchestratorConfig
 from onix_automation.db import DatabaseManager, create_direct_connection
 from onix_automation.errors import LockLostError
 from onix_automation.events import record_event
-from onix_automation.queue import compute_backoff_seconds, pick_next_candidate
+from onix_automation.file_scheduler import compute_backoff_seconds, pick_next_candidate
+from onix_automation.tables import (
+    TAB_APP_LOCKS,
+    TAB_FILE_HISTORY,
+    TAB_FILE_ITEMS,
+    TAB_FTO_FILES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,28 +66,36 @@ def apply_process_failure_in_tx(
     event_type: str = "RETRY_SCHEDULED",
     hold_event_type: str = "MOVED_TO_HOLD",
     increment_retry: bool = True,
+    error_class: str = "PROCESSING",
+    network_max_retries: int = 12,
+    network_backoff_base: int = 120,
+    network_backoff_cap: int = 3600,
 ) -> str:
     """Transition a failed/lost/interrupted process to FAILED (retry scheduled) or HOLD.
 
     When increment_retry=False (e.g. SIGTERM), leaves retry_count unchanged and sets
     next_retry_at = UTC_TIMESTAMP(). Never leaves FAILED with NULL next_retry_at.
+    NETWORK errors use their own extended retry budget (network_retries / network_max_retries).
     Returns the resulting process_status ('FAILED' or 'HOLD').
     """
     cur.execute(
-        "SELECT retries, max_retries FROM ftp_files WHERE file_id = %s FOR UPDATE",
+        f"SELECT RETRIES, MAX_RETRIES, NETWORK_RETRIES FROM {TAB_FTO_FILES} "
+        "WHERE FILE_ID = %s FOR UPDATE",
         (file_id,),
     )
     row = cur.fetchone()
     if row is None:
         return "HOLD"
 
-    retry_count, max_retries = int(row[0]), int(row[1])
+    retry_count = int(row[0])
+    max_retries = int(row[1])
+    net_retries = int(row[2]) if len(row) > 2 and row[2] is not None else 0
     if not increment_retry:
         cur.execute(
-            "UPDATE ftp_files "
-            "SET status = 'FAILED', retry_at = UTC_TIMESTAMP(), "
-            "error_msg = %s, heartbeat_at = NULL "
-            "WHERE file_id = %s",
+            f"UPDATE {TAB_FTO_FILES} "
+            "SET STATUS = 'FAILED', RETRY_AT = UTC_TIMESTAMP(), "
+            "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
+            "WHERE FILE_ID = %s",
             (error_message, file_id),
         )
         record_event(
@@ -94,26 +108,58 @@ def apply_process_failure_in_tx(
         )
         return "FAILED"
 
-    if retry_count < max_retries:
-        new_retry = retry_count + 1
-        delay = compute_backoff_seconds(new_retry, backoff_base, backoff_cap)
-        cur.execute(
-            "UPDATE ftp_files "
-            "SET status = 'FAILED', retries = %s, "
-            "retry_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND), "
-            "error_msg = %s, heartbeat_at = NULL "
-            "WHERE file_id = %s",
-            (new_retry, delay, error_message, file_id),
-        )
-        record_event(
-            cur,
-            file_id=file_id,
-            process_id=process_id,
-            run_id=run_id,
-            event_type=event_type,
-            event_message=f"{error_message} (retry {new_retry}/{max_retries} in {delay}s)",
-        )
-        return "FAILED"
+    if error_class == "NETWORK":
+        if net_retries < network_max_retries:
+            new_net_retry = net_retries + 1
+            new_total_retry = retry_count + 1
+            delay = compute_backoff_seconds(
+                new_net_retry, network_backoff_base, network_backoff_cap
+            )
+            cur.execute(
+                f"UPDATE {TAB_FTO_FILES} "
+                "SET STATUS = 'FAILED', RETRIES = %s, NETWORK_RETRIES = %s, "
+                "RETRY_AT = DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND), "
+                "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
+                "WHERE FILE_ID = %s",
+                (new_total_retry, new_net_retry, delay, error_message, file_id),
+            )
+            record_event(
+                cur,
+                file_id=file_id,
+                process_id=process_id,
+                run_id=run_id,
+                event_type=event_type,
+                event_message=(
+                    f"{error_message} (network retry {new_net_retry}/{network_max_retries} "
+                    f"in {delay}s)"
+                ),
+            )
+            return "FAILED"
+        exhausted_detail = f"network retries exhausted: {net_retries}/{network_max_retries}"
+    else:
+        proc_retries = max(0, retry_count - net_retries)
+        if proc_retries < max_retries:
+            new_proc_retry = proc_retries + 1
+            new_total_retry = retry_count + 1
+            delay = compute_backoff_seconds(new_proc_retry, backoff_base, backoff_cap)
+            cur.execute(
+                f"UPDATE {TAB_FTO_FILES} "
+                "SET STATUS = 'FAILED', RETRIES = %s, "
+                "RETRY_AT = DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND), "
+                "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
+                "WHERE FILE_ID = %s",
+                (new_total_retry, delay, error_message, file_id),
+            )
+            record_event(
+                cur,
+                file_id=file_id,
+                process_id=process_id,
+                run_id=run_id,
+                event_type=event_type,
+                event_message=f"{error_message} (retry {new_proc_retry}/{max_retries} in {delay}s)",
+            )
+            return "FAILED"
+        exhausted_detail = f"retries exhausted: {proc_retries}/{max_retries}"
 
     if event_type == "WORKER_LOST":
         record_event(
@@ -126,10 +172,10 @@ def apply_process_failure_in_tx(
         )
 
     cur.execute(
-        "UPDATE ftp_files "
-        "SET status = 'HOLD', file_status = 'FAILED', retry_at = NULL, "
-        "error_msg = %s, heartbeat_at = NULL "
-        "WHERE file_id = %s",
+        f"UPDATE {TAB_FTO_FILES} "
+        "SET STATUS = 'HOLD', FILE_STATUS = 'FAILED', RETRY_AT = NULL, "
+        "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
+        "WHERE FILE_ID = %s",
         (error_message, file_id),
     )
     record_event(
@@ -138,7 +184,7 @@ def apply_process_failure_in_tx(
         process_id=process_id,
         run_id=run_id,
         event_type=hold_event_type,
-        event_message=f"{error_message} (retries exhausted: {retry_count}/{max_retries})",
+        event_message=f"{error_message} ({exhausted_detail})",
     )
     return "HOLD"
 
@@ -153,7 +199,10 @@ def _recover_lost_process(
     backoff_base: int,
     backoff_cap: int,
 ) -> tuple[str, str]:
-    cur.execute("SELECT file_name FROM ftp_files WHERE file_id = %s", (file_id,))
+    cur.execute(
+        f"SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1) FROM {TAB_FTO_FILES} WHERE FILE_ID = %s",
+        (file_id,),
+    )
     name_row = cur.fetchone()
     file_name = str(name_row[0]) if name_row else f"file_id={file_id}"
     resulting_status = apply_process_failure_in_tx(
@@ -168,16 +217,16 @@ def _recover_lost_process(
         hold_event_type="MOVED_TO_HOLD",
     )
     cur.execute(
-        "UPDATE file_history "
-        "SET status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
-        "message = 'worker lost' "
-        "WHERE file_id = %s AND kind = 'STEP' AND status = 'RUNNING'",
+        f"UPDATE {TAB_FILE_HISTORY} "
+        "SET STATUS = 'FAILED', COMPLETED_AT = UTC_TIMESTAMP(), "
+        "MESSAGE = 'worker lost' "
+        "WHERE FILE_ID = %s AND KIND = 'STEP' AND STATUS = 'RUNNING'",
         (file_id,),
     )
     cur.execute(
-        "UPDATE file_items "
-        "SET status = 'EXTRACTED' "
-        "WHERE file_id = %s AND status = 'PROCESSING'",
+        f"UPDATE {TAB_FILE_ITEMS} "
+        "SET STATUS = 'EXTRACTED' "
+        "WHERE FILE_ID = %s AND STATUS = 'PROCESSING'",
         (file_id,),
     )
     return file_name, resulting_status
@@ -202,7 +251,7 @@ class LockManager:
         self.email_cfg = email_cfg
 
     # Acquire ONIX_GLOBAL_LOCK (or take over stale lock) and pick next file in one tx.
-    def acquire_and_pick(self, *, run_id: int) -> LockAcquisition | None:
+    def acquire_and_pick(self, *, run_id: int | None = None) -> LockAcquisition | None:
         """Acquire ONIX_GLOBAL_LOCK (or take over stale lock) and pick next file in one tx."""
 
         recovered_alerts: list[tuple[int, str, str]] = []
@@ -213,12 +262,12 @@ class LockManager:
             cur = conn.cursor()
             try:
                 cur.execute(
-                    "SELECT file_id, worker_id, fence_token, status, "
-                    "lease_sec, "
-                    "(COALESCE(heartbeat_at, locked_at) < "
+                    "SELECT FILE_ID, WORKER_ID, FENCE_TOKEN, STATUS, "
+                    "LEASE_SEC, "
+                    "(COALESCE(HEARTBEAT_AT, LOCKED_AT) < "
                     "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)) AS is_stale "
-                    "FROM app_locks "
-                    "WHERE lock_name = %s FOR UPDATE",
+                    f"FROM {TAB_APP_LOCKS} "
+                    "WHERE LOCK_NAME = %s FOR UPDATE",
                     (self.orch_cfg.lease_timeout_seconds, GLOBAL_LOCK_NAME),
                 )
                 lock_row = cur.fetchone()
@@ -251,10 +300,10 @@ class LockManager:
                 # Recover any orphan RUNNING processes not holding the lock
                 effective_lease = self.orch_cfg.lease_timeout_seconds
                 cur.execute(
-                    "SELECT file_id FROM ftp_files "
-                    "WHERE status = 'RUNNING' "
-                    "AND (%s IS NULL OR file_id <> %s) "
-                    "AND COALESCE(heartbeat_at, started_at) < "
+                    f"SELECT FILE_ID FROM {TAB_FTO_FILES} "
+                    "WHERE STATUS = 'RUNNING' "
+                    "AND (%s IS NULL OR FILE_ID <> %s) "
+                    "AND COALESCE(HEARTBEAT_AT, STARTED_AT) < "
                     "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) "
                     "FOR UPDATE",
                     (old_file_id, old_file_id, effective_lease),
@@ -278,29 +327,28 @@ class LockManager:
                 if candidate is None:
                     if lock_status == "LOCKED":
                         cur.execute(
-                            "UPDATE app_locks "
-                            "SET status = 'RELEASED', file_id = NULL, "
-                            "worker_id = NULL, released_at = UTC_TIMESTAMP() "
-                            "WHERE lock_name = %s",
+                            f"UPDATE {TAB_APP_LOCKS} "
+                            "SET STATUS = 'RELEASED', FILE_ID = NULL, WORKER_ID = NULL "
+                            "WHERE LOCK_NAME = %s",
                             (GLOBAL_LOCK_NAME,),
                         )
                     return None
 
                 new_token = int(fencing_token) + 1
                 cur.execute(
-                    "UPDATE app_locks "
-                    "SET status = 'LOCKED', file_id = %s, worker_id = %s, "
-                    "fence_token = %s, locked_at = UTC_TIMESTAMP(), "
-                    "heartbeat_at = UTC_TIMESTAMP(), released_at = NULL "
-                    "WHERE lock_name = %s",
+                    f"UPDATE {TAB_APP_LOCKS} "
+                    "SET STATUS = 'LOCKED', FILE_ID = %s, WORKER_ID = %s, "
+                    "FENCE_TOKEN = %s, LOCKED_AT = UTC_TIMESTAMP(), "
+                    "HEARTBEAT_AT = UTC_TIMESTAMP() "
+                    "WHERE LOCK_NAME = %s",
                     (candidate.file_id, self.worker_id, new_token, GLOBAL_LOCK_NAME),
                 )
                 cur.execute(
-                    "UPDATE ftp_files "
-                    "SET status = 'RUNNING', "
-                    "started_at = COALESCE(started_at, UTC_TIMESTAMP()), "
-                    "heartbeat_at = UTC_TIMESTAMP(), retry_at = NULL "
-                    "WHERE file_id = %s",
+                    f"UPDATE {TAB_FTO_FILES} "
+                    "SET STATUS = 'RUNNING', "
+                    "STARTED_AT = COALESCE(STARTED_AT, UTC_TIMESTAMP()), "
+                    "HEARTBEAT_AT = UTC_TIMESTAMP(), RETRY_AT = NULL "
+                    "WHERE FILE_ID = %s",
                     (candidate.file_id,),
                 )
                 record_event(
@@ -369,9 +417,9 @@ class LockManager:
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT 1 FROM app_locks "
-                "WHERE lock_name = %s AND status = 'LOCKED' "
-                "AND worker_id = %s AND fence_token = %s "
+                f"SELECT 1 FROM {TAB_APP_LOCKS} "
+                "WHERE LOCK_NAME = %s AND STATUS = 'LOCKED' "
+                "AND WORKER_ID = %s AND FENCE_TOKEN = %s "
                 "FOR SHARE",
                 (GLOBAL_LOCK_NAME, self.worker_id, fencing_token),
             )
@@ -388,11 +436,10 @@ class LockManager:
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE app_locks "
-                "SET status = 'RELEASED', file_id = NULL, "
-                "worker_id = NULL, released_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = %s AND status = 'LOCKED' "
-                "AND worker_id = %s AND fence_token = %s",
+                f"UPDATE {TAB_APP_LOCKS} "
+                "SET STATUS = 'RELEASED', FILE_ID = NULL, WORKER_ID = NULL "
+                "WHERE LOCK_NAME = %s AND STATUS = 'LOCKED' "
+                "AND WORKER_ID = %s AND FENCE_TOKEN = %s",
                 (GLOBAL_LOCK_NAME, self.worker_id, fencing_token),
             )
             return bool(cur.rowcount == 1)
@@ -473,10 +520,10 @@ class HeartbeatThread:
                     cur = conn.cursor()
                     try:
                         cur.execute(
-                            "UPDATE app_locks "
-                            "SET heartbeat_at = UTC_TIMESTAMP(), last_loop_at = UTC_TIMESTAMP() "
-                            "WHERE lock_name = %s AND status = 'LOCKED' "
-                            "AND worker_id = %s AND fence_token = %s",
+                            f"UPDATE {TAB_APP_LOCKS} "
+                            "SET HEARTBEAT_AT = UTC_TIMESTAMP(), LAST_LOOP_AT = UTC_TIMESTAMP() "
+                            "WHERE LOCK_NAME = %s AND STATUS = 'LOCKED' "
+                            "AND WORKER_ID = %s AND FENCE_TOKEN = %s",
                             (GLOBAL_LOCK_NAME, self.worker_id, self.fencing_token),
                         )
                         if cur.rowcount == 0:
@@ -484,14 +531,14 @@ class HeartbeatThread:
                             if self._stop_event.is_set():
                                 return
                             self._trigger_self_fence(
-                                "0 rows updated on app_locks (lock stolen or released)"
+                                f"0 rows updated on {TAB_APP_LOCKS} (lock stolen or released)"
                             )
                             return
 
                         cur.execute(
-                            "UPDATE ftp_files "
-                            "SET heartbeat_at = UTC_TIMESTAMP() "
-                            "WHERE file_id = %s AND status = 'RUNNING'",
+                            f"UPDATE {TAB_FTO_FILES} "
+                            "SET HEARTBEAT_AT = UTC_TIMESTAMP() "
+                            "WHERE FILE_ID = %s AND STATUS = 'RUNNING'",
                             (self.process_id,),
                         )
                         conn.commit()

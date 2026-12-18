@@ -44,12 +44,18 @@ def _cleanup_db(db: DatabaseManager) -> None:
     with db.connection() as conn:
         cur = conn.cursor()
         try:
-            for tbl in ("update_logs", "file_items", "file_history", "ftp_files", "scan_runs"):
+            for tbl in (
+                "tab_update_logs",
+                "tab_file_items",
+                "tab_file_history",
+                "tab_fto_files",
+                "tab_scan",
+            ):
                 cur.execute(f"DELETE FROM {tbl}")
             cur.execute(
-                "UPDATE app_locks SET status = 'RELEASED', file_id = NULL, "
-                "worker_id = NULL, released_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks SET STATUS = 'RELEASED', FILE_ID = NULL, "
+                "WORKER_ID = NULL, LAST_LOOP_AT = NULL "
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
         finally:
@@ -402,7 +408,7 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE app_locks SET status = 'RELEASED' WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks SET STATUS = 'RELEASED' WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
             cur.close()
@@ -410,7 +416,7 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
         try:
             dcur = dconn.cursor()
             dcur.execute(
-                "UPDATE app_locks SET status = 'RELEASED' WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks SET STATUS = 'RELEASED' WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             assert dcur.rowcount == 1
             dcur.close()
@@ -423,7 +429,10 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT file_id, file_name, status FROM ftp_files ORDER BY file_id ASC")
+            cur.execute(
+                "SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS "
+                "FROM tab_fto_files ORDER BY FILE_ID ASC"
+            )
             rows = cur.fetchall()
             by_name = {r[1]: (r[0], r[2]) for r in rows}
             fid_mix, status_mix = by_name["001_mix.upd.zip"]
@@ -434,7 +443,7 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
             assert not (cfg.storage.extracted_dir / str(fid_tsv)).exists()
 
             # Item 1: Requeue --from-download simulation & step resume check
-            cur.execute("UPDATE ftp_files SET status = 'HOLD' WHERE file_id = %s", (fid_mix,))
+            cur.execute("UPDATE tab_fto_files SET STATUS = 'HOLD' WHERE FILE_ID = %s", (fid_mix,))
             conn.commit()
             cur.close()
 
@@ -449,14 +458,14 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO file_history "
-                "(file_id, run_id, kind, name, attempt_no, status, started_at) "
+                "INSERT INTO tab_file_history "
+                "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS, STARTED_AT) "
                 "VALUES (%s, %s, 'STEP', 'DOWNLOAD', 2, 'SUCCESS', UTC_TIMESTAMP())",
                 (fid_mix, run1_id),
             )
             cur.execute(
-                "INSERT INTO file_history "
-                "(file_id, run_id, kind, name, attempt_no, status, started_at) "
+                "INSERT INTO tab_file_history "
+                "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS, STARTED_AT) "
                 "VALUES (%s, %s, 'STEP', 'CODE_UPDATER', 2, 'FAILED', UTC_TIMESTAMP())",
                 (fid_mix, run1_id),
             )
@@ -468,7 +477,10 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("UPDATE file_items SET status = 'EXTRACTED' WHERE file_id = %s", (fid_mix,))
+            cur.execute(
+                "UPDATE tab_file_items SET STATUS = 'EXTRACTED' WHERE FILE_ID = %s",
+                (fid_mix,),
+            )
             conn.commit()
             cur.close()
 
@@ -484,7 +496,7 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status, retries FROM ftp_files WHERE file_id = %s", (fid_mix,))
+            cur.execute("SELECT STATUS, RETRIES FROM tab_fto_files WHERE FILE_ID = %s", (fid_mix,))
             assert cur.fetchone() == ("HOLD", 0)
             cur.close()
 
@@ -511,12 +523,11 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO scan_runs "
-                "(run_ref, status, started_at, completed_at, ftp_entries, discovered, "
-                "slot_date, slot_time, timezone, notif_status, notif_type, notif_hash, error_msg) "
-                "VALUES ('SCAN-ITEM11', 'PARTIAL', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 1, 0, "
-                "UTC_DATE(), '10:00', 'Asia/Kolkata', 'FAILED', "
-                "'NO_NEW_FILES', 'h11', 'orig partial err')"
+                "INSERT INTO tab_scan "
+                "(STATUS, STARTED_AT, COMPLETED_AT, DISCOVERED, "
+                "SLOT_DATE, SLOT_TIME, NOTIF_STATUS, NOTIF_TYPE, NOTIF_HASH, ERROR_MSG) "
+                "VALUES ('PARTIAL', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 0, "
+                "UTC_DATE(), '10:00', 'FAILED', 'NO_NEW_FILES', 'h11', 'orig partial err')"
             )
             s_id = int(cur.lastrowid)
             conn.commit()
@@ -536,7 +547,7 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT error_msg FROM scan_runs WHERE run_id = %s", (s_id,))
+            cur.execute("SELECT ERROR_MSG FROM tab_scan WHERE RUN_ID = %s", (s_id,))
             err_after = cur.fetchone()[0]
             assert "orig partial err" in err_after
             assert "notif_retries=1" in err_after

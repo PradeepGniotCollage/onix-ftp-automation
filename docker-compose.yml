@@ -59,7 +59,10 @@ services:
     environment:
       PYTHONPATH: /app/src
     volumes:
-      - ./storage:/app/storage
+      # Named volume avoids root-owned bind mount PermissionError for uid 10001.
+      # Optional bind mount (run `chown -R 10001:10001 ./storage` first):
+      # - ./storage:/app/storage
+      - app_storage:/app/storage
     healthcheck:
       test: ["CMD-SHELL", "python -m onix_automation.main healthcheck; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 1 ]"]
       interval: 60s
@@ -71,3 +74,5 @@ services:
 volumes:
   # Persistent MySQL 8 data directory (back up daily via mysqldump --single-transaction)
   mysql_data:
+  # Persistent writable app storage for non-root container uid 10001
+  app_storage:

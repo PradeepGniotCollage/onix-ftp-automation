@@ -49,7 +49,7 @@ jobs:
           echo "DB_MIGRATOR_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
           echo "DB_REPORT_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
 
-      - name: Provision isolated test DB users and run migrations + full pytest suite
+      - name: Provision isolated test DB users, initialize schema, and run full pytest suite
         env:
           PYTHONPATH: src
           APP_ENV: test
@@ -72,5 +72,5 @@ jobs:
             GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON onix_tracking_stage2_test.* TO 'onix_app_s2'@'%';
             GRANT SELECT ON onix_tracking_stage2_test.* TO 'onix_report_s2'@'%';
             FLUSH PRIVILEGES;"
-          python -m onix_automation.main migrate
+          python -m onix_automation.main init-db
           python -m pytest -q

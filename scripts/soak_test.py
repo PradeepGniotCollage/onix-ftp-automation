@@ -48,7 +48,7 @@ from onix_automation.config import (  # noqa: E402
 )
 from onix_automation.db import DatabaseManager  # noqa: E402
 from onix_automation.errors import RetryableError  # noqa: E402
-from onix_automation.migrations import MigrationRunner  # noqa: E402
+from onix_automation.init_db import init_database  # noqa: E402
 from onix_automation.scanner import create_automation_run  # noqa: E402
 from onix_automation.worker import Worker, cleanup_orphaned_runs  # noqa: E402
 
@@ -248,7 +248,7 @@ def run_soak(
             lock_retry_base_seconds=0.05,
             migration_lock_timeout=10,
         )
-        MigrationRunner(mig_cfg, PROJECT_ROOT / "db" / "migrations").run()
+        init_database(mig_cfg)
     db = DatabaseManager(cfg.db)
     cleanup_orphaned_runs(db, lease_timeout_seconds=cfg.orch.lease_timeout_seconds)
 
@@ -308,9 +308,9 @@ def run_soak(
         with db.connection() as conn:
             cur = conn.cursor()
             try:
-                cur.execute("SELECT COUNT(*) FROM ftp_files WHERE status = 'RUNNING'")
+                cur.execute("SELECT COUNT(*) FROM tab_fto_files WHERE STATUS = 'RUNNING'")
                 stuck_files = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM scan_runs WHERE status = 'RUNNING'")
+                cur.execute("SELECT COUNT(*) FROM tab_scan WHERE STATUS = 'RUNNING'")
                 stuck_runs = int(cur.fetchone()[0])
             finally:
                 cur.close()
@@ -348,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db-name", default="onix_tracking_stage2_test")
     parser.add_argument("--db-user", default=os.getenv("SOAK_DB_USER", "onix_app_s2"))
     parser.add_argument("--db-password", default=os.getenv("SOAK_DB_PASSWORD", "S2App!Pass#2026"))
-    parser.add_argument("--migrate", action="store_true")
+    parser.add_argument("--init-db", action="store_true")
     parser.add_argument(
         "--migrator-user", default=os.getenv("DB_MIGRATOR_USER", "onix_migrator_s2")
     )
@@ -370,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
             db_name=args.db_name,
             db_user=args.db_user,
             db_password=args.db_password,
-            run_migrations=args.migrate,
+            run_migrations=args.init_db,
             migrator_user=args.migrator_user,
             migrator_password=args.migrator_password,
         )

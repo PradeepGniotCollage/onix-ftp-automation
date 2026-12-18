@@ -23,7 +23,13 @@ from mysql.connector import Error as MySQLError
 from onix_automation.alerts import send_alert_webhook, send_event_alert_email
 from onix_automation.config import AppConfig
 from onix_automation.db import DatabaseManager
-from onix_automation.errors import LockLostError, NonRetryableError, RetryableError
+from onix_automation.errors import (
+    DatabaseError,
+    LockLostError,
+    NetworkRetryableError,
+    NonRetryableError,
+    RetryableError,
+)
 from onix_automation.events import get_log_context, record_event, set_log_context
 from onix_automation.ftp_client import FtpClient
 from onix_automation.lock import (
@@ -47,12 +53,20 @@ from onix_automation.steps.onix_engine import run_onix_engine
 from onix_automation.steps.onix_validate import (
     SKIPPED_MALFORMED_XML,
     SKIPPED_NON_XML_FORMAT,
+    SKIPPED_UNEXPECTED_XML_ROOT,
     _detect_bom_encoding,
     detect_onix_xml_file,
     identify_and_validate_onix_zip,
 )
 from onix_automation.steps.verify import run_verify
 from onix_automation.steps.zip_validate import run_zip_validate
+from onix_automation.tables import (
+    TAB_APP_LOCKS,
+    TAB_FILE_HISTORY,
+    TAB_FILE_ITEMS,
+    TAB_FTO_FILES,
+    TAB_SCAN,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,47 +116,47 @@ def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT run_ref FROM scan_runs WHERE run_id = %s",
+                f"SELECT SLOT_DATE FROM {TAB_SCAN} WHERE RUN_ID = %s",
                 (run_id,),
             )
             row = cur.fetchone()
-            run_ref = str(row[0]) if row else f"RUN-{run_id}"
+            run_ref = f"SCAN-{run_id}" if (row and row[0] is not None) else f"RUN-{run_id}"
 
             cur.execute(
-                "SELECT COUNT(DISTINCT file_id) FROM file_history "
-                "WHERE run_id = %s AND kind = 'EVENT' AND name = 'DISCOVERED'",
+                f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
+                "WHERE RUN_ID = %s AND KIND = 'EVENT' AND NAME = 'DISCOVERED'",
                 (run_id,),
             )
             files_discovered = int(cur.fetchone()[0])
 
             cur.execute(
-                "SELECT COUNT(DISTINCT file_id) FROM file_history "
-                "WHERE run_id = %s AND kind = 'EVENT' AND name = 'QUEUED'",
+                f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
+                "WHERE RUN_ID = %s AND KIND = 'EVENT' AND NAME = 'QUEUED'",
                 (run_id,),
             )
             files_queued = int(cur.fetchone()[0])
 
             cur.execute(
-                "SELECT COUNT(DISTINCT file_id) FROM file_history "
-                "WHERE run_id = %s AND kind = 'EVENT' "
-                "AND name = 'COMPLETED' "
-                "AND file_id NOT IN ("
-                "  SELECT DISTINCT file_id FROM file_history "
-                "  WHERE run_id = %s AND kind = 'EVENT' "
-                "  AND name IN ('DUPLICATE_SKIPPED', 'SUPERSEDED')"
+                f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
+                "WHERE RUN_ID = %s AND KIND = 'EVENT' "
+                "AND NAME = 'COMPLETED' "
+                "AND FILE_ID NOT IN ("
+                f"  SELECT DISTINCT FILE_ID FROM {TAB_FILE_HISTORY} "
+                "  WHERE RUN_ID = %s AND KIND = 'EVENT' "
+                "  AND NAME IN ('DUPLICATE_SKIPPED', 'SUPERSEDED')"
                 ")",
                 (run_id, run_id),
             )
             files_completed = int(cur.fetchone()[0])
 
             cur.execute(
-                "SELECT COUNT(DISTINCT file_id) FROM file_history "
-                "WHERE run_id = %s AND kind = 'EVENT' "
-                "AND name IN ('RETRY_SCHEDULED', 'MOVED_TO_HOLD', 'WORKER_LOST') "
-                "AND file_id NOT IN ("
-                "  SELECT DISTINCT file_id FROM file_history "
-                "  WHERE run_id = %s AND kind = 'EVENT' "
-                "  AND name IN ('COMPLETED', 'DUPLICATE_SKIPPED', 'SUPERSEDED')"
+                f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
+                "WHERE RUN_ID = %s AND KIND = 'EVENT' "
+                "AND NAME IN ('RETRY_SCHEDULED', 'MOVED_TO_HOLD', 'WORKER_LOST') "
+                "AND FILE_ID NOT IN ("
+                f"  SELECT DISTINCT FILE_ID FROM {TAB_FILE_HISTORY} "
+                "  WHERE RUN_ID = %s AND KIND = 'EVENT' "
+                "  AND NAME IN ('COMPLETED', 'DUPLICATE_SKIPPED', 'SUPERSEDED')"
                 ")",
                 (run_id, run_id),
             )
@@ -156,17 +170,15 @@ def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
                 run_status = "PARTIAL"
 
             cur.execute(
-                "UPDATE scan_runs "
-                "SET status = %s, completed_at = UTC_TIMESTAMP(), "
-                "discovered = %s, queued = %s, "
-                "completed = %s, failed = %s "
-                "WHERE run_id = %s",
+                f"UPDATE {TAB_SCAN} "
+                "SET STATUS = %s, COMPLETED_AT = UTC_TIMESTAMP(), "
+                "DISCOVERED = %s, QUEUED = %s, COMPLETED = %s "
+                "WHERE RUN_ID = %s",
                 (
                     run_status,
                     files_discovered,
                     files_queued,
                     files_completed,
-                    files_failed,
                     run_id,
                 ),
             )
@@ -200,10 +212,10 @@ def finalize_failed_run(db: DatabaseManager, run_id: int, error_message: str) ->
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE scan_runs "
-                "SET status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
-                "error_msg = %s "
-                "WHERE run_id = %s",
+                f"UPDATE {TAB_SCAN} "
+                "SET STATUS = 'FAILED', COMPLETED_AT = UTC_TIMESTAMP(), "
+                "ERROR_MSG = %s "
+                "WHERE RUN_ID = %s",
                 (truncated, run_id),
             )
         finally:
@@ -222,20 +234,20 @@ def cleanup_orphaned_runs(db: DatabaseManager, *, lease_timeout_seconds: int) ->
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE scan_runs sr "
-                "SET sr.status = 'FAILED', "
-                "sr.completed_at = UTC_TIMESTAMP(), "
-                "sr.error_msg = 'orphaned by crash/restart' "
-                "WHERE sr.status = 'RUNNING' "
-                "AND sr.started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) "
+                f"UPDATE {TAB_SCAN} sr "
+                "SET sr.STATUS = 'FAILED', "
+                "sr.COMPLETED_AT = UTC_TIMESTAMP(), "
+                "sr.ERROR_MSG = 'orphaned by crash/restart' "
+                "WHERE sr.STATUS = 'RUNNING' "
+                "AND sr.STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) "
                 "AND NOT EXISTS ("
-                "  SELECT 1 FROM app_locks al "
-                "  JOIN file_history fh ON fh.file_id = al.file_id "
-                "  WHERE al.lock_name = 'ONIX_GLOBAL_LOCK' "
-                "    AND al.status = 'LOCKED' "
-                "    AND fh.kind = 'EVENT' "
-                "    AND fh.run_id = sr.run_id "
-                "    AND COALESCE(al.heartbeat_at, al.locked_at) >= "
+                f"  SELECT 1 FROM {TAB_APP_LOCKS} al "
+                f"  JOIN {TAB_FILE_HISTORY} fh ON fh.FILE_ID = al.FILE_ID "
+                "  WHERE al.LOCK_NAME = 'ONIX_GLOBAL_LOCK' "
+                "    AND al.STATUS = 'LOCKED' "
+                "    AND fh.KIND = 'EVENT' "
+                "    AND fh.RUN_ID = sr.RUN_ID "
+                "    AND COALESCE(al.HEARTBEAT_AT, al.LOCKED_AT) >= "
                 "        DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)"
                 ")",
                 (threshold_seconds, lease_timeout_seconds),
@@ -264,21 +276,21 @@ def _create_serialized_attempt(
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "SELECT status FROM ftp_files " "WHERE file_id = %s FOR UPDATE",
+                        f"SELECT STATUS FROM {TAB_FTO_FILES} WHERE FILE_ID = %s FOR UPDATE",
                         (ctx.process_id,),
                     )
                     cur.fetchone()
                     cur.execute(
-                        "SELECT COALESCE(MAX(attempt_no), 0) + 1 "
-                        "FROM file_history "
-                        "WHERE file_id = %s AND kind = 'STEP' AND name = %s",
+                        "SELECT COALESCE(MAX(ATTEMPT_NO), 0) + 1 "
+                        f"FROM {TAB_FILE_HISTORY} "
+                        "WHERE FILE_ID = %s AND KIND = 'STEP' AND NAME = %s",
                         (ctx.process_id, step_name),
                     )
                     next_num = int(cur.fetchone()[0])
                     cur.execute(
-                        "INSERT INTO file_history "
-                        "(file_id, run_id, kind, name, attempt_no, status, "
-                        "started_at, completed_at) "
+                        f"INSERT INTO {TAB_FILE_HISTORY} "
+                        "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS, "
+                        "STARTED_AT, COMPLETED_AT) "
                         "VALUES (%s, %s, 'STEP', %s, %s, %s, UTC_TIMESTAMP(), "
                         "IF(%s = 'SKIPPED', UTC_TIMESTAMP(), NULL))",
                         (
@@ -292,7 +304,7 @@ def _create_serialized_attempt(
                     )
                     attempt_id = int(cur.lastrowid)
                     cur.execute(
-                        "UPDATE ftp_files SET step = %s WHERE file_id = %s",
+                        f"UPDATE {TAB_FTO_FILES} SET STEP = %s WHERE FILE_ID = %s",
                         (step_name, ctx.file_id),
                     )
                     event_type = "STEP_SKIPPED" if initial_status == "SKIPPED" else "STEP_STARTED"
@@ -345,10 +357,10 @@ def _finish_attempt(
         try:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             cur.execute(
-                "UPDATE file_history "
-                "SET status = %s, completed_at = UTC_TIMESTAMP(), "
-                "duration_sec = %s, records = %s, message = %s "
-                "WHERE history_id = %s",
+                f"UPDATE {TAB_FILE_HISTORY} "
+                "SET STATUS = %s, COMPLETED_AT = UTC_TIMESTAMP(), "
+                "DURATION_SEC = %s, RECORDS = %s, MESSAGE = %s "
+                "WHERE HISTORY_ID = %s",
                 (
                     step_status,
                     duration_seconds,
@@ -385,9 +397,9 @@ def _find_verified_archive_zip(ctx: StepContext) -> Path | None:
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT path, checksum FROM file_items "
-                "WHERE file_id = %s AND kind = 'SOURCE_ZIP' "
-                "ORDER BY item_id DESC",
+                f"SELECT PATH, CHECKSUM FROM {TAB_FILE_ITEMS} "
+                "WHERE FILE_ID = %s AND KIND = 'SOURCE_ZIP' "
+                "ORDER BY ITEM_ID DESC",
                 (ctx.file_id,),
             )
             paths: list[str] = []
@@ -490,8 +502,8 @@ def _needs_full_restart_from_download(ctx: StepContext, succeeded_steps: set[str
             cur = conn.cursor()
             try:
                 cur.execute(
-                    "SELECT path FROM file_items "
-                    "WHERE file_id = %s AND kind IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER')",
+                    f"SELECT PATH FROM {TAB_FILE_ITEMS} "
+                    "WHERE FILE_ID = %s AND KIND IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER')",
                     (ctx.file_id,),
                 )
                 return [str(r[0]) for r in cur.fetchall()]
@@ -520,8 +532,8 @@ def _register_log_artifact(ctx: StepContext, log_path: Path) -> None:
         cur = conn.cursor()
         try:
             cur.execute(
-                "INSERT INTO file_items "
-                "(file_id, kind, name, path, size, checksum, status, created_at) "
+                f"INSERT INTO {TAB_FILE_ITEMS} "
+                "(FILE_ID, KIND, NAME, PATH, SIZE, CHECKSUM, STATUS, CREATED_AT) "
                 "VALUES (%s, 'LOG', %s, %s, %s, %s, 'COMPLETED', UTC_TIMESTAMP())",
                 (
                     ctx.file_id,
@@ -550,9 +562,9 @@ def _write_completion_report(ctx: StepContext) -> None:
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT name, attempt_no, status, duration_sec, "
-                "records FROM file_history "
-                "WHERE file_id = %s AND kind = 'STEP' ORDER BY history_id ASC",
+                "SELECT NAME, ATTEMPT_NO, STATUS, DURATION_SEC, "
+                f"RECORDS FROM {TAB_FILE_HISTORY} "
+                "WHERE FILE_ID = %s AND KIND = 'STEP' ORDER BY HISTORY_ID ASC",
                 (ctx.file_id,),
             )
             steps = [
@@ -566,9 +578,9 @@ def _write_completion_report(ctx: StepContext) -> None:
                 for r in cur.fetchall()
             ]
             cur.execute(
-                "SELECT name, kind, status FROM file_items "
-                "WHERE file_id = %s AND kind IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
-                "ORDER BY item_id ASC",
+                f"SELECT NAME, KIND, STATUS FROM {TAB_FILE_ITEMS} "
+                "WHERE FILE_ID = %s AND KIND IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
+                "ORDER BY ITEM_ID ASC",
                 (ctx.file_id,),
             )
             items = [{"name": r[0], "type": r[1], "status": r[2]} for r in cur.fetchall()]
@@ -593,8 +605,8 @@ def _write_completion_report(ctx: StepContext) -> None:
         try:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             cur.execute(
-                "INSERT INTO file_items "
-                "(file_id, kind, name, path, size, checksum, status, created_at) "
+                f"INSERT INTO {TAB_FILE_ITEMS} "
+                "(FILE_ID, KIND, NAME, PATH, SIZE, CHECKSUM, STATUS, CREATED_AT) "
                 "VALUES (%s, 'REPORT', %s, %s, %s, %s, 'COMPLETED', UTC_TIMESTAMP())",
                 (
                     ctx.file_id,
@@ -640,8 +652,8 @@ class Worker:
         self,
         acq: LockAcquisition,
         *,
-        run_id: int,
-        ftp_client: FtpClient | None,
+        run_id: int | None = None,
+        ftp_client: FtpClient | None = None,
     ) -> str:
         """Process one locked file through the 6-step pipeline.
 
@@ -709,6 +721,7 @@ class Worker:
         outcome = "FAILED"
         finalized = False
         current_attempt_id: int | None = None
+        current_step_name: str | None = None
 
         try:
             # Query prior SUCCESS steps for resume check:
@@ -719,9 +732,9 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "SELECT name, status, history_id FROM file_history "
-                        "WHERE file_id = %s AND kind = 'STEP' AND status <> 'SKIPPED' "
-                        "ORDER BY history_id ASC",
+                        f"SELECT NAME, STATUS, HISTORY_ID FROM {TAB_FILE_HISTORY} "
+                        "WHERE FILE_ID = %s AND KIND = 'STEP' AND STATUS <> 'SKIPPED' "
+                        "ORDER BY HISTORY_ID ASC",
                         (ctx.file_id,),
                     )
                     latest: dict[str, tuple[str, int]] = {}
@@ -763,6 +776,7 @@ class Worker:
                     )
                     ctx.step_attempt_id = attempt_id
                     current_attempt_id = attempt_id
+                    current_step_name = step_name
                     started_mono = time.monotonic()
 
                     try:
@@ -891,14 +905,14 @@ class Worker:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     if archived_path is not None:
                         cur.execute(
-                            "UPDATE file_items SET path = %s "
-                            "WHERE file_id = %s AND kind = 'SOURCE_ZIP'",
+                            f"UPDATE {TAB_FILE_ITEMS} SET PATH = %s "
+                            "WHERE FILE_ID = %s AND KIND = 'SOURCE_ZIP'",
                             (str(archived_path), ctx.file_id),
                         )
                         if cur.rowcount == 0:
                             cur.execute(
-                                "INSERT INTO file_items "
-                                "(file_id, kind, name, path, size, checksum, status) "
+                                f"INSERT INTO {TAB_FILE_ITEMS} "
+                                "(FILE_ID, KIND, NAME, PATH, SIZE, CHECKSUM, STATUS) "
                                 "VALUES (%s, 'SOURCE_ZIP', %s, %s, %s, %s, 'COMPLETED')",
                                 (
                                     ctx.file_id,
@@ -909,10 +923,10 @@ class Worker:
                                 ),
                             )
                     cur.execute(
-                        "UPDATE ftp_files "
-                        "SET status = 'COMPLETED', completed_at = UTC_TIMESTAMP(), "
-                        "heartbeat_at = NULL, error_msg = NULL "
-                        "WHERE file_id = %s",
+                        f"UPDATE {TAB_FTO_FILES} "
+                        "SET STATUS = 'COMPLETED', COMPLETED_AT = UTC_TIMESTAMP(), "
+                        "HEARTBEAT_AT = NULL, ERROR_MSG = NULL "
+                        "WHERE FILE_ID = %s",
                         (ctx.file_id,),
                     )
                     record_event(
@@ -952,10 +966,10 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "UPDATE ftp_files "
-                        "SET status = 'SKIPPED', completed_at = UTC_TIMESTAMP(), "
-                        "heartbeat_at = NULL, error_msg = %s, file_status = %s "
-                        "WHERE file_id = %s",
+                        f"UPDATE {TAB_FTO_FILES} "
+                        "SET STATUS = 'SKIPPED', COMPLETED_AT = UTC_TIMESTAMP(), "
+                        "HEARTBEAT_AT = NULL, ERROR_MSG = %s, FILE_STATUS = %s "
+                        "WHERE FILE_ID = %s",
                         (skip_reason, skip_registry_status, ctx.file_id),
                     )
                     record_event(
@@ -974,6 +988,23 @@ class Worker:
             self.db.run_with_retry(_skip, operation_name="mark_skipped")
             finalized = True
             outcome = "SKIPPED"
+            if skip_event_type == "REMOTE_GONE":
+                send_alert_webhook(
+                    self.app_cfg.ops.alert_webhook_url,
+                    event_type="REMOTE_GONE",
+                    file_id=ctx.file_id,
+                    file_name=ctx.remote_file_name,
+                    error_summary=skip_reason,
+                    dedupe_key=f"REMOTE_GONE:{ctx.file_id}",
+                )
+                send_event_alert_email(
+                    self.app_cfg.email,
+                    event_type="REMOTE_GONE",
+                    file_id=ctx.file_id,
+                    file_name=ctx.remote_file_name,
+                    error_summary=skip_reason,
+                    dedupe_key=f"REMOTE_GONE:{ctx.file_id}",
+                )
             ext_dir = self.app_cfg.storage.extracted_dir / str(ctx.file_id)
             if ext_dir.exists():
                 shutil.rmtree(ext_dir, ignore_errors=True)
@@ -987,17 +1018,17 @@ class Worker:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     if current_attempt_id is not None:
                         cur.execute(
-                            "UPDATE file_history "
-                            "SET status = 'FAILED', completed_at = UTC_TIMESTAMP(), "
-                            "message = 'interrupted' "
-                            "WHERE history_id = %s",
+                            f"UPDATE {TAB_FILE_HISTORY} "
+                            "SET STATUS = 'FAILED', COMPLETED_AT = UTC_TIMESTAMP(), "
+                            "MESSAGE = 'interrupted' "
+                            "WHERE HISTORY_ID = %s",
                             (current_attempt_id,),
                         )
                     cur.execute(
-                        "UPDATE file_items "
-                        "SET status = 'EXTRACTED' "
-                        "WHERE file_id = %s AND kind IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
-                        "AND status = 'PROCESSING'",
+                        f"UPDATE {TAB_FILE_ITEMS} "
+                        "SET STATUS = 'EXTRACTED' "
+                        "WHERE FILE_ID = %s AND KIND IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
+                        "AND STATUS = 'PROCESSING'",
                         (ctx.file_id,),
                     )
                     apply_process_failure_in_tx(
@@ -1033,10 +1064,10 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "UPDATE ftp_files "
-                        "SET status = 'HOLD', retry_at = NULL, "
-                        "error_msg = %s, heartbeat_at = NULL, file_status = 'FAILED' "
-                        "WHERE file_id = %s",
+                        f"UPDATE {TAB_FTO_FILES} "
+                        "SET STATUS = 'HOLD', RETRY_AT = NULL, "
+                        "ERROR_MSG = %s, HEARTBEAT_AT = NULL, FILE_STATUS = 'FAILED' "
+                        "WHERE FILE_ID = %s",
                         (err_text, ctx.file_id),
                     )
                     record_event(
@@ -1073,6 +1104,13 @@ class Worker:
 
         except Exception as retry_exc:
             err_text = str(retry_exc)[:4000]
+            is_network_err = isinstance(retry_exc, NetworkRetryableError | DatabaseError) or (
+                current_step_name == "DOWNLOAD"
+                and isinstance(retry_exc, RetryableError)
+                and "disk space" not in err_text.lower()
+                and "remote file missing" not in err_text.lower()
+            )
+            error_class = "NETWORK" if is_network_err else "PROCESSING"
 
             # Fail.
             def _fail(conn: Any) -> str:
@@ -1090,6 +1128,10 @@ class Worker:
                         backoff_cap=self.app_cfg.orch.backoff_cap,
                         event_type="INTERRUPTED" if interrupted_by_signal else "RETRY_SCHEDULED",
                         increment_retry=not interrupted_by_signal,
+                        error_class=error_class,
+                        network_max_retries=self.app_cfg.orch.network_max_retries,
+                        network_backoff_base=self.app_cfg.orch.network_backoff_base,
+                        network_backoff_cap=self.app_cfg.orch.network_backoff_cap,
                     )
                     ctx.lock_manager.release_lock(conn, ctx.fencing_token)
                     return res
@@ -1192,9 +1234,9 @@ class Worker:
             try:
                 ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                 cur.execute(
-                    "SELECT item_id, name, kind, path FROM file_items "
-                    "WHERE file_id = %s AND kind IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
-                    "ORDER BY item_id ASC",
+                    f"SELECT ITEM_ID, NAME, KIND, PATH FROM {TAB_FILE_ITEMS} "
+                    "WHERE FILE_ID = %s AND KIND IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
+                    "ORDER BY ITEM_ID ASC",
                     (ctx.file_id,),
                 )
                 return [(int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()]
@@ -1249,8 +1291,21 @@ class Worker:
                         )
                 valid_items.append((item_id, item_name, res.reason))
             else:
-                if is_onix_ext and res.status_code == SKIPPED_MALFORMED_XML:
-                    raise NonRetryableError(res.reason)
+                if is_onix_ext:
+                    if res.status_code == SKIPPED_MALFORMED_XML:
+                        raise NonRetryableError(res.reason)
+                    if (
+                        res.status_code == SKIPPED_UNEXPECTED_XML_ROOT
+                        and (res.local_root or "").lower() == "html"
+                    ):
+                        raise NonRetryableError(
+                            f"HTML error page detected in ONIX file {item_name!r}: {res.reason}"
+                        )
+                    if res.status_code == SKIPPED_NON_XML_FORMAT and not res.is_delimited_text:
+                        raise NonRetryableError(
+                            f"Empty, binary, or non-delimited content in ONIX file "
+                            f"{item_name!r}: {res.reason}"
+                        )
                 invalid_items.append((item_id, item_name, res.status_code, res.reason))
 
         if not invalid_items:
@@ -1286,8 +1341,8 @@ class Worker:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     for item_id, _item_name, _code, reason in invalid_items:
                         cur.execute(
-                            "UPDATE file_items SET kind = 'OTHER', error_msg = %s "
-                            "WHERE item_id = %s",
+                            f"UPDATE {TAB_FILE_ITEMS} SET KIND = 'OTHER', ERROR_MSG = %s "
+                            "WHERE ITEM_ID = %s",
                             (reason[:4000], item_id),
                         )
                         record_event(
@@ -1328,14 +1383,14 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "UPDATE file_items SET path = %s "
-                        "WHERE file_id = %s AND kind = 'SOURCE_ZIP'",
+                        f"UPDATE {TAB_FILE_ITEMS} SET PATH = %s "
+                        "WHERE FILE_ID = %s AND KIND = 'SOURCE_ZIP'",
                         (str(_arch), ctx.file_id),
                     )
                     if cur.rowcount == 0:
                         cur.execute(
-                            "INSERT INTO file_items "
-                            "(file_id, kind, name, path, size, checksum, status) "
+                            f"INSERT INTO {TAB_FILE_ITEMS} "
+                            "(FILE_ID, KIND, NAME, PATH, SIZE, CHECKSUM, STATUS) "
                             "VALUES (%s, 'SOURCE_ZIP', %s, %s, %s, %s, NULL)",
                             (
                                 ctx.file_id,
@@ -1387,9 +1442,9 @@ class Worker:
             try:
                 ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                 cur.execute(
-                    "SELECT 1 FROM file_history "
-                    "WHERE file_id = %s AND kind = 'EVENT' AND name = 'STEP_SUCCESS' "
-                    "AND message LIKE 'REMOTE_ACTION_DONE:%' LIMIT 1",
+                    f"SELECT 1 FROM {TAB_FILE_HISTORY} "
+                    "WHERE FILE_ID = %s AND KIND = 'EVENT' AND NAME = 'STEP_SUCCESS' "
+                    "AND MESSAGE LIKE 'REMOTE_ACTION_DONE:%' LIMIT 1",
                     (ctx.file_id,),
                 )
                 return cur.fetchone() is not None
@@ -1530,7 +1585,7 @@ class Worker:
             cur = conn.cursor()
             try:
                 cur.execute(
-                    "SELECT file_size, remote_mtime FROM ftp_files WHERE file_id = %s",
+                    f"SELECT FILE_SIZE, REMOTE_MTIME FROM {TAB_FTO_FILES} WHERE FILE_ID = %s",
                     (ctx.file_id,),
                 )
                 row = cur.fetchone()
@@ -1588,7 +1643,7 @@ class Worker:
     def process_queued_files(
         self,
         *,
-        run_id: int,
+        run_id: int | None = None,
         ftp_client: FtpClient | None = None,
     ) -> tuple[int, bool]:
         """Process eligible queued files up to MAX_FILES_PER_RUN without scanning FTP."""
@@ -1616,6 +1671,7 @@ class Worker:
             ftp_client = FtpClient(
                 self.app_cfg.ftp,
                 alert_webhook_url=self.app_cfg.ops.alert_webhook_url,
+                email_cfg=self.app_cfg.email,
             )
             with ftp_client:
                 scan_and_register(
@@ -1627,6 +1683,9 @@ class Worker:
                     ftp_scan_max_seconds=self.app_cfg.ftp.scan_max_seconds,
                     ftp_warn_file_count=self.app_cfg.ftp.warn_file_count,
                     continue_on_registration_error=True,
+                    ftp_clock_offset_auto=self.app_cfg.ftp.clock_offset_auto,
+                    ftp_allowed_extensions=self.app_cfg.ftp.allowed_extensions,
+                    email_cfg=self.app_cfg.email,
                 )
 
                 _, interrupted = self.process_queued_files(

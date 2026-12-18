@@ -10,6 +10,8 @@ import logging
 import math
 import os
 import re
+import tempfile
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -90,6 +92,8 @@ class DbConfig:
     lock_retry_attempts: int
     lock_retry_base_seconds: float
     migration_lock_timeout: int
+    ssl_ca: str | None = None
+    ssl_verify_identity: bool = True
 
     # Load and validate tracking database configuration from environment.
     @classmethod
@@ -120,6 +124,14 @@ class DbConfig:
             raw_mig_lock_timeout = os.getenv("MIGRATION_LOCK_TIMEOUT", "30")
             mig_lock_key = "MIGRATION_LOCK_TIMEOUT"
 
+        ssl_ca = os.getenv("DB_SSL_CA", "").strip() or None
+        if ssl_ca is not None and not Path(ssl_ca).is_file():
+            raise ConfigError(f"DB_SSL_CA does not exist or is not a file: {ssl_ca!r}")
+        ssl_verify_identity = _parse_bool(
+            os.getenv("DB_SSL_VERIFY_IDENTITY", "true"),
+            "DB_SSL_VERIFY_IDENTITY",
+        )
+
         return cls(
             host=host,
             port=_parse_int(os.getenv("DB_PORT", "3306"), "DB_PORT", minimum=1, maximum=65535),
@@ -139,6 +151,8 @@ class DbConfig:
                 minimum=0.01,
             ),
             migration_lock_timeout=_parse_int(raw_mig_lock_timeout, mig_lock_key, minimum=1),
+            ssl_ca=ssl_ca,
+            ssl_verify_identity=ssl_verify_identity,
         )
 
 
@@ -161,6 +175,9 @@ class FtpConfig:
     clock_offset_seconds: int = 0
     warn_file_count: int = 5000
     scan_max_seconds: int = 120
+    clock_offset_auto: bool = False
+    allowed_extensions: tuple[str, ...] = (".zip",)
+    recursive_dirs: tuple[str, ...] = ()
 
     # Load and validate FTP configuration from environment variables.
     @classmethod
@@ -203,6 +220,14 @@ class FtpConfig:
                 f"FTP_REMOTE_DIR must be an absolute path starting with '/', got {remote_dir!r}"
             )
 
+        raw_exts = _parse_csv(os.getenv("FTP_ALLOWED_EXTENSIONS", "zip"))
+        if not raw_exts:
+            raise ConfigError("FTP_ALLOWED_EXTENSIONS cannot be empty")
+        allowed_extensions = tuple(
+            dict.fromkeys(e.lower() if e.startswith(".") else f".{e.lower()}" for e in raw_exts)
+        )
+        recursive_dirs = _parse_csv(os.getenv("FTP_RECURSIVE_DIRS", ""))
+
         return cls(
             host=host,
             port=_parse_int(os.getenv("FTP_PORT", "21"), "FTP_PORT", minimum=1, maximum=65535),
@@ -230,6 +255,12 @@ class FtpConfig:
                 "FTP_SCAN_MAX_SECONDS",
                 minimum=1,
             ),
+            clock_offset_auto=_parse_bool(
+                os.getenv("FTP_CLOCK_OFFSET_AUTO", "false"),
+                "FTP_CLOCK_OFFSET_AUTO",
+            ),
+            allowed_extensions=allowed_extensions,
+            recursive_dirs=recursive_dirs,
         )
 
 
@@ -248,6 +279,9 @@ class OrchestratorConfig:
     ordering_mode: str
     ordering_key_mode: str = "date_seq"
     dedupe_by_content: bool = True
+    network_max_retries: int = 12
+    network_backoff_base: int = 120
+    network_backoff_cap: int = 3600
 
     # Load and validate Stage 3 orchestrator settings from environment.
     @classmethod
@@ -311,6 +345,21 @@ class OrchestratorConfig:
                 f"ORDERING_KEY_MODE must be seq|date_seq|mtime, got {ordering_key_mode!r}"
             )
 
+        network_max_retries = _parse_int(
+            os.getenv("NETWORK_MAX_RETRIES", "12"), "NETWORK_MAX_RETRIES", minimum=0
+        )
+        network_backoff_base = _parse_int(
+            os.getenv("NETWORK_BACKOFF_BASE", "120"), "NETWORK_BACKOFF_BASE", minimum=1
+        )
+        network_backoff_cap = _parse_int(
+            os.getenv("NETWORK_BACKOFF_CAP", "3600"), "NETWORK_BACKOFF_CAP", minimum=1
+        )
+        if network_backoff_cap < network_backoff_base:
+            raise ConfigError(
+                f"NETWORK_BACKOFF_CAP ({network_backoff_cap}) must be >= "
+                f"NETWORK_BACKOFF_BASE ({network_backoff_base})"
+            )
+
         return cls(
             max_retries=max_retries,
             backoff_base=backoff_base,
@@ -325,6 +374,9 @@ class OrchestratorConfig:
             dedupe_by_content=_parse_bool(
                 os.getenv("DEDUPE_BY_CONTENT", "true"), "DEDUPE_BY_CONTENT"
             ),
+            network_max_retries=network_max_retries,
+            network_backoff_base=network_backoff_base,
+            network_backoff_cap=network_backoff_cap,
         )
 
 
@@ -348,6 +400,85 @@ def _parse_item_types(value: str, name: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
+def _forbidden_system_dirs() -> set[Path]:
+    dirs: set[Path] = {
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    for candidate in (
+        "/",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/srv",
+        "/sys",
+        "/tmp",
+        "/usr",
+        "/var",
+        "C:\\Windows",
+        "C:\\Program Files",
+        "C:\\Program Files (x86)",
+        "C:\\Users",
+    ):
+        dirs.add(Path(candidate).resolve())
+    return dirs
+
+
+def validate_storage_paths(paths: dict[str, Path]) -> None:
+    """Ensure storage directories are distinct, non-nested, and not root/home/system dirs."""
+    forbidden = _forbidden_system_dirs()
+    resolved_items: list[tuple[str, Path]] = []
+    for label, p in paths.items():
+        rp = p.resolve()
+        if rp == rp.parent or rp in forbidden:
+            raise ConfigError(
+                f"{label} cannot point to filesystem root, home, or system directory: {rp}"
+            )
+        resolved_items.append((label, rp))
+
+    for i, (label_a, path_a) in enumerate(resolved_items):
+        for label_b, path_b in resolved_items[i + 1 :]:
+            if path_a == path_b:
+                raise ConfigError(
+                    f"{label_a} and {label_b} must not be the same directory: {path_a}"
+                )
+            if path_a.is_relative_to(path_b) or path_b.is_relative_to(path_a):
+                raise ConfigError(
+                    f"{label_a} ({path_a}) and {label_b} ({path_b}) must not overlap or nest"
+                )
+
+
+def validate_storage_writable(storage_cfg: StorageConfig) -> None:
+    """Verify all configured storage directories can be created and written to at startup."""
+    targets = (
+        ("STORAGE_DOWNLOAD_DIR", storage_cfg.download_dir),
+        ("STORAGE_EXTRACTED_DIR", storage_cfg.extracted_dir),
+        ("ARCHIVE_DIR", storage_cfg.archive_dir),
+        ("LOG_DIR", storage_cfg.log_dir),
+    )
+    for label, dir_path in targets:
+        try:
+            dir_path.mkdir(parents=True, exist_ok=True)
+            probe = dir_path / f".write_probe.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            probe.write_bytes(b"ok")
+            probe.unlink(missing_ok=True)
+        except OSError as exc:
+            raise ConfigError(
+                f"{label} ({dir_path}) is not writable: {exc}. "
+                "Fix directory ownership/permissions (e.g. chown -R 10001:10001 ./storage "
+                "for Docker bind mounts) or use a writable named volume."
+            ) from exc
+
+
 @dataclass(frozen=True)
 class StorageConfig:
     """Local storage directories and disk headroom."""
@@ -361,11 +492,23 @@ class StorageConfig:
     # From env.
     @classmethod
     def from_env(cls) -> StorageConfig:
+        download_dir = Path(os.getenv("STORAGE_DOWNLOAD_DIR", "./storage/downloads")).resolve()
+        extracted_dir = Path(os.getenv("STORAGE_EXTRACTED_DIR", "./storage/extracted")).resolve()
+        archive_dir = Path(os.getenv("ARCHIVE_DIR", "./storage/archive")).resolve()
+        log_dir = Path(os.getenv("LOG_DIR", "./storage/logs")).resolve()
+        validate_storage_paths(
+            {
+                "STORAGE_DOWNLOAD_DIR": download_dir,
+                "STORAGE_EXTRACTED_DIR": extracted_dir,
+                "ARCHIVE_DIR": archive_dir,
+                "LOG_DIR": log_dir,
+            }
+        )
         return cls(
-            download_dir=Path(os.getenv("STORAGE_DOWNLOAD_DIR", "./storage/downloads")).resolve(),
-            extracted_dir=Path(os.getenv("STORAGE_EXTRACTED_DIR", "./storage/extracted")).resolve(),
-            archive_dir=Path(os.getenv("ARCHIVE_DIR", "./storage/archive")).resolve(),
-            log_dir=Path(os.getenv("LOG_DIR", "./storage/logs")).resolve(),
+            download_dir=download_dir,
+            extracted_dir=extracted_dir,
+            archive_dir=archive_dir,
+            log_dir=log_dir,
             min_free_disk_bytes=_parse_int(
                 os.getenv("MIN_FREE_DISK_BYTES", "104857600"),
                 "MIN_FREE_DISK_BYTES",
@@ -668,6 +811,8 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "DB_MIGRATION_LOCK_TIMEOUT",
     "MIGRATION_LOCK_TIMEOUT",
     "DB_ALLOWED_HOST",
+    "DB_SSL_CA",
+    "DB_SSL_VERIFY_IDENTITY",
     "FTP_HOST",
     "FTP_PORT",
     "FTP_USER",
@@ -681,6 +826,9 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "FTP_TIME_SOURCE",
     "FTP_LIST_TIMEZONE",
     "FTP_CLOCK_OFFSET_SECONDS",
+    "FTP_CLOCK_OFFSET_AUTO",
+    "FTP_ALLOWED_EXTENSIONS",
+    "FTP_RECURSIVE_DIRS",
     "FTP_WARN_FILE_COUNT",
     "FTP_SCAN_MAX_SECONDS",
     "FTP_SCAN_TIMES",
@@ -778,10 +926,17 @@ class EmailConfig:
     smtp_use_tls: bool = True
     allowed_sender: str = ""
     allowed_smtp_host: str = ""
+    email_no_new_files: str = "daily_summary"
 
     @classmethod
     def from_env(cls) -> EmailConfig:
         """Load and validate SMTP and email recipient settings from environment."""
+        no_new_files_mode = os.getenv("EMAIL_NO_NEW_FILES", "daily_summary").strip().lower()
+        if no_new_files_mode not in {"never", "daily_summary", "every_scan"}:
+            raise ConfigError(
+                "EMAIL_NO_NEW_FILES must be one of never|daily_summary|every_scan, "
+                f"got {no_new_files_mode!r}"
+            )
         return cls(
             enabled=_parse_bool(os.getenv("EMAIL_ENABLED", "false"), "EMAIL_ENABLED"),
             test_mode=_parse_bool(os.getenv("EMAIL_TEST_MODE", "true"), "EMAIL_TEST_MODE"),
@@ -802,6 +957,7 @@ class EmailConfig:
             smtp_use_tls=_parse_bool(os.getenv("SMTP_USE_TLS", "true"), "SMTP_USE_TLS"),
             allowed_sender=os.getenv("EMAIL_ALLOWED_SENDER", "").strip(),
             allowed_smtp_host=os.getenv("SMTP_ALLOWED_HOST", "").strip(),
+            email_no_new_files=no_new_files_mode,
         )
 
 
@@ -877,6 +1033,15 @@ def validate_production_config(cfg: AppConfig) -> None:
     """Enforce production safety invariants."""
     if os.getenv("ONIX_SKIP_DOTENV", "").strip().lower() in {"1", "true", "yes", "on"}:
         raise ConfigError("ONIX_SKIP_DOTENV cannot be enabled when APP_ENV=production")
+    if cfg.db.host.strip().lower() not in {"127.0.0.1", "localhost", "::1", "mysql"}:
+        if not cfg.db.ssl_ca:
+            raise ConfigError("DB_SSL_CA is required when APP_ENV=production and DB_HOST is remote")
+        if not cfg.db.ssl_verify_identity:
+            raise ConfigError(
+                "DB_SSL_VERIFY_IDENTITY must be true when APP_ENV=production and DB_HOST is remote"
+            )
+    elif cfg.db.ssl_ca and not cfg.db.ssl_verify_identity:
+        raise ConfigError("DB_SSL_VERIFY_IDENTITY must be true when DB_SSL_CA is set in production")
     if cfg.db.user.strip().lower() == "root":
         raise ConfigError(
             "DB_USER='root' is not allowed when APP_ENV=production; "

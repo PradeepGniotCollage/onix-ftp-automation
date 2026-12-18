@@ -186,7 +186,8 @@ def test_p0_1_real_onix_sizes_and_single_component_routing(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT file_name, status, retries " "FROM ftp_files " "ORDER BY file_id ASC"
+                "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS, RETRIES "
+                "FROM tab_fto_files ORDER BY FILE_ID ASC"
             )
             rows = cur.fetchall()
             assert len(rows) == 2
@@ -468,8 +469,8 @@ def test_p0_3_automation_runs_never_left_running_on_failure_or_crash(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT status, completed_at, error_msg "
-                "FROM scan_runs ORDER BY run_id DESC LIMIT 1"
+                "SELECT STATUS, COMPLETED_AT, ERROR_MSG "
+                "FROM tab_scan ORDER BY RUN_ID DESC LIMIT 1"
             )
             status, completed_at, err_msg = cur.fetchone()
             assert status == "FAILED"
@@ -478,10 +479,10 @@ def test_p0_3_automation_runs_never_left_running_on_failure_or_crash(
 
             # 2. Simulate an old orphaned RUNNING run (e.g. kill -9)
             cur.execute(
-                "INSERT INTO scan_runs (run_ref, status, started_at) "
-                "VALUES ('RUN-ORPHAN-CRASH', 'RUNNING', "
-                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 60 MINUTE))"
+                "INSERT INTO tab_scan (STATUS, STARTED_AT) "
+                "VALUES ('RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 60 MINUTE))"
             )
+            orphan_run_id = int(cur.lastrowid)
             conn.commit()
             cur.close()
 
@@ -495,8 +496,8 @@ def test_p0_3_automation_runs_never_left_running_on_failure_or_crash(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT status, completed_at, error_msg "
-                "FROM scan_runs WHERE run_ref = 'RUN-ORPHAN-CRASH'"
+                "SELECT STATUS, COMPLETED_AT, ERROR_MSG FROM tab_scan WHERE RUN_ID = %s",
+                (orphan_run_id,),
             )
             st, comp, msg = cur.fetchone()
             assert st == "FAILED"
@@ -510,7 +511,7 @@ def test_p0_3_automation_runs_never_left_running_on_failure_or_crash(
 def _print_run_status_counts(db: DatabaseManager, label: str) -> dict[str, int]:
     with db.connection() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT status, COUNT(*) FROM scan_runs GROUP BY 1")
+        cur.execute("SELECT STATUS, COUNT(*) FROM tab_scan GROUP BY 1")
         counts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
         cur.close()
     print(f"[{label}] scan_runs status counts: {counts}")
@@ -628,7 +629,7 @@ def test_p0_3_hard_kill_then_restart_cleans_orphan_running(tmp_path: Path) -> No
             while time.monotonic() < deadline:
                 with db.connection() as conn:
                     cur = conn.cursor()
-                    cur.execute("SELECT COUNT(*) FROM scan_runs WHERE status = 'RUNNING'")
+                    cur.execute("SELECT COUNT(*) FROM tab_scan WHERE STATUS = 'RUNNING'")
                     cnt = int(cur.fetchone()[0])
                     cur.close()
                 if cnt >= 1:
@@ -642,7 +643,7 @@ def test_p0_3_hard_kill_then_restart_cleans_orphan_running(tmp_path: Path) -> No
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE scan_runs " "SET started_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE)"
+                "UPDATE tab_scan " "SET STARTED_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE)"
             )
             conn.commit()
             cur.close()
@@ -676,11 +677,11 @@ def test_p0_3_two_concurrent_daemons_live_lock_not_marked_failed(tmp_path: Path)
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, "
-                "found_at, file_status, status, retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'long.zip', '/incoming/long.zip', 100, UTC_TIMESTAMP(), "
-                "'QUEUED', 'QUEUED', 0, 3, %s)",
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                "FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, '/incoming/long.zip', 100, UTC_TIMESTAMP(), "
+                "'QUEUED', 'SCHEDULED', 0, 3, %s)",
                 (run1_id, "a" * 64),
             )
             fid = int(cur.lastrowid)
@@ -693,9 +694,9 @@ def test_p0_3_two_concurrent_daemons_live_lock_not_marked_failed(tmp_path: Path)
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE scan_runs "
-                "SET started_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE) "
-                "WHERE run_id = %s",
+                "UPDATE tab_scan "
+                "SET STARTED_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE) "
+                "WHERE RUN_ID = %s",
                 (run1_id,),
             )
             record_event(
@@ -717,7 +718,7 @@ def test_p0_3_two_concurrent_daemons_live_lock_not_marked_failed(tmp_path: Path)
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM scan_runs WHERE run_id = %s", (run1_id,))
+            cur.execute("SELECT STATUS FROM tab_scan WHERE RUN_ID = %s", (run1_id,))
             assert cur.fetchone()[0] == "RUNNING"
             cur.close()
     finally:
@@ -784,12 +785,12 @@ def test_p0_4_housekeeping_failure_does_not_crash_run_or_block_next_file(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM ftp_files WHERE status = 'COMPLETED'")
+            cur.execute("SELECT COUNT(*) FROM tab_fto_files WHERE STATUS = 'COMPLETED'")
             assert int(cur.fetchone()[0]) == 5
 
             cur.execute(
-                "SELECT COUNT(*) FROM file_history "
-                "WHERE kind = 'EVENT' AND name = 'HOUSEKEEPING_FAILED'"
+                "SELECT COUNT(*) FROM tab_file_history "
+                "WHERE KIND = 'EVENT' AND NAME = 'HOUSEKEEPING_FAILED'"
             )
             assert int(cur.fetchone()[0]) == 5
             cur.close()

@@ -8,6 +8,7 @@ from typing import Any
 
 from onix_automation.errors import NonRetryableError, RetryableError
 from onix_automation.steps import StepContext
+from onix_automation.tables import TAB_FILE_HISTORY, TAB_FILE_ITEMS, TAB_UPDATE_LOGS
 
 _CORE_PRIOR_STEPS = ("DOWNLOAD", "ZIP_VALIDATE", "EXTRACT")
 _COMPONENT_STEPS = ("CODE_UPDATER", "ONIX_ENGINE")
@@ -26,9 +27,9 @@ def run_verify(ctx: StepContext) -> int | None:
             # 1. Core prior steps' latest non-SKIPPED attempt must be SUCCESS
             for step_name in _CORE_PRIOR_STEPS:
                 cur.execute(
-                    "SELECT status FROM file_history "
-                    "WHERE file_id = %s AND kind = 'STEP' AND name = %s AND status <> 'SKIPPED' "
-                    "ORDER BY attempt_no DESC LIMIT 1",
+                    f"SELECT STATUS FROM {TAB_FILE_HISTORY} "
+                    "WHERE FILE_ID = %s AND KIND = 'STEP' AND NAME = %s AND STATUS <> 'SKIPPED' "
+                    "ORDER BY ATTEMPT_NO DESC LIMIT 1",
                     (ctx.file_id, step_name),
                 )
                 row = cur.fetchone()
@@ -41,9 +42,9 @@ def run_verify(ctx: StepContext) -> int | None:
             # Component steps: must be SUCCESS unless optional & SKIPPED (0 items)
             for step_name in _COMPONENT_STEPS:
                 cur.execute(
-                    "SELECT status FROM file_history "
-                    "WHERE file_id = %s AND kind = 'STEP' AND name = %s AND status <> 'SKIPPED' "
-                    "ORDER BY attempt_no DESC LIMIT 1",
+                    f"SELECT STATUS FROM {TAB_FILE_HISTORY} "
+                    "WHERE FILE_ID = %s AND KIND = 'STEP' AND NAME = %s AND STATUS <> 'SKIPPED' "
+                    "ORDER BY ATTEMPT_NO DESC LIMIT 1",
                     (ctx.file_id, step_name),
                 )
                 row = cur.fetchone()
@@ -58,9 +59,9 @@ def run_verify(ctx: StepContext) -> int | None:
                     )
                 else:
                     cur.execute(
-                        "SELECT status FROM file_history "
-                        "WHERE file_id = %s AND kind = 'STEP' AND name = %s "
-                        "ORDER BY attempt_no DESC LIMIT 1",
+                        f"SELECT STATUS FROM {TAB_FILE_HISTORY} "
+                        "WHERE FILE_ID = %s AND KIND = 'STEP' AND NAME = %s "
+                        "ORDER BY ATTEMPT_NO DESC LIMIT 1",
                         (ctx.file_id, step_name),
                     )
                     skip_row = cur.fetchone()
@@ -72,8 +73,8 @@ def run_verify(ctx: StepContext) -> int | None:
 
             # 2. No FAILED or PROCESSING items anywhere for this file
             cur.execute(
-                "SELECT COUNT(*) FROM file_items "
-                "WHERE file_id = %s AND status IN ('FAILED', 'PROCESSING')",
+                f"SELECT COUNT(*) FROM {TAB_FILE_ITEMS} "
+                "WHERE FILE_ID = %s AND STATUS IN ('FAILED', 'PROCESSING')",
                 (ctx.file_id,),
             )
             if int(cur.fetchone()[0]) > 0:
@@ -91,8 +92,8 @@ def run_verify(ctx: StepContext) -> int | None:
             for comp_name, types_tuple in component_types:
                 placeholders = ", ".join(["%s"] * len(types_tuple))
                 cur.execute(
-                    f"SELECT item_id, status FROM file_items "
-                    f"WHERE file_id = %s AND kind IN ({placeholders})",
+                    f"SELECT ITEM_ID, STATUS FROM {TAB_FILE_ITEMS} "
+                    f"WHERE FILE_ID = %s AND KIND IN ({placeholders})",
                     (ctx.file_id, *types_tuple),
                 )
                 items = cur.fetchall()
@@ -110,11 +111,11 @@ def run_verify(ctx: StepContext) -> int | None:
 
                     # Item-wise update log check (latest attempt for this item + component)
                     cur.execute(
-                        "SELECT status FROM update_logs "
-                        "WHERE item_id = %s AND component = %s "
-                        "AND history_id = ("
-                        "  SELECT MAX(history_id) FROM update_logs "
-                        "  WHERE item_id = %s AND component = %s"
+                        f"SELECT STATUS FROM {TAB_UPDATE_LOGS} "
+                        "WHERE ITEM_ID = %s AND COMPONENT = %s "
+                        "AND HISTORY_ID = ("
+                        f"  SELECT MAX(HISTORY_ID) FROM {TAB_UPDATE_LOGS} "
+                        "  WHERE ITEM_ID = %s AND COMPONENT = %s"
                         ")",
                         (item_id, comp_name, item_id, comp_name),
                     )
@@ -130,11 +131,11 @@ def run_verify(ctx: StepContext) -> int | None:
                     "VERIFY failed: at least one component must process >= 1 item"
                 )
 
-            # 3. No ONIX-extension or DD-pattern item may remain ignored in kind='OTHER'
+            # 3. No ONIX-extension or DD-pattern item may remain ignored in KIND='OTHER'
             cur.execute(
-                "SELECT item_id, name FROM file_items "
-                "WHERE file_id = %s AND kind = 'OTHER' "
-                "AND (error_msg IS NULL OR error_msg NOT LIKE 'SKIPPED_NON_XML_FORMAT%')",
+                f"SELECT ITEM_ID, NAME FROM {TAB_FILE_ITEMS} "
+                "WHERE FILE_ID = %s AND KIND = 'OTHER' "
+                "AND (ERROR_MSG IS NULL OR ERROR_MSG NOT LIKE 'SKIPPED_NON_XML_FORMAT%')",
                 (ctx.file_id,),
             )
             dd_patterns = ctx.app_cfg.components.dd_file_patterns

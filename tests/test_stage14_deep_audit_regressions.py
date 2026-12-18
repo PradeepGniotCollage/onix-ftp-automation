@@ -28,9 +28,9 @@ from onix_automation.config import (
 from onix_automation.db import DatabaseManager, create_direct_connection
 from onix_automation.errors import ConfigError, RetryableError
 from onix_automation.ftp_client import FtpClient, parse_list_line
+from onix_automation.init_db import SchemaInitError, init_database
 from onix_automation.lock import HeartbeatThread
 from onix_automation.main import configure_logging, maybe_run_download_worker
-from onix_automation.migrations import MigrationFile, MigrationRunner
 from onix_automation.scheduler import ScheduledFtpScanner
 from onix_automation.steps import StepContext
 from onix_automation.steps.verify import run_verify
@@ -67,29 +67,39 @@ def test_db_direct_conn_closes_on_tz_error_and_pool_retry_on_pool_error() -> Non
         assert mgr.run_with_retry(lambda _c: "ok", operation_name="pool_retry") == "ok"
 
 
-def test_migration_runner_rollbacks_and_consumes_rows(tmp_path: Path) -> None:
+def test_init_db_refuses_non_empty_and_rolls_back_on_error(tmp_path: Path) -> None:
     conn = MagicMock()
     cur = MagicMock()
-    cur.with_rows = True
     conn.cursor.return_value = cur
+
+    # Simulate existing ONIX table -> refuses without executing schema DDL
+    cur.fetchall.return_value = [("tab_scan",)]
+    with (
+        patch("onix_automation.init_db.create_direct_connection", return_value=conn),
+        pytest.raises(SchemaInitError, match="non-empty database"),
+    ):
+        init_database(_dummy_db_cfg())
+    conn.rollback.assert_called_once()
+
+    # Simulate empty DB with bad SQL error -> rolls back cleanly
+    conn2 = MagicMock()
+    cur2 = MagicMock()
+    conn2.cursor.return_value = cur2
+    cur2.fetchall.return_value = []
 
     def _exec(sql: str, _params: Any = None) -> None:
         if "BAD_SQL" in sql:
             raise RuntimeError("boom")
 
-    cur.execute.side_effect = _exec
-    mig = MigrationFile(
-        version=1,
-        filename="V001__t.sql",
-        description="t",
-        path=tmp_path / "V001__t.sql",
-        checksum="a" * 64,
-        sql_text="SELECT 1;\nBAD_SQL;",
-    )
-    with pytest.raises(Exception, match="boom"):
-        MigrationRunner._apply_single(conn, cur, mig)
-    cur.fetchall.assert_called()
-    conn.rollback.assert_called_once()
+    cur2.execute.side_effect = _exec
+    bad_schema = tmp_path / "bad_schema.sql"
+    bad_schema.write_text("SELECT 1;\nBAD_SQL;", encoding="utf-8")
+    with (
+        patch("onix_automation.init_db.create_direct_connection", return_value=conn2),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        init_database(_dummy_db_cfg(), schema_path=bad_schema)
+    conn2.rollback.assert_called_once()
 
 
 def test_config_and_alerts_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -296,7 +306,7 @@ def test_cleanup_protects_queued_and_checks_actual_deletion(tmp_path: Path) -> N
 
     conn = MagicMock()
     cur = MagicMock()
-    cur.fetchall.return_value = [(7, "QUEUED")]
+    cur.fetchall.return_value = [(7, "SCHEDULED")]
     conn.cursor.return_value = cur
     db = MagicMock()
     db.run_with_retry.side_effect = lambda fn, operation_name="": fn(conn)
@@ -339,15 +349,16 @@ def test_main_download_worker_finalizes_failed_run_and_closes_log_handlers(tmp_p
 
     with (
         patch("onix_automation.main._has_eligible_queued_files", return_value=True),
-        patch("onix_automation.main.create_automation_run", return_value=(99, "RUN-99")),
+        patch("onix_automation.main.create_automation_run") as scan_create_mock,
         patch("onix_automation.main.FtpClient") as ftp_cls,
-        patch("onix_automation.main.finalize_failed_run") as fin_mock,
     ):
         ftp_cls.return_value.__enter__.return_value = MagicMock()
         ftp_cls.return_value.__exit__.return_value = False
         with pytest.raises(RuntimeError, match="ftp boom"):
             maybe_run_download_worker(app_cfg, db, worker, last_poll_at=None)
-    fin_mock.assert_called_once_with(db, 99, "ftp boom")
+    scan_create_mock.assert_not_called()
+    worker.process_queued_files.assert_called_once()
+    assert worker.process_queued_files.call_args.kwargs["run_id"] is None
 
 
 def test_heartbeat_request_stop_suppresses_spurious_self_fence() -> None:

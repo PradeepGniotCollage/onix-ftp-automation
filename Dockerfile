@@ -19,9 +19,12 @@ COPY scripts/ ./scripts/
 COPY db/ ./db/
 
 RUN mkdir -p /app/storage/downloads /app/storage/extracted /app/storage/archive /app/storage/logs && \
+    chmod +x /app/scripts/docker_entrypoint.sh && \
     chown -R onix:onix /app
 
 USER onix
+
+ENTRYPOINT ["/app/scripts/docker_entrypoint.sh"]
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=15s --retries=3 \
     CMD ["sh", "-c", "python -m onix_automation.main healthcheck; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 1 ]"]

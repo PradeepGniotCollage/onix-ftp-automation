@@ -17,8 +17,8 @@ from scripts.check_release_clean import main as release_main
 from onix_automation.config import EmailConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.email_notifier import validate_internal_sender_config
+from onix_automation.file_scheduler import build_pick_query, pick_next_candidate
 from onix_automation.main import _wait_for_cycle_or_shutdown, evaluate_healthcheck
-from onix_automation.queue import build_pick_query, pick_next_candidate
 from tests.test_stage18_bugfixes import _cleanup_db, _make_cfg
 
 
@@ -87,11 +87,11 @@ def test_stage22_3_b9_healthcheck_active_worker_vs_stuck() -> None:
 
         def _fetchone():
             s = last_sql["sql"]
-            if "last_loop_at" in s:
+            if "LAST_LOOP_AT" in s:
                 return hb_tuple
-            if "MAX(completed_at)" in s:
+            if "MAX(COMPLETED_AT)" in s:
                 return (100,)
-            if "FROM scan_runs" in s or "FROM app_locks" in s:
+            if "FROM tab_scan" in s or "FROM tab_app_locks" in s:
                 return None
             return (0,)
 
@@ -204,8 +204,7 @@ def test_stage22_6_b6_queue_date_seq_daily_reset_mysql(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO scan_runs (run_ref, status, started_at) "
-                "VALUES ('RUN-B6-SQL', 'RUNNING', UTC_TIMESTAMP())"
+                "INSERT INTO tab_scan (STATUS, STARTED_AT) VALUES ('RUNNING', UTC_TIMESTAMP())"
             )
             run_id = int(cur.lastrowid)
             entries = [
@@ -215,11 +214,11 @@ def test_stage22_6_b6_queue_date_seq_daily_reset_mysql(
             ]
             for fname, seq in entries:
                 cur.execute(
-                    "INSERT INTO ftp_files "
-                    "(run_id, file_name, file_path, file_size, file_seq, found_at, "
-                    "file_status, status, retries, max_retries, dedupe_key) "
-                    "VALUES (%s, %s, %s, 10, %s, UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', 0, 2, %s)",
-                    (run_id, fname, f"/incoming/{fname}", seq, f"dk-{fname}"),
+                    "INSERT INTO tab_fto_files "
+                    "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, FOUND_AT, "
+                    "FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                    "VALUES (%s, %s, 10, %s, UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 2, %s)",
+                    (run_id, f"/incoming/{fname}", seq, f"dk-{fname}"),
                 )
             conn.commit()
 
@@ -229,7 +228,7 @@ def test_stage22_6_b6_queue_date_seq_daily_reset_mysql(
                 assert cand is not None
                 picked_order.append(cand.remote_file_name)
                 cur.execute(
-                    "UPDATE ftp_files SET status = 'COMPLETED' WHERE file_id = %s",
+                    "UPDATE tab_fto_files SET STATUS = 'COMPLETED' WHERE FILE_ID = %s",
                     (cand.file_id,),
                 )
             conn.commit()

@@ -1,0 +1,302 @@
+{
+  "tables": {
+    "ftp_files": "tab_fto_files",
+    "file_items": "tab_file_items",
+    "file_history": "tab_file_history",
+    "update_logs": "tab_update_logs",
+    "scan_runs": "tab_scan",
+    "app_locks": "tab_app_locks"
+  },
+  "removed_tables": [
+    "schema_migrations"
+  ],
+  "removed_columns": {
+    "tab_scan": ["RUN_REF", "FAILED", "FTP_ENTRIES", "TIMEZONE", "NOTIF_AT"],
+    "tab_fto_files": ["FILE_NAME"],
+    "tab_update_logs": ["FILE_ID", "CREATED_AT"],
+    "tab_app_locks": ["LOCK_ID", "RELEASED_AT"]
+  },
+  "removed_foreign_keys": {
+    "tab_update_logs": ["fk_tab_update_logs_file"]
+  },
+  "removed_indexes": {
+    "tab_scan": ["uq_tab_scan_ref"],
+    "tab_update_logs": ["idx_tab_update_logs_file"],
+    "tab_app_locks": ["uq_tab_app_locks_name"]
+  },
+  "columns": {
+    "ftp_files": {
+      "file_id": "FILE_ID",
+      "run_id": "RUN_ID",
+      "file_path": "FILE_PATH",
+      "file_size": "FILE_SIZE",
+      "file_seq": "FILE_SEQ",
+      "remote_mtime": "REMOTE_MTIME",
+      "checksum": "CHECKSUM",
+      "dedupe_key": "DEDUPE_KEY",
+      "found_at": "FOUND_AT",
+      "file_status": "FILE_STATUS",
+      "status": "STATUS",
+      "step": "STEP",
+      "started_at": "STARTED_AT",
+      "completed_at": "COMPLETED_AT",
+      "heartbeat_at": "HEARTBEAT_AT",
+      "retries": "RETRIES",
+      "network_retries": "NETWORK_RETRIES",
+      "max_retries": "MAX_RETRIES",
+      "retry_at": "RETRY_AT",
+      "error_msg": "ERROR_MSG"
+    },
+    "file_items": {
+      "item_id": "ITEM_ID",
+      "file_id": "FILE_ID",
+      "kind": "KIND",
+      "name": "NAME",
+      "path": "PATH",
+      "path_hash": "PATH_HASH",
+      "size": "SIZE",
+      "checksum": "CHECKSUM",
+      "status": "STATUS",
+      "error_msg": "ERROR_MSG",
+      "created_at": "CREATED_AT"
+    },
+    "file_history": {
+      "history_id": "HISTORY_ID",
+      "file_id": "FILE_ID",
+      "run_id": "RUN_ID",
+      "kind": "KIND",
+      "name": "NAME",
+      "attempt_no": "ATTEMPT_NO",
+      "status": "STATUS",
+      "started_at": "STARTED_AT",
+      "completed_at": "COMPLETED_AT",
+      "duration_sec": "DURATION_SEC",
+      "records": "RECORDS",
+      "message": "MESSAGE"
+    },
+    "update_logs": {
+      "log_id": "LOG_ID",
+      "history_id": "HISTORY_ID",
+      "item_id": "ITEM_ID",
+      "component": "COMPONENT",
+      "target_table": "TARGET_TABLE",
+      "inserted": "INSERTED",
+      "updated": "UPDATED",
+      "skipped": "SKIPPED",
+      "status": "STATUS"
+    },
+    "scan_runs": {
+      "run_id": "RUN_ID",
+      "status": "STATUS",
+      "started_at": "STARTED_AT",
+      "completed_at": "COMPLETED_AT",
+      "discovered": "DISCOVERED",
+      "queued": "QUEUED",
+      "completed": "COMPLETED",
+      "clock_skew": "CLOCK_SKEW",
+      "slot_date": "SLOT_DATE",
+      "slot_time": "SLOT_TIME",
+      "notif_status": "NOTIF_STATUS",
+      "notif_type": "NOTIF_TYPE",
+      "notif_hash": "NOTIF_HASH",
+      "error_msg": "ERROR_MSG"
+    },
+    "app_locks": {
+      "lock_name": "LOCK_NAME",
+      "file_id": "FILE_ID",
+      "worker_id": "WORKER_ID",
+      "fence_token": "FENCE_TOKEN",
+      "status": "STATUS",
+      "locked_at": "LOCKED_AT",
+      "heartbeat_at": "HEARTBEAT_AT",
+      "lease_sec": "LEASE_SEC",
+      "last_loop_at": "LAST_LOOP_AT"
+    }
+  },
+  "indexes": {
+    "ftp_files": {
+      "fk_ftp_files_run": "fk_tab_fto_files_run",
+      "idx_ftp_files_file_status": "idx_tab_fto_files_file_status",
+      "idx_ftp_files_ordering": "idx_tab_fto_files_ordering",
+      "idx_ftp_files_status_retry": "idx_tab_fto_files_status_retry",
+      "uq_ftp_files_dedupe": "uq_tab_fto_files_dedupe"
+    },
+    "file_items": {
+      "idx_file_items_file_kind": "idx_tab_file_items_file_kind",
+      "uq_file_items_path_hash": "uq_tab_file_items_path_hash"
+    },
+    "file_history": {
+      "idx_file_history_file_time": "idx_tab_file_history_file_time",
+      "idx_file_history_run_kind": "idx_tab_file_history_run_kind",
+      "uq_file_history_step_attempt": "uq_tab_file_history_step_attempt"
+    },
+    "update_logs": {
+      "idx_update_logs_attempt": "idx_tab_update_logs_attempt",
+      "idx_update_logs_item": "idx_tab_update_logs_item"
+    },
+    "scan_runs": {
+      "idx_scan_runs_slot": "idx_tab_scan_slot"
+    },
+    "app_locks": {
+      "fk_app_locks_file": "fk_tab_app_locks_file"
+    }
+  },
+  "foreign_keys": {
+    "ftp_files": {
+      "fk_ftp_files_run": {
+        "new_name": "fk_tab_fto_files_run",
+        "old_column": "run_id",
+        "new_column": "RUN_ID",
+        "old_ref_table": "scan_runs",
+        "new_ref_table": "tab_scan",
+        "old_ref_column": "run_id",
+        "new_ref_column": "RUN_ID"
+      }
+    },
+    "file_items": {
+      "fk_file_items_file": {
+        "new_name": "fk_tab_file_items_file",
+        "old_column": "file_id",
+        "new_column": "FILE_ID",
+        "old_ref_table": "ftp_files",
+        "new_ref_table": "tab_fto_files",
+        "old_ref_column": "file_id",
+        "new_ref_column": "FILE_ID"
+      }
+    },
+    "file_history": {
+      "fk_file_history_file": {
+        "new_name": "fk_tab_file_history_file",
+        "old_column": "file_id",
+        "new_column": "FILE_ID",
+        "old_ref_table": "ftp_files",
+        "new_ref_table": "tab_fto_files",
+        "old_ref_column": "file_id",
+        "new_ref_column": "FILE_ID"
+      },
+      "fk_file_history_run": {
+        "new_name": "fk_tab_file_history_run",
+        "old_column": "run_id",
+        "new_column": "RUN_ID",
+        "old_ref_table": "scan_runs",
+        "new_ref_table": "tab_scan",
+        "old_ref_column": "run_id",
+        "new_ref_column": "RUN_ID"
+      }
+    },
+    "update_logs": {
+      "fk_update_logs_history": {
+        "new_name": "fk_tab_update_logs_history",
+        "old_column": "history_id",
+        "new_column": "HISTORY_ID",
+        "old_ref_table": "file_history",
+        "new_ref_table": "tab_file_history",
+        "old_ref_column": "history_id",
+        "new_ref_column": "HISTORY_ID"
+      },
+      "fk_update_logs_item": {
+        "new_name": "fk_tab_update_logs_item",
+        "old_column": "item_id",
+        "new_column": "ITEM_ID",
+        "old_ref_table": "file_items",
+        "new_ref_table": "tab_file_items",
+        "old_ref_column": "item_id",
+        "new_ref_column": "ITEM_ID"
+      }
+    },
+    "scan_runs": {},
+    "app_locks": {
+      "fk_app_locks_file": {
+        "new_name": "fk_tab_app_locks_file",
+        "old_column": "file_id",
+        "new_column": "FILE_ID",
+        "old_ref_table": "ftp_files",
+        "new_ref_table": "tab_fto_files",
+        "old_ref_column": "file_id",
+        "new_ref_column": "FILE_ID"
+      }
+    }
+  },
+  "check_constraints": {
+    "ftp_files": {
+      "chk_ftp_files_file_status": {
+        "new_name": "chk_tab_fto_files_file_status",
+        "old_clause": "(`file_status` in (_utf8mb4\\'DISCOVERED\\',_utf8mb4\\'QUEUED\\',_utf8mb4\\'DOWNLOADED\\',_utf8mb4\\'DUPLICATE\\',_utf8mb4\\'FAILED\\'))"
+      },
+      "chk_ftp_files_retry_bounds": {
+        "new_name": "chk_tab_fto_files_retry_bounds",
+        "old_clause": "((`retries` >= 0) and (`network_retries` >= 0) and (`retries` >= `network_retries`) and ((`retries` - `network_retries`) <= `max_retries`))"
+      },
+      "chk_ftp_files_status": {
+        "new_name": "chk_tab_fto_files_status",
+        "old_clause": "(`status` in (_utf8mb4\\'QUEUED\\',_utf8mb4\\'RUNNING\\',_utf8mb4\\'COMPLETED\\',_utf8mb4\\'FAILED\\',_utf8mb4\\'HOLD\\',_utf8mb4\\'SKIPPED\\'))"
+      },
+      "chk_ftp_files_step": {
+        "new_name": "chk_tab_fto_files_step",
+        "old_clause": "((`step` is null) or (`step` in (_utf8mb4\\'DOWNLOAD\\',_utf8mb4\\'ZIP_VALIDATE\\',_utf8mb4\\'EXTRACT\\',_utf8mb4\\'CODE_UPDATER\\',_utf8mb4\\'ONIX_ENGINE\\',_utf8mb4\\'VERIFY\\')))"
+      }
+    },
+    "file_items": {
+      "chk_file_items_kind": {
+        "new_name": "chk_tab_file_items_kind",
+        "old_clause": "(`kind` in (_utf8mb4\\'ADD\\',_utf8mb4\\'XML\\',_utf8mb4\\'DD\\',_utf8mb4\\'UPD\\',_utf8mb4\\'OTHER\\',_utf8mb4\\'SOURCE_ZIP\\',_utf8mb4\\'EXTRACTED_XML\\',_utf8mb4\\'LOG\\',_utf8mb4\\'REPORT\\'))"
+      },
+      "chk_file_items_status": {
+        "new_name": "chk_tab_file_items_status",
+        "old_clause": "((`status` is null) or (`status` in (_utf8mb4\\'EXTRACTED\\',_utf8mb4\\'PROCESSING\\',_utf8mb4\\'COMPLETED\\',_utf8mb4\\'FAILED\\')))"
+      }
+    },
+    "file_history": {
+      "chk_file_history_attempt_positive": {
+        "new_name": "chk_tab_file_history_attempt_positive",
+        "old_clause": "((`attempt_no` is null) or (`attempt_no` >= 1))"
+      },
+      "chk_file_history_duration_nonneg": {
+        "new_name": "chk_tab_file_history_duration_nonneg",
+        "old_clause": "((`duration_sec` is null) or (`duration_sec` >= 0))"
+      },
+      "chk_file_history_kind": {
+        "new_name": "chk_tab_file_history_kind",
+        "old_clause": "(`kind` in (_utf8mb4\\'STEP\\',_utf8mb4\\'EVENT\\'))"
+      },
+      "chk_file_history_name": {
+        "new_name": "chk_tab_file_history_name",
+        "old_clause": "(((`kind` = _utf8mb4\\'STEP\\') and (`name` in (_utf8mb4\\'DOWNLOAD\\',_utf8mb4\\'ZIP_VALIDATE\\',_utf8mb4\\'EXTRACT\\',_utf8mb4\\'CODE_UPDATER\\',_utf8mb4\\'ONIX_ENGINE\\',_utf8mb4\\'VERIFY\\'))) or ((`kind` = _utf8mb4\\'EVENT\\') and (`name` in (_utf8mb4\\'DISCOVERED\\',_utf8mb4\\'QUEUED\\',_utf8mb4\\'LOCKED\\',_utf8mb4\\'STEP_STARTED\\',_utf8mb4\\'STEP_SUCCESS\\',_utf8mb4\\'STEP_FAILED\\',_utf8mb4\\'STEP_SKIPPED\\',_utf8mb4\\'RETRY_SCHEDULED\\',_utf8mb4\\'MOVED_TO_HOLD\\',_utf8mb4\\'WORKER_LOST\\',_utf8mb4\\'INTERRUPTED\\',_utf8mb4\\'DUPLICATE_SKIPPED\\',_utf8mb4\\'SUPERSEDED\\',_utf8mb4\\'REMOTE_GONE\\',_utf8mb4\\'SKIPPED_BY_OPERATOR\\',_utf8mb4\\'REQUEUED\\',_utf8mb4\\'COMPLETED\\',_utf8mb4\\'HOUSEKEEPING_FAILED\\',_utf8mb4\\'HOUSEKEEPING_RECOVERED\\',_utf8mb4\\'REMOTE_ACTION_SKIPPED_CHANGED\\',_utf8mb4\\'FTP_CLOCK_SKEW\\',_utf8mb4\\'SCAN_EMPTY_SUSPECT\\'))))"
+      },
+      "chk_file_history_step_status": {
+        "new_name": "chk_tab_file_history_step_status",
+        "old_clause": "((`status` is null) or (`status` in (_utf8mb4\\'RUNNING\\',_utf8mb4\\'SUCCESS\\',_utf8mb4\\'FAILED\\',_utf8mb4\\'SKIPPED\\')))"
+      }
+    },
+    "update_logs": {
+      "chk_update_logs_component": {
+        "new_name": "chk_tab_update_logs_component",
+        "old_clause": "(`component` in (_utf8mb4\\'CODE_UPDATER\\',_utf8mb4\\'ONIX_ENGINE\\'))"
+      },
+      "chk_update_logs_status": {
+        "new_name": "chk_tab_update_logs_status",
+        "old_clause": "(`status` in (_utf8mb4\\'SUCCESS\\',_utf8mb4\\'FAILED\\',_utf8mb4\\'PARTIAL\\'))"
+      }
+    },
+    "scan_runs": {
+      "chk_scan_runs_notif_status": {
+        "new_name": "chk_tab_scan_notif_status",
+        "old_clause": "((`notif_status` is null) or (`notif_status` in (_utf8mb4\\'SENT\\',_utf8mb4\\'FAILED\\',_utf8mb4\\'SKIPPED\\',_utf8mb4\\'TEST_CAPTURED\\')))"
+      },
+      "chk_scan_runs_status": {
+        "new_name": "chk_tab_scan_status",
+        "old_clause": "(`status` in (_utf8mb4\\'RUNNING\\',_utf8mb4\\'COMPLETED\\',_utf8mb4\\'FAILED\\',_utf8mb4\\'PARTIAL\\'))"
+      }
+    },
+    "app_locks": {
+      "chk_app_locks_lease_positive": {
+        "new_name": "chk_tab_app_locks_lease_positive",
+        "old_clause": "(`lease_sec` > 0)"
+      },
+      "chk_app_locks_status": {
+        "new_name": "chk_tab_app_locks_status",
+        "old_clause": "(`status` in (_utf8mb4\\'LOCKED\\',_utf8mb4\\'RELEASED\\'))"
+      }
+    }
+  }
+}

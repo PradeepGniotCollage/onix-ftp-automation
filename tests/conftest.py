@@ -37,15 +37,16 @@ def _isolate_from_local_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _ensure_test_db_migrated() -> None:
-    """Ensure the isolated test DB has all migrations applied (even on an empty DB)."""
+def _ensure_test_db_initialized() -> None:
+    """Ensure an empty isolated test DB is initialized via init-db (six-table schema)."""
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         return
 
-    from pathlib import Path
+    import mysql.connector
 
     from onix_automation.config import DbConfig
-    from onix_automation.migrations import MigrationRunner
+    from onix_automation.init_db import init_database
+    from onix_automation.tables import ALL_TABLES
 
     test_db_name = os.getenv("ONIX_TEST_DB_NAME", "onix_tracking_stage2_test").strip()
     if not test_db_name or test_db_name == "onix_tracking":
@@ -67,6 +68,26 @@ def _ensure_test_db_migrated() -> None:
         lock_retry_base_seconds=0.1,
         migration_lock_timeout=10,
     )
-    migrations_dir = Path(__file__).resolve().parent.parent / "db" / "migrations"
     with contextlib.suppress(Exception):
-        MigrationRunner(db_cfg=db_cfg, migrations_dir=migrations_dir).run()
+        conn = mysql.connector.connect(
+            host=db_cfg.host,
+            port=db_cfg.port,
+            database=db_cfg.database,
+            user=db_cfg.user,
+            password=db_cfg.password,
+        )
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s",
+                (test_db_name,),
+            )
+            existing = {str(r[0]) for r in cur.fetchall()}
+            cur.close()
+        finally:
+            conn.close()
+        if not existing:
+            init_database(db_cfg=db_cfg)
+        elif existing != set(ALL_TABLES):
+            # Leave non-empty DB untouched; init-db refuses non-empty databases.
+            return

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import urllib.parse
@@ -48,6 +49,9 @@ def send_alert_webhook(
         "REMOTE_ACTION_SKIPPED_CHANGED",
         "SCAN_EMPTY_SUSPECT",
         "FTP_CLOCK_SKEW",
+        "FTP_UNEXPECTED_ENTRY",
+        "FTP_LISTING_ENTRY_INVALID",
+        "REMOTE_GONE",
     }:
         return False
 
@@ -117,6 +121,10 @@ def send_event_alert_email(
         "WORKER_LOST",
         "UNEXPECTED_SKIPPED",
         "REMOTE_ACTION_SKIPPED_CHANGED",
+        "FTP_CLOCK_SKEW",
+        "FTP_UNEXPECTED_ENTRY",
+        "FTP_LISTING_ENTRY_INVALID",
+        "REMOTE_GONE",
     }:
         return False
     if email_cfg is None or not email_cfg.enabled:
@@ -141,11 +149,12 @@ def send_event_alert_email(
                     _ALERT_DEDUPE_CACHE.pop(k, None)
             _ALERT_DEDUPE_CACHE[cache_key] = now_mono
 
-    subject = f"[ONIX Automation] {event_type}: {file_name} (file_id={file_id})"
+    safe_file_name = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", file_name).strip()
+    subject = f"[ONIX Automation] {event_type}: {safe_file_name} (file_id={file_id})"
     body = (
         f"Event: {event_type}\n"
         f"File ID: {file_id}\n"
-        f"File Name: {file_name}\n"
+        f"File Name: {file_name!r}\n"
         f"Timestamp (UTC): {datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
         f"Details: {(error_summary or '')[:1000]}\n"
     )

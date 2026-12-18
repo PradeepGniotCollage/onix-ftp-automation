@@ -297,12 +297,12 @@ def test_item4_worker_assert_fenced_before_archival(tmp_path: Path) -> None:
 def test_item5_manager_report_query_b1_null_run_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Query B1 in manager_report.sql uses LEFT JOIN scan_runs and includes NULL run_id rows."""
+    """Query B1 in manager_report.sql uses LEFT JOIN tab_scan and includes NULL RUN_ID rows."""
     import os
 
     sql_text = Path("db/queries/manager_report.sql").read_text(encoding="utf-8")
     b1_section = sql_text.split("-- B1.", 1)[1].split("-- B2.", 1)[0]
-    assert "LEFT JOIN scan_runs sr ON sr.run_id = fh.run_id" in b1_section
+    assert "LEFT JOIN tab_scan sr ON sr.RUN_ID = fh.RUN_ID" in b1_section
     b1_query = b1_section[b1_section.index("SELECT") :].strip().rstrip(";")
 
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
@@ -318,22 +318,20 @@ def test_item5_manager_report_query_b1_null_run_id(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO scan_runs (run_ref, status, started_at) "
-                "VALUES (%s, 'RUNNING', UTC_TIMESTAMP())",
-                ("RUN-B1-TEST",),
+                "INSERT INTO tab_scan (STATUS, STARTED_AT) VALUES ('RUNNING', UTC_TIMESTAMP())"
             )
             run_id = int(cur.lastrowid)
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, found_at, file_status, status, "
-                "retries, max_retries, dedupe_key) "
-                "VALUES (%s, %s, %s, %s, UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', 0, 2, %s)",
-                (run_id, "null_run.add.zip", "/incoming/null_run.add.zip", 100, "dk-null-run"),
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, FOUND_AT, FILE_STATUS, STATUS, "
+                "RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, %s, %s, UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 2, %s)",
+                (run_id, "/incoming/null_run.add.zip", 100, "dk-null-run"),
             )
             file_id = int(cur.lastrowid)
             cur.execute(
-                "INSERT INTO file_history "
-                "(file_id, run_id, kind, name, attempt_no, status, started_at, message) "
+                "INSERT INTO tab_file_history "
+                "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS, STARTED_AT, MESSAGE) "
                 "VALUES (%s, NULL, 'STEP', 'DOWNLOAD', 1, 'SUCCESS', UTC_TIMESTAMP(), 'ok')",
                 (file_id,),
             )

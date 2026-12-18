@@ -122,7 +122,7 @@ def test_gap1_mysql_dedupe_different_filename_and_interrupted_first_download(
         # Re-scan existing COMPLETED file -> 0 newly registered
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT file_status, status " "FROM ftp_files " "ORDER BY file_id ASC")
+            cur.execute("SELECT FILE_STATUS, STATUS " "FROM tab_fto_files " "ORDER BY FILE_ID ASC")
             statuses = cur.fetchall()
             cur.close()
         assert {tuple(r) for r in statuses} == {
@@ -149,10 +149,13 @@ def test_gap1_mysql_dedupe_different_filename_and_interrupted_first_download(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT checksum, status FROM ftp_files " "WHERE file_name = 'third.zip'")
+            cur.execute(
+                "SELECT CHECKSUM, STATUS FROM tab_fto_files "
+                "WHERE SUBSTRING_INDEX(FILE_PATH, '/', -1) = 'third.zip'"
+            )
             csum, pstat = cur.fetchone()
             assert csum is None and pstat == "FAILED"
-            cur.execute("UPDATE ftp_files SET retry_at = UTC_TIMESTAMP()")
+            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
             conn.commit()
             cur.close()
 
@@ -314,7 +317,7 @@ def test_gap2_mysql_disk_full_retry_recovers_without_duplicate_audit_logs(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("UPDATE ftp_files SET retry_at = UTC_TIMESTAMP()")
+            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
             conn.commit()
             cur.close()
 
@@ -325,9 +328,9 @@ def test_gap2_mysql_disk_full_retry_recovers_without_duplicate_audit_logs(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM ftp_files")
+            cur.execute("SELECT STATUS FROM tab_fto_files")
             assert cur.fetchone()[0] == "COMPLETED"
-            cur.execute("SELECT COUNT(*) FROM update_logs")
+            cur.execute("SELECT COUNT(*) FROM tab_update_logs")
             assert int(cur.fetchone()[0]) == 2  # 1 for a.add, 1 for b.xml (no duplicates)
             cur.close()
     finally:
@@ -406,9 +409,9 @@ def test_gap3_ftp_download_disconnect_cleans_part_reconnects_and_completes(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status, retries FROM ftp_files")
+            cur.execute("SELECT STATUS, RETRIES FROM tab_fto_files")
             assert cur.fetchone() == ("FAILED", 1)
-            cur.execute("UPDATE ftp_files SET retry_at = UTC_TIMESTAMP()")
+            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
             conn.commit()
             cur.close()
 

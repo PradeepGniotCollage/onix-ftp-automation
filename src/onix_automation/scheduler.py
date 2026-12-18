@@ -5,10 +5,10 @@ from __future__ import annotations
 import contextlib
 import ftplib
 import logging
+import posixpath
 import threading
 import time
 import traceback
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -29,6 +29,7 @@ from onix_automation.email_notifier import (
 from onix_automation.errors import RetryableError
 from onix_automation.ftp_client import FtpClient
 from onix_automation.scanner import ScanResult, scan_and_register
+from onix_automation.tables import TAB_FTO_FILES, TAB_SCAN
 
 logger = logging.getLogger(__name__)
 
@@ -53,22 +54,22 @@ def create_scheduled_scan_run(
     *,
     slot_date: date,
     slot_time: str,
-    timezone_name: str,
+    timezone_name: str = "",
 ) -> tuple[int, str]:
-    """Create an automation_runs row tagged with its scheduled slot."""
-    run_ref = f"SCAN-{slot_date:%Y%m%d}-{slot_time.replace(':', '')}-{uuid.uuid4().hex[:6]}"
+    """Create a tab_scan row tagged with its scheduled slot."""
+    del timezone_name
 
     def _op(conn: Any) -> tuple[int, str]:
         cur = conn.cursor()
         try:
             cur.execute(
-                "INSERT INTO scan_runs "
-                "(run_ref, status, started_at, slot_date, "
-                "slot_time, timezone) "
-                "VALUES (%s, 'RUNNING', UTC_TIMESTAMP(), %s, %s, %s)",
-                (run_ref, slot_date.isoformat(), slot_time, timezone_name),
+                f"INSERT INTO {TAB_SCAN} "
+                "(STATUS, STARTED_AT, SLOT_DATE, SLOT_TIME) "
+                "VALUES ('RUNNING', UTC_TIMESTAMP(), %s, %s)",
+                (slot_date.isoformat(), slot_time),
             )
-            return int(cur.lastrowid), run_ref
+            run_id = int(cur.lastrowid)
+            return run_id, f"SCAN-{run_id}"
         finally:
             cur.close()
 
@@ -88,9 +89,9 @@ def is_slot_already_handled(
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT status, started_at FROM scan_runs "
-                "WHERE slot_date = %s AND slot_time = %s "
-                "ORDER BY run_id DESC LIMIT 1",
+                f"SELECT STATUS, STARTED_AT FROM {TAB_SCAN} "
+                "WHERE SLOT_DATE = %s AND SLOT_TIME = %s "
+                "ORDER BY RUN_ID DESC LIMIT 1",
                 (slot_date.isoformat(), slot_time),
             )
             row = cur.fetchone()
@@ -101,10 +102,10 @@ def is_slot_already_handled(
                 return True
             if status == "RUNNING":
                 cur.execute(
-                    "SELECT COUNT(*) FROM scan_runs "
-                    "WHERE slot_date = %s AND slot_time = %s "
-                    "AND status = 'RUNNING' "
-                    "AND started_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
+                    f"SELECT COUNT(*) FROM {TAB_SCAN} "
+                    "WHERE SLOT_DATE = %s AND SLOT_TIME = %s "
+                    "AND STATUS = 'RUNNING' "
+                    "AND STARTED_AT >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
                     (slot_date.isoformat(), slot_time, active_window_seconds),
                 )
                 return int(cur.fetchone()[0]) > 0
@@ -128,10 +129,10 @@ def is_notification_suppressed(
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT COUNT(*) FROM scan_runs "
-                "WHERE slot_date = %s AND slot_time = %s "
-                "AND notif_hash = %s "
-                "AND notif_status IN ('SENT', 'TEST_CAPTURED')",
+                f"SELECT COUNT(*) FROM {TAB_SCAN} "
+                "WHERE SLOT_DATE = %s AND SLOT_TIME = %s "
+                "AND NOTIF_HASH = %s "
+                "AND NOTIF_STATUS IN ('SENT', 'TEST_CAPTURED')",
                 (slot_date.isoformat(), slot_time, fingerprint),
             )
             return int(cur.fetchone()[0]) > 0
@@ -160,14 +161,12 @@ def finalize_scheduled_scan_run(
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE scan_runs "
-                "SET status = %s, completed_at = UTC_TIMESTAMP(), "
-                "discovered = %s, queued = %s, error_msg = %s, "
-                "notif_status = %s, notif_type = %s, "
-                "notif_at = CASE WHEN %s IN ('SENT', 'TEST_CAPTURED') "
-                "THEN UTC_TIMESTAMP() ELSE NULL END, "
-                "notif_hash = %s "
-                "WHERE run_id = %s",
+                f"UPDATE {TAB_SCAN} "
+                "SET STATUS = %s, COMPLETED_AT = UTC_TIMESTAMP(), "
+                "DISCOVERED = %s, QUEUED = %s, ERROR_MSG = %s, "
+                "NOTIF_STATUS = %s, NOTIF_TYPE = %s, "
+                "NOTIF_HASH = %s "
+                "WHERE RUN_ID = %s",
                 (
                     run_status,
                     files_discovered,
@@ -175,7 +174,6 @@ def finalize_scheduled_scan_run(
                     truncated_err,
                     notification_status,
                     notification_type,
-                    notification_status,
                     notification_fingerprint,
                     run_id,
                 ),
@@ -203,7 +201,11 @@ class ScheduledFtpScanner:
         self._tz = ZoneInfo(app_cfg.scan_schedule.timezone)
         self._now_fn = now_fn or (lambda: datetime.now(self._tz))
         self._ftp_client_factory = ftp_client_factory or (
-            lambda cfg: FtpClient(cfg.ftp, alert_webhook_url=cfg.ops.alert_webhook_url)
+            lambda cfg: FtpClient(
+                cfg.ftp,
+                alert_webhook_url=cfg.ops.alert_webhook_url,
+                email_cfg=cfg.email,
+            )
         )
         self._captured_email_sink = captured_email_sink
         self._scan_lock = threading.Lock()
@@ -296,13 +298,13 @@ class ScheduledFtpScanner:
             cur = conn.cursor()
             try:
                 cur.execute(
-                    "SELECT run_id, slot_date, slot_time, "
-                    "notif_type, notif_hash, error_msg "
-                    "FROM scan_runs "
-                    "WHERE slot_date IN (%s, %s) "
-                    "AND status IN ('COMPLETED', 'PARTIAL') "
-                    "AND notif_status = 'FAILED' "
-                    "ORDER BY run_id ASC",
+                    "SELECT RUN_ID, SLOT_DATE, SLOT_TIME, "
+                    "NOTIF_TYPE, NOTIF_HASH, ERROR_MSG "
+                    f"FROM {TAB_SCAN} "
+                    "WHERE SLOT_DATE IN (%s, %s) "
+                    "AND STATUS IN ('COMPLETED', 'PARTIAL') "
+                    "AND NOTIF_STATUS = 'FAILED' "
+                    "ORDER BY RUN_ID ASC",
                     (today_str, yesterday_str),
                 )
                 return [
@@ -415,17 +417,17 @@ class ScheduledFtpScanner:
                 cur = conn.cursor()
                 try:
                     cur.execute(
-                        "SELECT file_name, file_path, file_size, "
-                        "remote_mtime, file_seq "
-                        "FROM ftp_files WHERE run_id = %s ORDER BY file_id ASC",
+                        "SELECT FILE_PATH, FILE_SIZE, REMOTE_MTIME, FILE_SEQ "
+                        f"FROM {TAB_FTO_FILES} WHERE RUN_ID = %s ORDER BY FILE_ID ASC",
                         (run_id,),
                     )
                     items: list[RegisteredFileSummary] = []
-                    for name, path, size, mtime, seq in cur.fetchall():
-                        ext = f".{str(name).rsplit('.', 1)[-1].lower()}" if "." in str(name) else ""
+                    for path, size, mtime, seq in cur.fetchall():
+                        name = posixpath.basename(str(path))
+                        ext = f".{name.rsplit('.', 1)[-1].lower()}" if "." in name else ""
                         items.append(
                             RegisteredFileSummary(
-                                name=str(name),
+                                name=name,
                                 remote_path=str(path),
                                 size=int(size),
                                 modified_at=mtime,
@@ -468,7 +470,8 @@ class ScheduledFtpScanner:
                 cur = conn.cursor()
                 try:
                     cur.execute(
-                        "SELECT error_msg, slot_date, slot_time FROM scan_runs WHERE run_id = %s",
+                        "SELECT ERROR_MSG, SLOT_DATE, SLOT_TIME "
+                        f"FROM {TAB_SCAN} WHERE RUN_ID = %s",
                         (run_id,),
                     )
                     row = cur.fetchone()
@@ -527,16 +530,13 @@ class ScheduledFtpScanner:
                     base_lines.append(f"notif_retries={notif_retries}")
                     merged_err = "\n".join(base_lines)[:4000]
                     cur.execute(
-                        "UPDATE scan_runs "
-                        "SET notif_status = %s, notif_type = %s, "
-                        "notif_at = CASE WHEN %s IN ('SENT', 'TEST_CAPTURED') "
-                        "THEN UTC_TIMESTAMP() ELSE notif_at END, "
-                        "notif_hash = %s, error_msg = %s "
-                        "WHERE run_id = %s",
+                        f"UPDATE {TAB_SCAN} "
+                        "SET NOTIF_STATUS = %s, NOTIF_TYPE = %s, "
+                        "NOTIF_HASH = %s, ERROR_MSG = %s "
+                        "WHERE RUN_ID = %s",
                         (
                             notification_status,
                             notification_type,
-                            notification_status,
                             notification_fingerprint,
                             merged_err,
                             run_id,
@@ -544,16 +544,13 @@ class ScheduledFtpScanner:
                     )
                 else:
                     cur.execute(
-                        "UPDATE scan_runs "
-                        "SET notif_status = %s, notif_type = %s, "
-                        "notif_at = CASE WHEN %s IN ('SENT', 'TEST_CAPTURED') "
-                        "THEN UTC_TIMESTAMP() ELSE notif_at END, "
-                        "notif_hash = %s "
-                        "WHERE run_id = %s",
+                        f"UPDATE {TAB_SCAN} "
+                        "SET NOTIF_STATUS = %s, NOTIF_TYPE = %s, "
+                        "NOTIF_HASH = %s "
+                        "WHERE RUN_ID = %s",
                         (
                             notification_status,
                             notification_type,
-                            notification_status,
                             notification_fingerprint,
                             run_id,
                         ),
@@ -745,6 +742,9 @@ class ScheduledFtpScanner:
                         ftp_scan_max_seconds=self.app_cfg.ftp.scan_max_seconds,
                         ftp_warn_file_count=self.app_cfg.ftp.warn_file_count,
                         continue_on_registration_error=True,
+                        ftp_clock_offset_auto=self.app_cfg.ftp.clock_offset_auto,
+                        ftp_allowed_extensions=self.app_cfg.ftp.allowed_extensions,
+                        email_cfg=self.app_cfg.email,
                     )
                     if scan_result.failed_registrations:
                         run_status = "PARTIAL" if scan_result.newly_registered > 0 else "FAILED"
@@ -793,6 +793,16 @@ class ScheduledFtpScanner:
         except Exception as exc:
             logger.warning("Could not check notification suppression: %s", exc)
 
+        no_new_suppressed = False
+        if payload.notification_type == "NO_NEW_FILES":
+            mode = getattr(self.app_cfg.email, "email_no_new_files", "daily_summary")
+            if mode == "never":
+                no_new_suppressed = True
+            elif mode == "daily_summary":
+                last_slot = sorted(self.app_cfg.scan_schedule.scan_times)[-1]
+                if slot_time != last_slot:
+                    no_new_suppressed = True
+
         if suppressed:
             logger.info(
                 "Suppressing duplicate email notification %s for slot %s %s",
@@ -804,6 +814,19 @@ class ScheduledFtpScanner:
                 sent=False,
                 status="SUPPRESSED",
                 error="Duplicate notification suppressed for slot",
+            )
+            persisted_notif_status = "SKIPPED"
+        elif no_new_suppressed:
+            logger.info(
+                "Suppressing NO_NEW_FILES email for slot %s %s (EMAIL_NO_NEW_FILES=%s)",
+                slot_date,
+                slot_time,
+                getattr(self.app_cfg.email, "email_no_new_files", "daily_summary"),
+            )
+            email_result = EmailDeliveryResult(
+                sent=False,
+                status="SUPPRESSED",
+                error="NO_NEW_FILES suppressed by EMAIL_NO_NEW_FILES policy",
             )
             persisted_notif_status = "SKIPPED"
         else:

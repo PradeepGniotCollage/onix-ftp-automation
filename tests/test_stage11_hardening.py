@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 from onix_automation.adapters.cli import parse_cli_json_output
 from onix_automation.config import OrchestratorConfig
@@ -25,6 +24,7 @@ from onix_automation.scanner import compute_dedupe_key, create_automation_run, s
 from onix_automation.steps import StepContext
 from onix_automation.steps.download import run_download
 from onix_automation.steps.extract import publish_staging_with_rollback
+from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 
 def _orch_cfg(stable_check: int = 0) -> OrchestratorConfig:
@@ -230,18 +230,18 @@ def test_h7_status_snapshot_and_alerts_sql_monitoring(tmp_path: Path) -> None:
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE scan_runs "
-                "SET started_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 40 MINUTE), "
-                "clock_skew = 2 "
-                "WHERE run_id = %s",
+                "UPDATE tab_scan "
+                "SET STARTED_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 40 MINUTE), "
+                "CLOCK_SKEW = 2 "
+                "WHERE RUN_ID = %s",
                 (run_id,),
             )
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, "
-                "found_at, file_status, status, retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'old.zip', '/incoming/old.zip', 100, "
-                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 26 HOUR), 'QUEUED', 'QUEUED', 0, 3, %s)",
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                "FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, '/incoming/old.zip', 100, "
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 26 HOUR), 'QUEUED', 'SCHEDULED', 0, 3, %s)",
                 (run_id, "c" * 64),
             )
             conn.commit()
@@ -255,20 +255,20 @@ def test_h7_status_snapshot_and_alerts_sql_monitoring(tmp_path: Path) -> None:
         assert snap["ftp_clock_skew_suspected"] is True
 
         # Execute the 3 new queries in db/queries/alerts.sql and verify non-empty results
-        from onix_automation.migrations import split_sql_statements
+        from onix_automation.sql_utils import split_sql_statements
 
         alerts_sql = (
             Path(__file__).resolve().parent.parent / "db" / "queries" / "alerts.sql"
         ).read_text(encoding="utf-8")
         stmts = split_sql_statements(alerts_sql)
-        assert len(stmts) == 11
+        assert len(stmts) == 10
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute(stmts[8])  # Alert 9: stuck RUNNING runs
+            cur.execute(stmts[7])  # Alert 8: stuck RUNNING runs
             assert len(cur.fetchall()) == 1
-            cur.execute(stmts[9])  # Alert 10: queue waiting while no processing
+            cur.execute(stmts[8])  # Alert 9: queue waiting while no processing
             assert len(cur.fetchall()) == 1
-            cur.execute(stmts[10])  # Alert 11: clock skew
+            cur.execute(stmts[9])  # Alert 10: clock skew
             assert len(cur.fetchall()) == 1
             cur.close()
     finally:

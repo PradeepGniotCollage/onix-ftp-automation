@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import smtplib
 import ssl
 import sys
@@ -217,6 +218,7 @@ def send_alert_email(
         logger.info("Email notifications disabled (EMAIL_ENABLED=false); skipping %r", subject)
         return EmailDeliveryResult(sent=False, status="SKIPPED", error="EMAIL_ENABLED=false")
 
+    safe_subject = re.sub(r"[\r\n]+", " ", subject).strip()
     sender_header = email_cfg.email_from or email_cfg.internal_email_user
 
     msg = MIMEMultipart("alternative")
@@ -224,13 +226,13 @@ def send_alert_email(
     msg["To"] = ", ".join(email_cfg.email_to)
     if email_cfg.email_cc:
         msg["Cc"] = ", ".join(email_cfg.email_cc)
-    msg["Subject"] = subject
+    msg["Subject"] = safe_subject
     msg.attach(MIMEText(body, "plain"))
 
     if email_cfg.test_mode:
         logger.info(
             "EMAIL_TEST_MODE=true; captured email %r instead of sending via SMTP",
-            subject,
+            safe_subject,
         )
         if captured_sink is not None:
             captured_sink.append(
@@ -239,7 +241,7 @@ def send_alert_email(
                     "to": list(email_cfg.email_to),
                     "cc": list(email_cfg.email_cc),
                     "bcc": list(email_cfg.email_bcc),
-                    "subject": subject,
+                    "subject": safe_subject,
                     "body": body,
                 }
             )

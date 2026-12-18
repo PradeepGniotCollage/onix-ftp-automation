@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from typing import Any
 from onix_automation.config import AppConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.events import record_event
+from onix_automation.tables import TAB_FILE_HISTORY, TAB_FTO_FILES
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,10 @@ class CleanupReport:
     dry_run: bool
     deleted_paths: list[str] = field(default_factory=list)
     events_pruned: int = 0
+
+
+_APP_ARCHIVE_NAME_RE = re.compile(r"^\d+_.+$")
+_APP_LOG_NAME_RE = re.compile(r"^\d+_\d+(?:_report\.json|\.log)$")
 
 
 # Extract file id prefix.
@@ -47,11 +53,11 @@ def run_cleanup(
     def _fetch_file_sets(conn: Any) -> tuple[set[int], set[int]]:
         cur = conn.cursor()
         try:
-            cur.execute("SELECT file_id, status FROM ftp_files")
+            cur.execute(f"SELECT FILE_ID, STATUS FROM {TAB_FTO_FILES}")
             protected: set[int] = set()
             finished: set[int] = set()
             for fid, status in cur.fetchall():
-                if status in {"QUEUED", "RUNNING", "FAILED", "HOLD"}:
+                if status in {"SCHEDULED", "RUNNING", "FAILED", "HOLD"}:
                     protected.add(int(fid))
                 elif status in {"COMPLETED", "SKIPPED"}:
                     finished.add(int(fid))
@@ -113,10 +119,12 @@ def run_cleanup(
                 if fid in finished_ids:
                     _remove_path(entry)
 
-    # 3. Expired archive ZIPs
+    # 3. Expired archive ZIPs (strictly matching app-owned '<file_id>_...' naming)
     arch_dir = app_cfg.storage.archive_dir
     if arch_dir.is_dir() and app_cfg.ops.archive_retention_days > 0:
         for entry in arch_dir.iterdir():
+            if not _APP_ARCHIVE_NAME_RE.match(entry.name):
+                continue
             fid = _extract_file_id_prefix(entry.name)
             if fid is not None and fid in protected_ids:
                 continue
@@ -126,11 +134,11 @@ def run_cleanup(
             except FileNotFoundError:
                 continue
 
-    # 4. Expired process log/report files
+    # 4. Expired process log/report files (app-owned '<id>_<pid>.log' or '_report.json')
     log_dir = app_cfg.storage.log_dir
     if log_dir.is_dir() and app_cfg.ops.archive_retention_days > 0:
         for entry in log_dir.iterdir():
-            if entry.name.startswith("automation.log"):
+            if not _APP_LOG_NAME_RE.match(entry.name):
                 continue
             fid = _extract_file_id_prefix(entry.name)
             if fid is not None and fid in protected_ids:
@@ -150,18 +158,18 @@ def run_cleanup(
             try:
                 if dry_run:
                     cur.execute(
-                        "SELECT COUNT(*) FROM file_history fh "
-                        "JOIN ftp_files ff ON ff.file_id = fh.file_id "
-                        "WHERE fh.kind = 'EVENT' AND ff.status = 'COMPLETED' "
-                        "AND fh.started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
+                        f"SELECT COUNT(*) FROM {TAB_FILE_HISTORY} fh "
+                        f"JOIN {TAB_FTO_FILES} ff ON ff.FILE_ID = fh.FILE_ID "
+                        "WHERE fh.KIND = 'EVENT' AND ff.STATUS = 'COMPLETED' "
+                        "AND fh.STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
                         (app_cfg.ops.event_retention_days,),
                     )
                     return int(cur.fetchone()[0])
                 cur.execute(
-                    "DELETE fh FROM file_history fh "
-                    "JOIN ftp_files ff ON ff.file_id = fh.file_id "
-                    "WHERE fh.kind = 'EVENT' AND ff.status = 'COMPLETED' "
-                    "AND fh.started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
+                    f"DELETE fh FROM {TAB_FILE_HISTORY} fh "
+                    f"JOIN {TAB_FTO_FILES} ff ON ff.FILE_ID = fh.FILE_ID "
+                    "WHERE fh.KIND = 'EVENT' AND ff.STATUS = 'COMPLETED' "
+                    "AND fh.STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
                     (app_cfg.ops.event_retention_days,),
                 )
                 return int(cur.rowcount)
@@ -183,18 +191,18 @@ def recover_failed_local_housekeeping(app_cfg: AppConfig, db: DatabaseManager) -
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT ff.file_id, ff.file_name "
-                "FROM ftp_files ff "
-                "WHERE ff.status = 'COMPLETED' "
+                "SELECT ff.FILE_ID, SUBSTRING_INDEX(ff.FILE_PATH, '/', -1) AS FILE_NAME "
+                f"FROM {TAB_FTO_FILES} ff "
+                "WHERE ff.STATUS = 'COMPLETED' "
                 "AND EXISTS ("
-                "  SELECT 1 FROM file_history fh "
-                "  WHERE fh.file_id = ff.file_id AND fh.kind = 'EVENT' "
-                "  AND fh.name = 'HOUSEKEEPING_FAILED'"
+                f"  SELECT 1 FROM {TAB_FILE_HISTORY} fh "
+                "  WHERE fh.FILE_ID = ff.FILE_ID AND fh.KIND = 'EVENT' "
+                "  AND fh.NAME = 'HOUSEKEEPING_FAILED'"
                 ") "
                 "AND NOT EXISTS ("
-                "  SELECT 1 FROM file_history fh2 "
-                "  WHERE fh2.file_id = ff.file_id AND fh2.kind = 'EVENT' "
-                "  AND fh2.name = 'HOUSEKEEPING_RECOVERED'"
+                f"  SELECT 1 FROM {TAB_FILE_HISTORY} fh2 "
+                "  WHERE fh2.FILE_ID = ff.FILE_ID AND fh2.KIND = 'EVENT' "
+                "  AND fh2.NAME = 'HOUSEKEEPING_RECOVERED'"
                 ") "
                 "LIMIT 50"
             )

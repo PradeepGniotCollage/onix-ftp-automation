@@ -6,6 +6,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from onix_automation.tables import TAB_FTO_FILES
+
 logger = logging.getLogger(__name__)
 
 
@@ -40,47 +42,53 @@ def build_pick_query(ordering_mode: str, key_mode: str = "date_seq") -> str:
     """
     type_rank_sql = (
         "CASE "
-        "WHEN LOWER(ff.file_name) LIKE '%.add.zip' THEN 0 "
-        "WHEN LOWER(ff.file_name) LIKE '%.upd.zip' THEN 1 "
+        "WHEN LOWER(ff.FILE_PATH) LIKE '%.add.zip' THEN 0 "
+        "WHEN LOWER(ff.FILE_PATH) LIKE '%.upd.zip' THEN 1 "
         "ELSE 2 "
         "END ASC"
     )
     if key_mode == "mtime":
-        order_by = f"COALESCE(ff.remote_mtime, ff.found_at) ASC, {type_rank_sql}, ff.file_id ASC"
+        order_by = f"COALESCE(ff.REMOTE_MTIME, ff.FOUND_AT) ASC, {type_rank_sql}, ff.FILE_ID ASC"
     elif key_mode == "seq":
         order_by = (
-            f"(ff.file_seq IS NULL) ASC, ff.file_seq ASC, {type_rank_sql}, "
-            "COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC"
+            f"(ff.FILE_SEQ IS NULL) ASC, ff.FILE_SEQ ASC, {type_rank_sql}, "
+            "COALESCE(ff.REMOTE_MTIME, ff.FOUND_AT) ASC, ff.FILE_ID ASC"
         )
     else:
-        date_expr = "REGEXP_SUBSTR(ff.file_name, '(19|20)[0-9]{2}[-_]?[01][0-9][-_]?[0-3][0-9]')"
+        date_expr = (
+            "REGEXP_SUBSTR("
+            "SUBSTRING_INDEX(ff.FILE_PATH, '/', -1), "
+            "'(19|20)[0-9]{2}[-_]?[01][0-9][-_]?[0-3][0-9]'"
+            ")"
+        )
         date_present = f"({date_expr} IS NULL)"
         date_norm = f"REPLACE(REPLACE(COALESCE({date_expr}, ''), '-', ''), '_', '')"
         order_by = (
             f"{date_present} ASC, {date_norm} ASC, "
-            f"(ff.file_seq IS NULL) ASC, ff.file_seq ASC, {type_rank_sql}, "
-            "COALESCE(ff.remote_mtime, ff.found_at) ASC, ff.file_id ASC"
+            f"(ff.FILE_SEQ IS NULL) ASC, ff.FILE_SEQ ASC, {type_rank_sql}, "
+            "COALESCE(ff.REMOTE_MTIME, ff.FOUND_AT) ASC, ff.FILE_ID ASC"
         )
 
     if ordering_mode == "skip_blocked":
         return f"""
             SELECT
-                ff.file_id AS process_id,
-                ff.file_id,
-                ff.status,
-                ff.retries,
-                ff.max_retries,
-                ff.file_name,
-                ff.file_path,
-                ff.file_size,
-                ff.checksum,
+                ff.FILE_ID AS process_id,
+                ff.FILE_ID,
+                ff.STATUS,
+                ff.RETRIES,
+                ff.MAX_RETRIES,
+                SUBSTRING_INDEX(ff.FILE_PATH, '/', -1) AS FILE_NAME,
+                ff.FILE_PATH,
+                ff.FILE_SIZE,
+                ff.CHECKSUM,
                 1 AS is_eligible
-            FROM ftp_files ff
-            WHERE ff.status = 'QUEUED'
+            FROM {TAB_FTO_FILES} ff
+            WHERE ff.STATUS = 'SCHEDULED'
                OR (
-                   ff.status = 'FAILED'
-                   AND ff.retries <= ff.max_retries
-                   AND ff.retry_at <= UTC_TIMESTAMP()
+                   ff.STATUS = 'FAILED'
+                   AND (ff.RETRIES <= ff.MAX_RETRIES OR ff.NETWORK_RETRIES > 0)
+                   AND (ff.RETRIES - ff.NETWORK_RETRIES) <= ff.MAX_RETRIES
+                   AND ff.RETRY_AT <= UTC_TIMESTAMP()
                )
             ORDER BY {order_by}
             LIMIT 1
@@ -90,24 +98,25 @@ def build_pick_query(ordering_mode: str, key_mode: str = "date_seq") -> str:
     if ordering_mode == "strict":
         return f"""
             SELECT
-                ff.file_id AS process_id,
-                ff.file_id,
-                ff.status,
-                ff.retries,
-                ff.max_retries,
-                ff.file_name,
-                ff.file_path,
-                ff.file_size,
-                ff.checksum,
+                ff.FILE_ID AS process_id,
+                ff.FILE_ID,
+                ff.STATUS,
+                ff.RETRIES,
+                ff.MAX_RETRIES,
+                SUBSTRING_INDEX(ff.FILE_PATH, '/', -1) AS FILE_NAME,
+                ff.FILE_PATH,
+                ff.FILE_SIZE,
+                ff.CHECKSUM,
                 CASE
-                    WHEN ff.status = 'QUEUED' THEN 1
-                    WHEN ff.status = 'FAILED'
-                         AND ff.retries <= ff.max_retries
-                         AND ff.retry_at <= UTC_TIMESTAMP() THEN 1
+                    WHEN ff.STATUS = 'SCHEDULED' THEN 1
+                    WHEN ff.STATUS = 'FAILED'
+                         AND (ff.RETRIES <= ff.MAX_RETRIES OR ff.NETWORK_RETRIES > 0)
+                         AND (ff.RETRIES - ff.NETWORK_RETRIES) <= ff.MAX_RETRIES
+                         AND ff.RETRY_AT <= UTC_TIMESTAMP() THEN 1
                     ELSE 0
                 END AS is_eligible
-            FROM ftp_files ff
-            WHERE ff.status NOT IN ('COMPLETED', 'SKIPPED')
+            FROM {TAB_FTO_FILES} ff
+            WHERE ff.STATUS NOT IN ('COMPLETED', 'SKIPPED')
             ORDER BY {order_by}
             LIMIT 1
             FOR UPDATE

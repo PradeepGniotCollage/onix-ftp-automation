@@ -18,9 +18,9 @@ CREATE DATABASE IF NOT EXISTS `${DB_NAME}`
     CHARACTER SET utf8mb4
     COLLATE utf8mb4_unicode_ci;
 
--- 1. Migration user: DDL + DML on tracking schema only (run migrations only)
+-- 1. DBA / setup user: DDL + DML on tracking schema only (for init-db and controlled upgrades)
 CREATE USER IF NOT EXISTS '${MIGRATOR_USER}'@'${DB_ALLOWED_HOST}' IDENTIFIED BY '${MIGRATOR_PASSWORD}';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES
     ON `${DB_NAME}`.* TO '${MIGRATOR_USER}'@'${DB_ALLOWED_HOST}';
 
 -- 2. Runtime automation user: DML only on tracking schema (no DDL, no business DB)

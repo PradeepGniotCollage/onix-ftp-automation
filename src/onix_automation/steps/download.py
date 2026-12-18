@@ -9,8 +9,9 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any
 
-from onix_automation.errors import NonRetryableError, RetryableError
+from onix_automation.errors import NetworkRetryableError, NonRetryableError, RetryableError
 from onix_automation.steps import SkipProcessOutcome, StepContext, sha256_file
+from onix_automation.tables import TAB_FILE_HISTORY, TAB_FILE_ITEMS, TAB_FTO_FILES
 
 logger = logging.getLogger(__name__)
 
@@ -33,33 +34,83 @@ def run_download(ctx: StepContext) -> int | None:
     _check_disk_space(download_dir, ctx.expected_file_size + min_free)
 
     if ctx.ftp_client is None:
-        raise RetryableError("FTP client is not available for DOWNLOAD")
+        raise NetworkRetryableError("FTP client is not available for DOWNLOAD")
 
     ctx.ftp_client.ensure_connected()
 
-    # Fetch authoritative registry metadata (size, remote_modified_at, checksum)
-    def _load_reg(conn: Any) -> tuple[int, Any, str | None]:
+    # Fetch authoritative registry metadata (size, remote_modified_at, checksum, retries)
+    def _load_reg(conn: Any) -> tuple[int, Any, str | None, int, int, int]:
         cur = conn.cursor()
         try:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             cur.execute(
-                "SELECT file_size, remote_mtime, checksum " "FROM ftp_files WHERE file_id = %s",
+                "SELECT FILE_SIZE, REMOTE_MTIME, CHECKSUM, RETRIES, NETWORK_RETRIES, MAX_RETRIES "
+                f"FROM {TAB_FTO_FILES} WHERE FILE_ID = %s",
                 (ctx.file_id,),
             )
             row = cur.fetchone()
             if row is None:
                 raise NonRetryableError(f"Registry row missing for file_id={ctx.file_id}")
-            return int(row[0]), row[1], row[2]
+            return (
+                int(row[0]),
+                row[1],
+                row[2],
+                int(row[3]) if len(row) > 3 and row[3] is not None else 0,
+                int(row[4]) if len(row) > 4 and row[4] is not None else 0,
+                int(row[5]) if len(row) > 5 and row[5] is not None else 3,
+            )
         finally:
             cur.close()
 
-    reg_size, reg_mtime, reg_checksum = ctx.db.run_with_retry(
-        _load_reg, operation_name="download_load_registry"
+    reg_size, reg_mtime, reg_checksum, reg_retries, reg_net_retries, reg_max_retries = (
+        ctx.db.run_with_retry(_load_reg, operation_name="download_load_registry")
     )
 
     remote_stat = ctx.ftp_client.stat_file(ctx.remote_file_path)
     if remote_stat is None:
-        raise NonRetryableError(f"Remote file missing on FTP: {ctx.remote_file_path}")
+
+        def _load_missing_history(conn: Any) -> tuple[int, int | None]:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    f"SELECT COALESCE(MAX(HISTORY_ID), 0) FROM {TAB_FILE_HISTORY} "
+                    "WHERE FILE_ID = %s AND KIND = 'EVENT' AND NAME = 'REQUEUED'",
+                    (ctx.file_id,),
+                )
+                req_row = cur.fetchone()
+                min_hid = int(req_row[0]) if req_row and req_row[0] else 0
+                cur.execute(
+                    "SELECT COUNT(*), TIMESTAMPDIFF(SECOND, MIN(STARTED_AT), UTC_TIMESTAMP()) "
+                    f"FROM {TAB_FILE_HISTORY} "
+                    "WHERE FILE_ID = %s AND HISTORY_ID > %s "
+                    "AND KIND = 'EVENT' AND NAME = 'STEP_FAILED' "
+                    "AND MESSAGE LIKE 'Remote file missing%'",
+                    (ctx.file_id, min_hid),
+                )
+                mrow = cur.fetchone()
+                if not mrow:
+                    return 0, None
+                cnt = int(mrow[0])
+                age = int(mrow[1]) if mrow[1] is not None else None
+                return cnt, age
+            finally:
+                cur.close()
+
+        missing_count, missing_age_sec = ctx.db.run_with_retry(
+            _load_missing_history, operation_name="download_load_missing_history"
+        )
+        proc_retries = max(0, reg_retries - reg_net_retries)
+        if (
+            missing_count >= 3
+            or (missing_age_sec is not None and missing_age_sec >= 900)
+            or proc_retries >= reg_max_retries
+        ):
+            raise SkipProcessOutcome(
+                reason=f"Remote file missing on FTP after retries: {ctx.remote_file_path}",
+                event_type="REMOTE_GONE",
+                registry_status="FAILED",
+            )
+        raise RetryableError(f"Remote file missing on FTP: {ctx.remote_file_path}")
 
     remote_mtime_naive = (
         remote_stat.modified_at.astimezone(UTC).replace(tzinfo=None, microsecond=0)
@@ -82,7 +133,7 @@ def run_download(ctx: StepContext) -> int | None:
         ctx.ftp_client.download_file(ctx.remote_file_path, part_path)
         actual_size = part_path.stat().st_size
         if actual_size != reg_size:
-            raise RetryableError(
+            raise NetworkRetryableError(
                 f"Downloaded size mismatch for {ctx.remote_file_name}: "
                 f"expected={reg_size}, actual={actual_size}"
             )
@@ -93,7 +144,9 @@ def run_download(ctx: StepContext) -> int | None:
                 ctx.remote_file_path,
                 ctx.file_id,
             )
-            raise RetryableError(f"Remote file disappeared during download: {ctx.remote_file_path}")
+            raise NetworkRetryableError(
+                f"Remote file disappeared during download: {ctx.remote_file_path}"
+            )
         post_mtime_naive = (
             post_stat.modified_at.astimezone(UTC).replace(tzinfo=None, microsecond=0)
             if post_stat.modified_at is not None
@@ -127,25 +180,26 @@ def run_download(ctx: StepContext) -> int | None:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             if ctx.app_cfg.orch.dedupe_by_content:
                 cur.execute(
-                    "SELECT ff.file_id FROM ftp_files ff "
-                    "WHERE ff.checksum = %s AND ff.file_id <> %s "
-                    "AND ff.status = 'COMPLETED' "
+                    f"SELECT ff.CHECKSUM FROM {TAB_FTO_FILES} ff "
+                    "WHERE ff.FILE_ID <> %s "
+                    "AND ff.STATUS = 'COMPLETED' "
+                    "ORDER BY ff.COMPLETED_AT DESC, ff.FILE_ID DESC "
                     "LIMIT 1",
-                    (digest, ctx.file_id),
+                    (ctx.file_id,),
                 )
-                dup_row = cur.fetchone()
-                if dup_row is not None:
+                latest_row = cur.fetchone()
+                if latest_row is not None and latest_row[0] == digest:
                     return True
 
             cur.execute(
-                "UPDATE ftp_files "
-                "SET checksum = %s, file_status = 'DOWNLOADED' "
-                "WHERE file_id = %s",
+                f"UPDATE {TAB_FTO_FILES} "
+                "SET CHECKSUM = %s, FILE_STATUS = 'DOWNLOADED' "
+                "WHERE FILE_ID = %s",
                 (digest, ctx.file_id),
             )
             cur.execute(
-                "INSERT INTO file_items "
-                "(file_id, kind, name, path, path_hash, size, checksum, status, created_at) "
+                f"INSERT INTO {TAB_FILE_ITEMS} "
+                "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, CHECKSUM, STATUS, CREATED_AT) "
                 "VALUES (%s, 'SOURCE_ZIP', %s, %s, NULL, %s, %s, NULL, UTC_TIMESTAMP())",
                 (
                     ctx.file_id,

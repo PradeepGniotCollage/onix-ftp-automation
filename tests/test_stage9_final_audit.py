@@ -12,7 +12,6 @@ from unittest.mock import MagicMock
 import pytest
 from scripts.check_release_clean import check_release_archive
 from scripts.check_release_clean import main as release_check_main
-from tests.test_stage4_pipeline_and_cli import _make_app_cfg
 
 from onix_automation.adapters.base import ItemContext
 from onix_automation.adapters.python_service import PythonServiceAdapter
@@ -24,6 +23,7 @@ from onix_automation.steps import SkipProcessOutcome, StepContext
 from onix_automation.steps.download import run_download
 from onix_automation.steps.verify import run_verify
 from onix_automation.steps.zip_validate import normalize_zip_entry_path, validate_zip_archive
+from tests.test_stage4_pipeline_and_cli import _make_app_cfg
 
 
 def huge_error_parser(
@@ -71,7 +71,7 @@ def test_audit_dockerfile_includes_scripts_for_dummy_ftp_profile() -> None:
 
 def test_audit_production_enforces_ftps_and_tls_verify(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ONIX_SKIP_DOTENV", "0")
-    monkeypatch.setenv("DB_HOST", "db.internal")
+    monkeypatch.setenv("DB_HOST", "mysql")
     monkeypatch.setenv("DB_NAME", "onix_tracking")
     monkeypatch.setenv("DB_USER", "onix_app")
     monkeypatch.setenv("DB_PASSWORD", "StrongProdDbPass#2026")

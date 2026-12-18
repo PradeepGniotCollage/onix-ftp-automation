@@ -15,6 +15,7 @@ from onix_automation.adapters.base import (
 from onix_automation.adapters.python_service import _make_business_db_conn_factory
 from onix_automation.errors import LockLostError, NonRetryableError, RetryableError
 from onix_automation.steps import SkipComponentStepOutcome, StepContext
+from onix_automation.tables import TAB_FILE_ITEMS, TAB_UPDATE_LOGS
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +47,10 @@ def run_component_step(
             try:
                 ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                 cur.execute(
-                    f"SELECT item_id, name, kind, path, "
-                    f"path_hash, checksum, status "
-                    f"FROM file_items "
-                    f"WHERE file_id = %s AND kind IN ({type_placeholders})",
+                    f"SELECT ITEM_ID, NAME, KIND, PATH, "
+                    "PATH_HASH, CHECKSUM, STATUS "
+                    f"FROM {TAB_FILE_ITEMS} "
+                    f"WHERE FILE_ID = %s AND KIND IN ({type_placeholders})",
                     (ctx.file_id, *accepted_types_order),
                 )
                 rows = cur.fetchall()
@@ -58,25 +59,25 @@ def run_component_step(
 
                 if ctx.app_cfg.components.item_level_resume:
                     cur.execute(
-                        f"UPDATE file_items "
-                        f"SET status = 'EXTRACTED', error_msg = NULL "
-                        f"WHERE file_id = %s AND kind IN ({type_placeholders}) "
-                        f"AND status IN ('FAILED', 'PROCESSING')",
+                        f"UPDATE {TAB_FILE_ITEMS} "
+                        "SET STATUS = 'EXTRACTED', ERROR_MSG = NULL "
+                        f"WHERE FILE_ID = %s AND KIND IN ({type_placeholders}) "
+                        "AND STATUS IN ('FAILED', 'PROCESSING')",
                         (ctx.file_id, *accepted_types_order),
                     )
                 else:
                     cur.execute(
-                        f"UPDATE file_items "
-                        f"SET status = 'EXTRACTED', error_msg = NULL "
-                        f"WHERE file_id = %s AND kind IN ({type_placeholders})",
+                        f"UPDATE {TAB_FILE_ITEMS} "
+                        "SET STATUS = 'EXTRACTED', ERROR_MSG = NULL "
+                        f"WHERE FILE_ID = %s AND KIND IN ({type_placeholders})",
                         (ctx.file_id, *accepted_types_order),
                     )
 
                 cur.execute(
-                    f"SELECT item_id, name, kind, path, "
-                    f"path_hash, checksum, status "
-                    f"FROM file_items "
-                    f"WHERE file_id = %s AND kind IN ({type_placeholders})",
+                    f"SELECT ITEM_ID, NAME, KIND, PATH, "
+                    "PATH_HASH, CHECKSUM, STATUS "
+                    f"FROM {TAB_FILE_ITEMS} "
+                    f"WHERE FILE_ID = %s AND KIND IN ({type_placeholders})",
                     (ctx.file_id, *accepted_types_order),
                 )
                 refreshed = cur.fetchall()
@@ -102,8 +103,8 @@ def run_component_step(
             try:
                 ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                 cur.execute(
-                    f"SELECT COUNT(*) FROM file_items "
-                    f"WHERE file_id = %s AND kind IN ({type_placeholders})",
+                    f"SELECT COUNT(*) FROM {TAB_FILE_ITEMS} "
+                    f"WHERE FILE_ID = %s AND KIND IN ({type_placeholders})",
                     (ctx.file_id, *accepted_types_order),
                 )
                 return int(cur.fetchone()[0])
@@ -146,7 +147,7 @@ def run_component_step(
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "UPDATE file_items SET status = 'PROCESSING' " "WHERE item_id = %s",
+                        f"UPDATE {TAB_FILE_ITEMS} SET STATUS = 'PROCESSING' WHERE ITEM_ID = %s",
                         (_iid,),
                     )
                 finally:
@@ -202,8 +203,8 @@ def run_component_step(
                             try:
                                 ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                                 cur.execute(
-                                    "UPDATE file_items SET status = 'EXTRACTED' "
-                                    "WHERE item_id = %s AND status = 'PROCESSING'",
+                                    f"UPDATE {TAB_FILE_ITEMS} SET STATUS = 'EXTRACTED' "
+                                    "WHERE ITEM_ID = %s AND STATUS = 'PROCESSING'",
                                     (_iid,),
                                 )
                             finally:
@@ -251,14 +252,14 @@ def run_component_step(
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        "UPDATE file_items "
-                        "SET status = %s, error_msg = %s "
-                        "WHERE item_id = %s",
+                        f"UPDATE {TAB_FILE_ITEMS} "
+                        "SET STATUS = %s, ERROR_MSG = %s "
+                        "WHERE ITEM_ID = %s",
                         (_status, _err, _iid),
                     )
                     cur.execute(
-                        "DELETE FROM update_logs "
-                        "WHERE history_id = %s AND item_id = %s AND component = %s",
+                        f"DELETE FROM {TAB_UPDATE_LOGS} "
+                        "WHERE HISTORY_ID = %s AND ITEM_ID = %s AND COMPONENT = %s",
                         (ctx.step_attempt_id, _iid, component_name),
                     )
                     if _res.counts is None:
@@ -269,14 +270,11 @@ def run_component_step(
                             _iname,
                         )
                         cur.execute(
-                            "INSERT INTO update_logs "
-                            "(file_id, history_id, item_id, component, "
-                            "target_table, inserted, updated, skipped, "
-                            "status, created_at) "
-                            "VALUES (%s, %s, %s, %s, NULL, NULL, NULL, NULL, "
-                            "%s, UTC_TIMESTAMP())",
+                            f"INSERT INTO {TAB_UPDATE_LOGS} "
+                            "(HISTORY_ID, ITEM_ID, COMPONENT, "
+                            "TARGET_TABLE, INSERTED, UPDATED, SKIPPED, STATUS) "
+                            "VALUES (%s, %s, %s, NULL, NULL, NULL, NULL, %s)",
                             (
-                                ctx.file_id,
                                 ctx.step_attempt_id,
                                 _iid,
                                 component_name,
@@ -291,13 +289,11 @@ def run_component_step(
                             _iname,
                         )
                         cur.execute(
-                            "INSERT INTO update_logs "
-                            "(file_id, history_id, item_id, component, "
-                            "target_table, inserted, updated, skipped, "
-                            "status, created_at) "
-                            "VALUES (%s, %s, %s, %s, NULL, 0, 0, 0, %s, UTC_TIMESTAMP())",
+                            f"INSERT INTO {TAB_UPDATE_LOGS} "
+                            "(HISTORY_ID, ITEM_ID, COMPONENT, "
+                            "TARGET_TABLE, INSERTED, UPDATED, SKIPPED, STATUS) "
+                            "VALUES (%s, %s, %s, NULL, 0, 0, 0, %s)",
                             (
-                                ctx.file_id,
                                 ctx.step_attempt_id,
                                 _iid,
                                 component_name,
@@ -307,13 +303,11 @@ def run_component_step(
                     else:
                         for cnt in _res.counts:
                             cur.execute(
-                                "INSERT INTO update_logs "
-                                "(file_id, history_id, item_id, component, "
-                                "target_table, inserted, updated, skipped, "
-                                "status, created_at) "
-                                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, UTC_TIMESTAMP())",
+                                f"INSERT INTO {TAB_UPDATE_LOGS} "
+                                "(HISTORY_ID, ITEM_ID, COMPONENT, "
+                                "TARGET_TABLE, INSERTED, UPDATED, SKIPPED, STATUS) "
+                                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                                 (
-                                    ctx.file_id,
                                     ctx.step_attempt_id,
                                     _iid,
                                     component_name,

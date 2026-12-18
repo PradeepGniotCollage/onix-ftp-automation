@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import csv
 import html.entities
 import io
 import logging
@@ -94,6 +95,64 @@ class ContentDetectionResult:
     namespace: str | None = None
     product_count: int = 0
     has_header: bool = False
+    local_root: str | None = None
+    is_delimited_text: bool = False
+    is_empty: bool = False
+    is_binary: bool = False
+
+
+def _inspect_non_xml_text(prefix: bytes, *, total_size: int) -> tuple[bool, bool, bool]:
+    """Return (is_empty, is_binary, is_delimited_text) for non-XML content."""
+    if not prefix:
+        return True, False, False
+    enc, bom_len = _detect_bom_encoding(prefix)
+    body = prefix[bom_len:]
+    if not body:
+        return True, False, False
+    try:
+        text = body.decode(enc, errors="strict")
+    except UnicodeDecodeError:
+        # Allow a partial multibyte sequence only at the tail of a prefix buffer
+        if total_size > len(prefix) and len(body) > 4:
+            try:
+                text = body[:-4].decode(enc, errors="strict")
+            except UnicodeDecodeError:
+                return False, True, False
+        else:
+            return False, True, False
+
+    if "\x00" in text:
+        return False, True, False
+    for ch in text:
+        code = ord(ch)
+        if code < 32 and ch not in ("\t", "\r", "\n"):
+            return False, True, False
+
+    stripped = text.strip()
+    if not stripped:
+        return True, False, False
+
+    raw_lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not raw_lines:
+        return True, False, False
+    # If the prefix truncated mid-file, ignore the final potentially partial line
+    sample_lines = (
+        raw_lines[:-1] if (total_size > len(prefix) and len(raw_lines) > 1) else raw_lines
+    )
+    sample_lines = sample_lines[:10]
+
+    for delim in ("\t", ","):
+        try:
+            rows = list(csv.reader(sample_lines, delimiter=delim))
+        except csv.Error:
+            continue
+        if not rows:
+            continue
+        col_counts = [len(r) for r in rows]
+        if col_counts[0] >= 2 and all(c == col_counts[0] for c in col_counts):
+            return False, False, True
+
+    return False, False, False
 
 
 def _has_disallowed_xml_decl_streaming(file_path: Path, chunk_size: int = 65536) -> bool:
@@ -148,7 +207,8 @@ def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:
         )
 
     with file_path.open("rb") as fh:
-        prefix = fh.read(8192)
+        prefix = fh.read(65536)
+    file_size = file_path.stat().st_size
 
     enc, bom_len = _detect_bom_encoding(prefix)
     try:
@@ -160,8 +220,10 @@ def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:
             is_valid_onix_xml=False,
             status_code=SKIPPED_NON_XML_FORMAT,
             reason=f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} is empty",
+            is_empty=True,
         )
     if not decoded_prefix.startswith("<"):
+        is_empty, is_binary, is_delimited = _inspect_non_xml_text(prefix, total_size=file_size)
         return ContentDetectionResult(
             is_valid_onix_xml=False,
             status_code=SKIPPED_NON_XML_FORMAT,
@@ -169,6 +231,9 @@ def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:
                 f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} does not contain XML "
                 "(e.g. TSV/CSV/plain text)"
             ),
+            is_delimited_text=is_delimited,
+            is_empty=is_empty,
+            is_binary=is_binary,
         )
 
     try:
@@ -196,6 +261,7 @@ def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:
                 f"{SKIPPED_UNEXPECTED_XML_ROOT}: File {file_path.name!r} has unexpected root "
                 f"element {parsed.local_root!r} (expected ONIXMessage)"
             ),
+            local_root=parsed.local_root,
         )
 
     if parsed.namespace is not None and not parsed.namespace.startswith(_ONIX_NS_PREFIXES):
@@ -206,6 +272,7 @@ def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:
                 f"{SKIPPED_UNEXPECTED_XML_ROOT}: File {file_path.name!r} has non-ONIX "
                 f"XML namespace {parsed.namespace!r}"
             ),
+            local_root=parsed.local_root,
         )
 
     return ContentDetectionResult(

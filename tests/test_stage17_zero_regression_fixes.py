@@ -49,15 +49,15 @@ def _cleanup_db(db: DatabaseManager) -> None:
     with db.connection() as conn:
         cur = conn.cursor()
         try:
-            cur.execute("DELETE FROM update_logs")
-            cur.execute("DELETE FROM file_items")
-            cur.execute("DELETE FROM file_history")
-            cur.execute("DELETE FROM ftp_files")
-            cur.execute("DELETE FROM scan_runs")
+            cur.execute("DELETE FROM tab_update_logs")
+            cur.execute("DELETE FROM tab_file_items")
+            cur.execute("DELETE FROM tab_file_history")
+            cur.execute("DELETE FROM tab_fto_files")
+            cur.execute("DELETE FROM tab_scan")
             cur.execute(
-                "UPDATE app_locks SET status = 'RELEASED', file_id = NULL, "
-                "worker_id = NULL, released_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks SET STATUS = 'RELEASED', FILE_ID = NULL, "
+                "WORKER_ID = NULL, LAST_LOOP_AT = NULL "
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
         finally:
@@ -398,21 +398,21 @@ def test_mysql_issue1_stale_running_and_lock_recovery_without_queued_files(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, dedupe_key, file_status, status, "
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, DEDUPE_KEY, FILE_STATUS, STATUS, "
                 "started_at, heartbeat_at) "
-                "VALUES (%s, 'crashed.upd.zip', '/incoming/crashed.upd.zip', 100, %s, "
+                "VALUES (%s, '/incoming/crashed.upd.zip', 100, %s, "
                 "'QUEUED', 'RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND), "
                 "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND))",
                 (run_id, "k" * 64),
             )
             fid = int(cur.lastrowid)
             cur.execute(
-                "UPDATE app_locks SET status = 'LOCKED', file_id = %s, worker_id = 'dead-w', "
+                "UPDATE tab_app_locks SET STATUS = 'LOCKED', FILE_ID = %s, WORKER_ID = 'dead-w', "
                 "fence_token = fence_token + 1, "
                 "locked_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND), "
                 "heartbeat_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND) "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'",
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'",
                 (fid,),
             )
             conn.commit()
@@ -447,9 +447,9 @@ def test_mysql_issue1_stale_running_and_lock_recovery_without_queued_files(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM ftp_files WHERE file_id = %s", (fid,))
+            cur.execute("SELECT STATUS FROM tab_fto_files WHERE FILE_ID = %s", (fid,))
             assert cur.fetchone() == ("FAILED",)
-            cur.execute("SELECT status FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'")
+            cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
             cur.close()
 
@@ -510,7 +510,7 @@ def test_mysql_issue4_sigterm_does_not_increment_retry_count(
         assert summary.interrupted is True
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status, retries FROM ftp_files")
+            cur.execute("SELECT STATUS, RETRIES FROM tab_fto_files")
             assert cur.fetchone() == ("FAILED", 0)
             cur.close()
     finally:
@@ -575,16 +575,16 @@ def test_mysql_issue6_and_13_remote_action_skipped_safe_default_and_auto_skip_ev
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM ftp_files")
+            cur.execute("SELECT STATUS FROM tab_fto_files")
             assert cur.fetchone() == ("SKIPPED",)
             # Issue 13: automatic skip uses STEP_SKIPPED, NOT SKIPPED_BY_OPERATOR
             cur.execute(
-                "SELECT name FROM file_history WHERE kind = 'EVENT' AND name = 'STEP_SKIPPED' "
+                "SELECT NAME FROM tab_file_history WHERE KIND = 'EVENT' AND NAME = 'STEP_SKIPPED' "
                 "AND message LIKE 'SKIPPED_NON_XML_FORMAT:%'"
             )
             assert cur.fetchone() == ("STEP_SKIPPED",)
             cur.execute(
-                "SELECT COUNT(*) FROM file_history WHERE kind = 'EVENT' "
+                "SELECT COUNT(*) FROM tab_file_history WHERE KIND = 'EVENT' "
                 "AND name = 'SKIPPED_BY_OPERATOR'"
             )
             assert cur.fetchone() == (0,)
@@ -608,25 +608,29 @@ def test_mysql_issue11_and_12_notif_retry_persistence_and_healthcheck_scan_filte
     _cleanup_db(db)
 
     try:
-        # Insert 5 failed processing runs (slot_date IS NULL, ftp_entries IS NULL)
-        # and 1 healthy SCAN run -> healthcheck must NOT report consecutive_failed_scans!
+        # Insert 1 healthy scheduled scan run -> healthcheck must NOT report
+        # consecutive_failed_scans, and worker poll creates zero extra tab_scan rows.
+        from onix_automation.main import maybe_run_download_worker
+        from onix_automation.worker import Worker
+
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO scan_runs "
-                "(run_ref, status, started_at, completed_at, ftp_entries, discovered, "
-                "slot_date, slot_time, timezone, notif_status, notif_type, notif_hash) "
-                "VALUES ('SCAN-OK', 'COMPLETED', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 1, 0, "
-                "UTC_DATE(), '10:00', 'Asia/Kolkata', 'FAILED', 'NO_NEW_FILES', 'abc')"
+                "INSERT INTO tab_scan "
+                "(STATUS, STARTED_AT, COMPLETED_AT, DISCOVERED, "
+                "SLOT_DATE, SLOT_TIME, NOTIF_STATUS, NOTIF_TYPE, NOTIF_HASH) "
+                "VALUES ('COMPLETED', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 0, "
+                "UTC_DATE(), '10:00', 'FAILED', 'NO_NEW_FILES', 'abc')"
             )
             scan_run_id = int(cur.lastrowid)
-            for idx in range(5):
-                cur.execute(
-                    "INSERT INTO scan_runs (run_ref, status, started_at) "
-                    "VALUES (%s, 'FAILED', UTC_TIMESTAMP())",
-                    (f"PROC-FAIL-{idx}",),
-                )
             conn.commit()
+            cur.close()
+
+        maybe_run_download_worker(cfg, db, Worker(cfg, db), last_poll_at=None)
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM tab_scan")
+            assert int(cur.fetchone()[0]) == 1
             cur.close()
 
         rc, report = evaluate_healthcheck(cfg, db)
@@ -660,7 +664,7 @@ def test_mysql_issue11_and_12_notif_retry_persistence_and_healthcheck_scan_filte
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT error_msg FROM scan_runs WHERE run_id = %s", (scan_run_id,))
+            cur.execute("SELECT ERROR_MSG FROM tab_scan WHERE RUN_ID = %s", (scan_run_id,))
             assert cur.fetchone() == ("notif_retries=2",)
             cur.close()
     finally:

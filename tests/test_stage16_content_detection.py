@@ -45,15 +45,15 @@ def _cleanup_db(db: DatabaseManager) -> None:
     with db.connection() as conn:
         cur = conn.cursor()
         try:
-            cur.execute("DELETE FROM update_logs")
-            cur.execute("DELETE FROM file_items")
-            cur.execute("DELETE FROM file_history")
-            cur.execute("DELETE FROM ftp_files")
-            cur.execute("DELETE FROM scan_runs")
+            cur.execute("DELETE FROM tab_update_logs")
+            cur.execute("DELETE FROM tab_file_items")
+            cur.execute("DELETE FROM tab_file_history")
+            cur.execute("DELETE FROM tab_fto_files")
+            cur.execute("DELETE FROM tab_scan")
             cur.execute(
-                "UPDATE app_locks SET status = 'RELEASED', file_id = NULL, "
-                "worker_id = NULL, released_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks SET STATUS = 'RELEASED', FILE_ID = NULL, "
+                "WORKER_ID = NULL, LAST_LOOP_AT = NULL "
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
         finally:
@@ -268,7 +268,10 @@ def test_mysql_content_detection_routes_xml_vs_non_xml(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT file_name, status, error_msg FROM ftp_files ORDER BY file_name ASC")
+            cur.execute(
+                "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS, ERROR_MSG "
+                "FROM tab_fto_files ORDER BY SUBSTRING_INDEX(FILE_PATH, '/', -1) ASC"
+            )
             rows = cur.fetchall()
             status_map = {r[0]: (r[1], r[2]) for r in rows}
             assert status_map["001_valid.add.zip"][0] == "COMPLETED"
@@ -283,7 +286,7 @@ def test_mysql_content_detection_routes_xml_vs_non_xml(
             assert status_map["007_root.add.zip"][0] == "SKIPPED"
             assert SKIPPED_UNEXPECTED_XML_ROOT in (status_map["007_root.add.zip"][1] or "")
 
-            cur.execute("SELECT status FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'")
+            cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
             cur.close()
 
@@ -347,8 +350,8 @@ def test_mysql_mixed_zip_processes_xml_and_excludes_tsv(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT name, kind, status, error_msg FROM file_items "
-                "WHERE name IN ('valid.upd', 'notes.add') ORDER BY name ASC"
+                "SELECT NAME, KIND, STATUS, ERROR_MSG FROM tab_file_items "
+                "WHERE NAME IN ('valid.upd', 'notes.add') ORDER BY NAME ASC"
             )
             items = {r[0]: (r[1], r[2], r[3]) for r in cur.fetchall()}
             assert items["valid.upd"][0] == "UPD"
@@ -427,9 +430,9 @@ def test_mysql_non_xml_remote_action_none_move_delete(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM ftp_files")
+            cur.execute("SELECT STATUS FROM tab_fto_files")
             assert cur.fetchone() == ("SKIPPED",)
-            cur.execute("SELECT status FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'")
+            cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
             cur.close()
     finally:
@@ -495,11 +498,11 @@ def test_mysql_non_xml_ftp_failure_retry_and_crash_recovery(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status, retries FROM ftp_files")
+            cur.execute("SELECT STATUS, RETRIES FROM tab_fto_files")
             assert cur.fetchone() == ("FAILED", 1)
-            cur.execute("SELECT status FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'")
+            cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
-            cur.execute("UPDATE ftp_files SET retry_at = UTC_TIMESTAMP()")
+            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
             conn.commit()
             cur.close()
 
@@ -523,12 +526,12 @@ def test_mysql_non_xml_ftp_failure_retry_and_crash_recovery(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE ftp_files SET status = 'FAILED', retry_at = UTC_TIMESTAMP(), "
+                "UPDATE tab_fto_files SET STATUS = 'FAILED', RETRY_AT = UTC_TIMESTAMP(), "
                 "heartbeat_at = NULL"
             )
             cur.execute(
-                "UPDATE app_locks SET status = 'RELEASED', file_id = NULL, worker_id = NULL "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks SET STATUS = 'RELEASED', FILE_ID = NULL, WORKER_ID = NULL "
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
             cur.close()
@@ -542,9 +545,9 @@ def test_mysql_non_xml_ftp_failure_retry_and_crash_recovery(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM ftp_files")
+            cur.execute("SELECT STATUS FROM tab_fto_files")
             assert cur.fetchone() == ("SKIPPED",)
-            cur.execute("SELECT status FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'")
+            cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
             cur.close()
     finally:
@@ -608,7 +611,7 @@ def test_mysql_non_xml_fencing_loss_prevents_skip(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM ftp_files")
+            cur.execute("SELECT STATUS FROM tab_fto_files")
             assert cur.fetchone() != ("SKIPPED",)
             cur.close()
     finally:
@@ -696,7 +699,10 @@ def test_mysql_txt_csv_binary_and_validate_flag_compatibility(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT file_name, status, error_msg FROM ftp_files ORDER BY file_name ASC")
+            cur.execute(
+                "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS, ERROR_MSG "
+                "FROM tab_fto_files ORDER BY SUBSTRING_INDEX(FILE_PATH, '/', -1) ASC"
+            )
             rows = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
             for name in (
                 "001_notes.txt.zip",
@@ -787,7 +793,10 @@ def test_mysql_nine_sample_zips_content_detection_e2e(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT file_name, status, error_msg FROM ftp_files ORDER BY file_name ASC")
+            cur.execute(
+                "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS, ERROR_MSG "
+                "FROM tab_fto_files ORDER BY SUBSTRING_INDEX(FILE_PATH, '/', -1) ASC"
+            )
             rows = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
             assert rows["385122_13682_20260304_00004.add.zip"][0] == "SKIPPED"
             assert SKIPPED_NON_XML_FORMAT in (rows["385122_13682_20260304_00004.add.zip"][1] or "")

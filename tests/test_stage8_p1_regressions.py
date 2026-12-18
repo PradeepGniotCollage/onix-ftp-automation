@@ -36,7 +36,9 @@ def _free_port() -> int:
 # P1-5: DB_MIGRATOR_*, LEASE_TIMEOUT_SECONDS truth, unknown env var warnings
 # ---------------------------------------------------------------------------
 @pytest.mark.mysql_integration
-def test_p1_5a_migrate_uses_db_migrator_creds(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_p1_5a_init_db_refuses_non_empty_with_db_migrator_creds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
 
@@ -48,7 +50,8 @@ def test_p1_5a_migrate_uses_db_migrator_creds(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("DB_MIGRATOR_USER", "onix_migrator_s2")
     monkeypatch.setenv("DB_MIGRATOR_PASSWORD", "S2Mig!Pass#2026")
 
-    assert cli_main(["migrate"]) == 0
+    # Existing initialized DB -> init-db must refuse with exit code 1 (without dropping/altering)
+    assert cli_main(["init-db"]) == 1
 
 
 @pytest.mark.mysql_integration
@@ -76,7 +79,7 @@ def test_p1_5b_lease_timeout_single_source_of_truth_takeover(tmp_path: Path) -> 
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE app_locks SET lease_sec = 300 " "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks SET LEASE_SEC = 300 " "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
             cur.close()
@@ -85,11 +88,11 @@ def test_p1_5b_lease_timeout_single_source_of_truth_takeover(tmp_path: Path) -> 
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, "
-                "found_at, file_status, status, retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'lease.zip', '/incoming/lease.zip', 100, "
-                "UTC_TIMESTAMP(), 'QUEUED', 'QUEUED', 0, 3, %s)",
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                "FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, '/incoming/lease.zip', 100, "
+                "UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 3, %s)",
                 (run_id, "b" * 64),
             )
             conn.commit()
@@ -127,7 +130,7 @@ def test_p1_5b_lease_timeout_single_source_of_truth_takeover(tmp_path: Path) -> 
                 with db.connection() as conn:
                     cur = conn.cursor()
                     cur.execute(
-                        "SELECT status FROM app_locks " "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                        "SELECT STATUS FROM tab_app_locks " "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
                     )
                     locked = cur.fetchone()[0] == "LOCKED"
                     cur.close()
@@ -217,36 +220,34 @@ def test_p1_6_clock_skew_warning_offset_and_healthcheck_states(
         assert res2.newly_registered == 1
         assert res2.clock_skew_count == 0
 
-        # 3. scan_sees_nothing warning when entries > 0, discovered=0, and old QUEUED exists
+        # 3. FTP_ENTRIES / scan_sees_nothing retired cleanly; clock skew warning remains
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE ftp_files " "SET found_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 48 HOUR)"
+                "UPDATE tab_fto_files " "SET FOUND_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 48 HOUR)"
             )
             run3_id, _ = create_automation_run(db)
             cur.execute(
-                "UPDATE scan_runs "
-                "SET status = 'COMPLETED', completed_at = UTC_TIMESTAMP(), "
-                "ftp_entries = 3, discovered = 0, clock_skew = 0 "
-                "WHERE run_id = %s",
+                "UPDATE tab_scan "
+                "SET STATUS = 'COMPLETED', COMPLETED_AT = UTC_TIMESTAMP(), "
+                "DISCOVERED = 0, CLOCK_SKEW = 0 "
+                "WHERE RUN_ID = %s",
                 (run3_id,),
             )
             conn.commit()
             cur.close()
 
         code3, payload3 = evaluate_healthcheck(app_cfg, db)
-        assert code3 == 1
-        assert "scan_sees_nothing" in payload3["warnings"]
+        assert "scan_sees_nothing" not in payload3["warnings"]
 
         # 4. consecutive_failed_scans critical
         with db.connection() as conn:
             cur = conn.cursor()
-            for i in range(app_cfg.ops.health_max_failed_scans):
+            for _i in range(app_cfg.ops.health_max_failed_scans):
                 cur.execute(
-                    "INSERT INTO scan_runs (run_ref, status, started_at, "
-                    "completed_at, error_msg) "
-                    "VALUES (%s, 'FAILED', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 'ftp down')",
-                    (f"RUN-FAIL-{i}",),
+                    "INSERT INTO tab_scan (STATUS, STARTED_AT, "
+                    "COMPLETED_AT, ERROR_MSG) "
+                    "VALUES ('FAILED', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 'ftp down')",
                 )
             conn.commit()
             cur.close()
@@ -272,7 +273,7 @@ def test_p1_7_app_env_required_and_production_guards(
     # Explicitly test APP_ENV=production guards
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("ONIX_SKIP_DOTENV", "0")
-    monkeypatch.setenv("DB_HOST", "db.internal")
+    monkeypatch.setenv("DB_HOST", "mysql")
     monkeypatch.setenv("DB_NAME", "onix_tracking")
     monkeypatch.setenv("DB_USER", "onix_app")
     monkeypatch.setenv("DB_PASSWORD", "StrongProdDbPass#2026")

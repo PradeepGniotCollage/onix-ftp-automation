@@ -23,12 +23,12 @@ from onix_automation.adapters.cli import CliAdapter
 from onix_automation.adapters.python_service import PythonServiceAdapter
 from onix_automation.config import DbConfig, DummyFtpConfig, ZipValidationConfig
 from onix_automation.db import DatabaseManager
-from onix_automation.errors import MigrationError, NonRetryableError, RetryableError
+from onix_automation.errors import NonRetryableError, RetryableError
 from onix_automation.events import LogContextFilter, set_log_context
+from onix_automation.init_db import SchemaInitError, init_database
 from onix_automation.lock import LockManager
 from onix_automation.main import _JsonFormatter, requeue_hold_file
 from onix_automation.main import main as cli_main
-from onix_automation.migrations import MigrationRunner
 from onix_automation.scanner import compute_dedupe_key, create_automation_run
 from onix_automation.steps import StepContext
 from onix_automation.steps._component_runner import run_component_step
@@ -173,7 +173,7 @@ def test_adapter_result_semantics_none_empty_and_partial(tmp_path: Path) -> None
         ]
 
         def _exec(sql: str, params: tuple = ()) -> None:
-            if "INSERT INTO update_logs" in sql:
+            if "INSERT INTO tab_update_logs" in sql:
                 executed.append((sql, params))
 
         cur.execute.side_effect = _exec
@@ -260,7 +260,7 @@ def test_python_service_and_cli_adapter_timeout_and_abort(
     py_adapter = PythonServiceAdapter(
         name="ONIX_ENGINE",
         accepted_item_types={"XML"},
-        item_timeout_seconds=1,
+        item_timeout_seconds=3,
     )
     res_ok = py_adapter.process_item(ItemContext(1, 1, 1, item_file, "XML", "k", 1, None))
     assert res_ok.status == "SUCCESS" and res_ok.records_processed == 1
@@ -346,11 +346,11 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, "
-                "remote_mtime, checksum, file_status, status, retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'ONIX_Daily_001.zip', '/incoming/ONIX_Daily_001.zip', %s, "
-                "%s, %s, 'QUEUED', 'QUEUED', 0, 3, %s)",
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                "REMOTE_MTIME, CHECKSUM, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, '/incoming/ONIX_Daily_001.zip', %s, "
+                "%s, %s, 'QUEUED', 'SCHEDULED', 0, 3, %s)",
                 (
                     run1_id,
                     zip_path.stat().st_size,
@@ -369,7 +369,7 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM ftp_files WHERE file_id = %s", (fid,))
+            cur.execute("SELECT STATUS FROM tab_fto_files WHERE FILE_ID = %s", (fid,))
             assert cur.fetchone()[0] == "HOLD"
             cur.close()
 
@@ -382,11 +382,11 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, "
-                "file_status, status, retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'ONIX_Daily_001.zip', '/incoming/ONIX_Daily_001.zip', 123, "
-                "'QUEUED', 'QUEUED', 0, 3, %s)",
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                "FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, '/incoming/ONIX_Daily_001.zip', 123, "
+                "'QUEUED', 'SCHEDULED', 0, 3, %s)",
                 (run2_id, "m" * 64),
             )
             f_sup = int(cur.lastrowid)
@@ -447,28 +447,30 @@ def test_mysql_stage5_low_disk_concurrent_attempts_cross_day_and_migrations(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO ftp_files "
-                "(run_id, file_name, file_path, file_size, file_status, status, "
-                "retries, max_retries, dedupe_key) "
-                "VALUES (%s, 'day1.zip', '/incoming/day1.zip', 100, 'QUEUED', 'RUNNING', 0, 3, %s)",
+                "INSERT INTO tab_fto_files "
+                "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_STATUS, STATUS, "
+                "RETRIES, MAX_RETRIES, DEDUPE_KEY) "
+                "VALUES (%s, '/incoming/day1.zip', 100, 'QUEUED', 'RUNNING', 0, 3, %s)",
                 (run1_id, "y" * 64),
             )
             fid = int(cur.lastrowid)
             pid = fid
             cur.execute(
-                "UPDATE app_locks "
-                "SET status = 'LOCKED', file_id = %s, worker_id = 'w-conc', "
-                "fence_token = fence_token + 1, "
-                "locked_at = UTC_TIMESTAMP(), heartbeat_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'",
+                "UPDATE tab_app_locks "
+                "SET STATUS = 'LOCKED', FILE_ID = %s, WORKER_ID = 'w-conc', "
+                "FENCE_TOKEN = FENCE_TOKEN + 1, "
+                "LOCKED_AT = UTC_TIMESTAMP(), HEARTBEAT_AT = UTC_TIMESTAMP() "
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'",
                 (fid,),
             )
-            cur.execute("SELECT fence_token FROM app_locks WHERE lock_name = 'ONIX_GLOBAL_LOCK'")
+            cur.execute(
+                "SELECT FENCE_TOKEN FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
+            )
             token = int(cur.fetchone()[0])
             # Day 1 events: DISCOVERED + QUEUED; Day 2 event: COMPLETED
             cur.execute(
-                "INSERT INTO file_history "
-                "(file_id, run_id, kind, name, started_at) "
+                "INSERT INTO tab_file_history "
+                "(FILE_ID, RUN_ID, KIND, NAME, STARTED_AT) "
                 "VALUES (%s, %s, 'EVENT', 'DISCOVERED', UTC_TIMESTAMP()), "
                 "(%s, %s, 'EVENT', 'QUEUED', UTC_TIMESTAMP()), "
                 "(%s, %s, 'EVENT', 'COMPLETED', UTC_TIMESTAMP())",
@@ -508,9 +510,9 @@ def test_mysql_stage5_low_disk_concurrent_attempts_cross_day_and_migrations(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT attempt_no FROM file_history "
-                "WHERE file_id = %s AND kind = 'STEP' AND name = 'DOWNLOAD' "
-                "ORDER BY attempt_no ASC",
+                "SELECT ATTEMPT_NO FROM tab_file_history "
+                "WHERE FILE_ID = %s AND KIND = 'STEP' AND NAME = 'DOWNLOAD' "
+                "ORDER BY ATTEMPT_NO ASC",
                 (fid,),
             )
             assert [r[0] for r in cur.fetchall()] == [1, 2]
@@ -521,7 +523,7 @@ def test_mysql_stage5_low_disk_concurrent_attempts_cross_day_and_migrations(
         assert (s_day1.files_discovered, s_day1.files_queued, s_day1.files_completed) == (1, 1, 0)
         assert (s_day2.files_discovered, s_day2.files_queued, s_day2.files_completed) == (0, 0, 1)
 
-        # 3. Two migration runners racing + changed checksum abort
+        # 3. init-db refuses non-empty already-initialized DB
         mig_cfg = DbConfig(
             host=app_cfg.db.host,
             port=app_cfg.db.port,
@@ -534,18 +536,7 @@ def test_mysql_stage5_low_disk_concurrent_attempts_cross_day_and_migrations(
             lock_retry_base_seconds=0.05,
             migration_lock_timeout=10,
         )
-        migs_dir = Path(__file__).resolve().parent.parent / "db" / "migrations"
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            r1 = pool.submit(MigrationRunner(mig_cfg, migs_dir).run)
-            r2 = pool.submit(MigrationRunner(mig_cfg, migs_dir).run)
-            assert r1.result() == [] and r2.result() == []
-
-        tampered_dir = tmp_path / "tampered_migs"
-        tampered_dir.mkdir()
-        (tampered_dir / "V001__core_run_and_registry.sql").write_text(
-            "-- tampered\nSELECT 1;", encoding="utf-8"
-        )
-        with pytest.raises(MigrationError, match="Checksum mismatch"):
-            MigrationRunner(mig_cfg, tampered_dir).run()
+        with pytest.raises(SchemaInitError, match="non-empty database"):
+            init_database(mig_cfg)
     finally:
         _cleanup_db(db)

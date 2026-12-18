@@ -139,16 +139,17 @@ def _cleanup_db(db: DatabaseManager) -> None:
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE app_locks "
-                "SET status = 'RELEASED', file_id = NULL, worker_id = NULL, "
-                "locked_at = NULL, heartbeat_at = NULL, released_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "UPDATE tab_app_locks "
+                "SET STATUS = 'RELEASED', FILE_ID = NULL, WORKER_ID = NULL, "
+                "LOCKED_AT = NULL, HEARTBEAT_AT = NULL, LAST_LOOP_AT = NULL, "
+                "LOCKED_AT = NULL, HEARTBEAT_AT = NULL, LAST_LOOP_AT = NULL "
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
-            cur.execute("DELETE FROM update_logs")
-            cur.execute("DELETE FROM file_items")
-            cur.execute("DELETE FROM file_history")
-            cur.execute("DELETE FROM ftp_files")
-            cur.execute("DELETE FROM scan_runs")
+            cur.execute("DELETE FROM tab_update_logs")
+            cur.execute("DELETE FROM tab_file_items")
+            cur.execute("DELETE FROM tab_file_history")
+            cur.execute("DELETE FROM tab_fto_files")
+            cur.execute("DELETE FROM tab_scan")
             conn.commit()
         finally:
             cur.close()
@@ -159,7 +160,7 @@ def _cleanup_db(db: DatabaseManager) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_download_worker_30_min_polling_interval_and_non_overlap(
+def test_download_worker_polling_interval_and_non_overlap(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -428,14 +429,17 @@ def test_mysql_e2e_sequential_onix_validation_cli_adapter_and_archival(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT file_name, status " "FROM ftp_files " "ORDER BY file_id ASC")
+            cur.execute(
+                "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS "
+                "FROM tab_fto_files ORDER BY FILE_ID ASC"
+            )
             assert cur.fetchall() == [
                 ("ONIX_001.zip", "COMPLETED"),
                 ("ONIX_002.zip", "COMPLETED"),
                 ("ONIX_003.zip", "HOLD"),
             ]
             cur.execute(
-                "SELECT COUNT(*) FROM file_items " "WHERE kind = 'SOURCE_ZIP' AND path LIKE %s",
+                "SELECT COUNT(*) FROM tab_file_items " "WHERE KIND = 'SOURCE_ZIP' AND PATH LIKE %s",
                 (f"%{cfg.storage.archive_dir.name}%",),
             )
             assert int(cur.fetchone()[0]) == 2
@@ -445,9 +449,9 @@ def test_mysql_e2e_sequential_onix_validation_cli_adapter_and_archival(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE app_locks SET status = 'LOCKED', "
+                "UPDATE tab_app_locks SET STATUS = 'LOCKED', "
                 "worker_id = 'busy', heartbeat_at = UTC_TIMESTAMP(), locked_at = UTC_TIMESTAMP() "
-                "WHERE lock_name = 'ONIX_GLOBAL_LOCK'"
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             conn.commit()
             cur.close()
@@ -624,7 +628,7 @@ def test_mysql_crash_after_archive_before_completed_no_reextraction(
         # Make retry immediately eligible and recover on restart
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("UPDATE ftp_files SET retry_at = UTC_TIMESTAMP()")
+            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
             conn.commit()
             cur.close()
 
@@ -638,9 +642,9 @@ def test_mysql_crash_after_archive_before_completed_no_reextraction(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT status FROM ftp_files")
+            cur.execute("SELECT STATUS FROM tab_fto_files")
             assert cur.fetchall() == [("COMPLETED",)]
-            cur.execute("SELECT path FROM file_items WHERE kind = 'SOURCE_ZIP'")
+            cur.execute("SELECT PATH FROM tab_file_items WHERE KIND = 'SOURCE_ZIP'")
             assert str(archived_paths[0]) == str(cur.fetchone()[0])
             cur.close()
     finally:

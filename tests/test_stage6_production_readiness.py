@@ -265,7 +265,7 @@ def test_production_config_validation_blocks_root_stubs_and_unverified_ftps(
     """APP_ENV=production rejects root DB user, stub adapters, and unverified FTPS."""
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("ONIX_SKIP_DOTENV", "0")
-    monkeypatch.setenv("DB_HOST", "db.internal")
+    monkeypatch.setenv("DB_HOST", "mysql")
     monkeypatch.setenv("DB_NAME", "onix_tracking")
     monkeypatch.setenv("DB_USER", "onix_app")
     monkeypatch.setenv("DB_PASSWORD", "StrongProdDbPass#2026")
