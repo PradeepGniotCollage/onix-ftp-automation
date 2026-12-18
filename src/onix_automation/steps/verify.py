@@ -102,14 +102,15 @@ def run_verify(ctx: StepContext) -> int | None:
                         f"VERIFY failed: {comp_name} has 0 items for {types_tuple}"
                     )
 
-                for item_id, item_status in items:
+                for _item_id, item_status in items:
                     total_verified_items += 1
                     if item_status != "COMPLETED":
                         raise RetryableError(
-                            f"VERIFY failed: item_id={item_id} has status={item_status}"
+                            f"VERIFY failed: item_id={_item_id} has status={item_status}"
                         )
 
-                    # Item-wise update log check (latest attempt for this item + component)
+                if len(items) == 1:
+                    item_id = int(items[0][0])
                     cur.execute(
                         f"SELECT STATUS FROM {TAB_UPDATE_LOGS} "
                         "WHERE ITEM_ID = %s AND COMPONENT = %s "
@@ -125,6 +126,35 @@ def run_verify(ctx: StepContext) -> int | None:
                             f"VERIFY failed: item_id={item_id} missing or invalid {comp_name} "
                             f"update_log status (expected {allowed_log_statuses})"
                         )
+                elif len(items) > 1:
+                    item_ids = [int(r[0]) for r in items]
+                    id_placeholders = ", ".join(["%s"] * len(item_ids))
+                    cur.execute(
+                        f"SELECT ITEM_ID, HISTORY_ID, STATUS FROM {TAB_UPDATE_LOGS} "
+                        f"WHERE COMPONENT = %s AND ITEM_ID IN ({id_placeholders})",
+                        (comp_name, *item_ids),
+                    )
+                    max_hid_by_item: dict[int, int] = {}
+                    statuses_by_item_hid: dict[tuple[int, int], list[str]] = {}
+                    for raw_iid, raw_hid, raw_st in cur.fetchall():
+                        iid = int(raw_iid)
+                        hid = int(raw_hid)
+                        prev = max_hid_by_item.get(iid)
+                        if prev is None or hid > prev:
+                            max_hid_by_item[iid] = hid
+                        statuses_by_item_hid.setdefault((iid, hid), []).append(str(raw_st))
+                    for item_id in item_ids:
+                        top_hid = max_hid_by_item.get(item_id)
+                        statuses = (
+                            statuses_by_item_hid.get((item_id, top_hid), ())
+                            if top_hid is not None
+                            else ()
+                        )
+                        if not statuses or not all(st in allowed_log_statuses for st in statuses):
+                            raise RetryableError(
+                                f"VERIFY failed: item_id={item_id} missing or invalid {comp_name} "
+                                f"update_log status (expected {allowed_log_statuses})"
+                            )
 
             if total_verified_items < 1:
                 raise NonRetryableError(

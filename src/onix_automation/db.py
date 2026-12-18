@@ -6,7 +6,9 @@ import contextlib
 import itertools
 import logging
 import random
+import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, TypeVar
@@ -81,6 +83,8 @@ class DatabaseManager:
             pool_reset_session=True,
             **_conn_kwargs(cfg),
         )
+        self._tz_lock = threading.Lock()
+        self._tz_initialized: weakref.WeakSet[Any] = weakref.WeakSet()
 
     # Borrow a pooled connection, ensure it is healthy, and set UTC timezone.
     @contextmanager
@@ -100,17 +104,26 @@ class DatabaseManager:
                 time.sleep(min(delay, remaining))
                 delay = min(delay * 2.0, 0.25)
         try:
+            raw_cnx = getattr(conn, "_cnx", conn)
+            reconnected = False
             if not conn.is_connected():
                 conn.reconnect(attempts=1, delay=0)
-            cur = conn.cursor()
-            try:
-                cur.execute("SET SESSION time_zone = '+00:00'")
-            finally:
-                cur.close()
+                reconnected = True
+                raw_cnx = getattr(conn, "_cnx", conn)
+            with self._tz_lock:
+                needs_tz = reconnected or (raw_cnx not in self._tz_initialized)
+            if needs_tz:
+                cur = conn.cursor()
+                try:
+                    cur.execute("SET SESSION time_zone = '+00:00'")
+                finally:
+                    cur.close()
+                with self._tz_lock, contextlib.suppress(TypeError):
+                    self._tz_initialized.add(raw_cnx)
             yield conn
         finally:
             with contextlib.suppress(MySQLError):
-                if conn.is_connected():
+                if conn.is_connected() and getattr(conn, "in_transaction", True):
                     conn.rollback()
             with contextlib.suppress(MySQLError):
                 conn.close()

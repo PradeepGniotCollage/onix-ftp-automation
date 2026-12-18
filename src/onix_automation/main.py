@@ -262,15 +262,20 @@ def get_status_snapshot(
                 reg_completed = int(agg_row[0]) if agg_row else 0
                 reg_failed = int(agg_row[1]) if agg_row else 0
                 cur.execute(
-                    f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
-                    "WHERE RUN_ID = %s AND KIND = 'EVENT' "
-                    "AND NAME IN ('RETRY_SCHEDULED', 'MOVED_TO_HOLD', 'WORKER_LOST') "
-                    "AND FILE_ID NOT IN ("
-                    f"  SELECT DISTINCT FILE_ID FROM {TAB_FILE_HISTORY} "
-                    "  WHERE RUN_ID = %s AND KIND = 'EVENT' "
-                    "  AND NAME IN ('COMPLETED', 'DUPLICATE_SKIPPED', 'SUPERSEDED')"
-                    ")",
-                    (lr_id, lr_id),
+                    "SELECT COALESCE("
+                    "  SUM(CASE WHEN has_fail = 1 AND has_done = 0 THEN 1 ELSE 0 END), 0"
+                    ") "
+                    "FROM ("
+                    "  SELECT FILE_ID, "
+                    "    MAX(CASE WHEN NAME IN ('RETRY_SCHEDULED', 'MOVED_TO_HOLD', 'WORKER_LOST') "
+                    "        THEN 1 ELSE 0 END) AS has_fail, "
+                    "    MAX(CASE WHEN NAME IN ('COMPLETED', 'DUPLICATE_SKIPPED', 'SUPERSEDED') "
+                    "        THEN 1 ELSE 0 END) AS has_done "
+                    f"  FROM {TAB_FILE_HISTORY} "
+                    "  WHERE RUN_ID = %s AND KIND = 'EVENT' AND FILE_ID IS NOT NULL "
+                    "  GROUP BY FILE_ID"
+                    ") per_file",
+                    (lr_id,),
                 )
                 hist_failed = int(cur.fetchone()[0])
                 last_run = {

@@ -32,6 +32,12 @@ def set_log_context(
     _log_process_id.set(process_id)
 
 
+# Return current file_id without dict allocation (hot path in LogFilters).
+def get_log_file_id() -> int | None:
+    """Return current bound file_id context value without dict allocation."""
+    return _log_file_id.get()
+
+
 # Return current run_reference, file_id, and process_id context values.
 def get_log_context() -> dict[str, Any]:
     """Return current run_reference, file_id, and process_id context values."""

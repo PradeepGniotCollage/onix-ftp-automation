@@ -74,9 +74,6 @@ class StepContext:
 
 # Compute hex SHA-256 digest of a file in 1 MiB chunks.
 def sha256_file(path: Path) -> str:
-    """Compute hex SHA-256 digest of a file in 1 MiB chunks."""
-    h = hashlib.sha256()
+    """Compute hex SHA-256 digest of a file using streaming C-level digest."""
     with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()

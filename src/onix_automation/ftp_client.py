@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ftplib
+import functools
 import io
 import logging
 import posixpath
@@ -78,14 +79,24 @@ class RemoteFileInfo:
         )
 
 
+_get_zoneinfo = functools.lru_cache(maxsize=32)(ZoneInfo)
+
+
 # Parse an MLSD 'modify' fact (YYYYMMDDHHMMSS[.sss]) as UTC whole seconds.
 def parse_mlsd_modify(modify_str: str) -> datetime:
     """Parse an MLSD 'modify' fact (YYYYMMDDHHMMSS[.sss]) as UTC whole seconds."""
     base = modify_str.strip().split(".", 1)[0]
     if len(base) != 14 or not base.isdigit():
         raise ValueError(f"Invalid MLSD modify timestamp: {modify_str!r}")
-    dt = datetime.strptime(base, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
-    return dt.replace(microsecond=0)
+    return datetime(
+        int(base[0:4]),
+        int(base[4:6]),
+        int(base[6:8]),
+        int(base[8:10]),
+        int(base[10:12]),
+        int(base[12:14]),
+        tzinfo=UTC,
+    )
 
 
 # Parse an FTP MDTM response ('213 YYYYMMDDHHMMSS[.sss]') as UTC whole seconds.
@@ -113,7 +124,7 @@ def parse_list_line(
     reference_utc: datetime | None = None,
 ) -> tuple[str, int, datetime | None] | None:
     """Parse a single Unix or DOS LIST line into (name, size, utc_mtime) or None."""
-    tz = ZoneInfo(list_timezone)
+    tz = _get_zoneinfo(list_timezone)
     ref_utc = reference_utc or datetime.now(UTC)
 
     m_unix = _UNIX_LIST_RE.match(line.strip())
@@ -201,6 +212,7 @@ class FtpClient:
         self.email_cfg = email_cfg
         self.db = db
         self._ftp: ftplib.FTP | None = None
+        self._cwd_dir: str | None = None
         self.last_ignored_dirs: list[str] = []
         self.last_invalid_entries: list[str] = []
         self._detected_clock_offset_seconds: int | None = None
@@ -237,6 +249,7 @@ class FtpClient:
             ftp.set_pasv(self.cfg.passive)
             ftp.voidcmd("TYPE I")
             self._ftp = ftp
+            self._cwd_dir = None
         except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
             if ftp is not None:
                 with contextlib.suppress(Exception):
@@ -260,6 +273,7 @@ class FtpClient:
     # Close the connection cleanly.
     def close(self) -> None:
         """Close the FTP connection cleanly."""
+        self._cwd_dir = None
         if self._ftp is not None:
             try:
                 self._ftp.quit()
@@ -305,6 +319,7 @@ class FtpClient:
         probe_name = f".onix_clock_probe_{uuid.uuid4().hex[:8]}"
         probe_path = posixpath.join(self.cfg.remote_dir, probe_name)
         try:
+            self._cwd_dir = self.cfg.remote_dir
             ftp.cwd(self.cfg.remote_dir)
             ftp.storbinary(f"STOR {probe_name}", io.BytesIO(b"0"))
             resp = ftp.voidcmd(f"MDTM {probe_name}")
@@ -358,10 +373,13 @@ class FtpClient:
         ignored_dirs: list[str],
         invalid_entries: list[str],
     ) -> list[RemoteFileInfo]:
-        try:
-            ftp.cwd(target_dir)
-        except ftplib.all_errors as exc:
-            raise NetworkRetryableError(f"FTP CWD {target_dir!r} failed: {exc}") from exc
+        if getattr(self, "_cwd_dir", None) != target_dir:
+            try:
+                ftp.cwd(target_dir)
+                self._cwd_dir = target_dir
+            except ftplib.all_errors as exc:
+                self._cwd_dir = None
+                raise NetworkRetryableError(f"FTP CWD {target_dir!r} failed: {exc}") from exc
 
         mode = self.cfg.time_source
         try:
@@ -448,6 +466,7 @@ class FtpClient:
                     )
             with contextlib.suppress(Exception):
                 ftp.cwd(target_dir)
+                self._cwd_dir = target_dir
 
         self.last_ignored_dirs = list(dict.fromkeys(ignored_dirs))
         self.last_invalid_entries = list(invalid_entries)
@@ -626,11 +645,13 @@ class FtpClient:
         unparsed_lines: list[str] = []
         inv = invalid_entries if invalid_entries is not None else []
         ig_dirs = ignored_dirs if ignored_dirs is not None else []
+        ref_utc = datetime.now(UTC)
+        tz_name = self.cfg.list_timezone
         for line in lines:
             stripped = line.strip()
             if not stripped or stripped.lower().startswith("total "):
                 continue
-            parsed = parse_list_line(line, self.cfg.list_timezone)
+            parsed = parse_list_line(line, tz_name, ref_utc)
             if parsed is None:
                 m_unix_dir = _UNIX_LIST_RE.match(stripped)
                 if m_unix_dir and m_unix_dir.group("perms").startswith("d"):
@@ -718,6 +739,7 @@ class FtpClient:
                 if mode == "mlsd":
                     # Some servers support MLSD but not MLST; preserve mlsd mode behavior
                     try:
+                        self._cwd_dir = None
                         ftp.cwd(remote_dir)
                         for entry in self._list_via_mlsd(ftp, remote_dir):
                             if entry.name == target_name:

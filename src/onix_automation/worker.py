@@ -30,7 +30,12 @@ from onix_automation.errors import (
     NonRetryableError,
     RetryableError,
 )
-from onix_automation.events import get_log_context, record_event, set_log_context
+from onix_automation.events import (
+    get_log_context,
+    get_log_file_id,
+    record_event,
+    set_log_context,
+)
 from onix_automation.ftp_client import FtpClient
 from onix_automation.lock import (
     HeartbeatThread,
@@ -123,44 +128,32 @@ def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
             run_ref = f"SCAN-{run_id}" if (row and row[0] is not None) else f"RUN-{run_id}"
 
             cur.execute(
-                f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
-                "WHERE RUN_ID = %s AND KIND = 'EVENT' AND NAME = 'DISCOVERED'",
+                "SELECT "
+                "COALESCE(SUM(has_disc), 0), "
+                "COALESCE(SUM(has_queued), 0), "
+                "COALESCE(SUM(CASE WHEN has_comp = 1 AND has_excl = 0 THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN has_fail = 1 AND has_comp = 0 AND has_excl = 0 "
+                "THEN 1 ELSE 0 END), 0) "
+                "FROM ("
+                "  SELECT FILE_ID, "
+                "    MAX(CASE WHEN NAME = 'DISCOVERED' THEN 1 ELSE 0 END) AS has_disc, "
+                "    MAX(CASE WHEN NAME = 'QUEUED' THEN 1 ELSE 0 END) AS has_queued, "
+                "    MAX(CASE WHEN NAME = 'COMPLETED' THEN 1 ELSE 0 END) AS has_comp, "
+                "    MAX(CASE WHEN NAME IN ('RETRY_SCHEDULED', 'MOVED_TO_HOLD', 'WORKER_LOST') "
+                "        THEN 1 ELSE 0 END) AS has_fail, "
+                "    MAX(CASE WHEN NAME IN ('DUPLICATE_SKIPPED', 'SUPERSEDED') "
+                "        THEN 1 ELSE 0 END) AS has_excl "
+                f"  FROM {TAB_FILE_HISTORY} "
+                "  WHERE RUN_ID = %s AND KIND = 'EVENT' AND FILE_ID IS NOT NULL "
+                "  GROUP BY FILE_ID"
+                ") per_file",
                 (run_id,),
             )
-            files_discovered = int(cur.fetchone()[0])
-
-            cur.execute(
-                f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
-                "WHERE RUN_ID = %s AND KIND = 'EVENT' AND NAME = 'QUEUED'",
-                (run_id,),
-            )
-            files_queued = int(cur.fetchone()[0])
-
-            cur.execute(
-                f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
-                "WHERE RUN_ID = %s AND KIND = 'EVENT' "
-                "AND NAME = 'COMPLETED' "
-                "AND FILE_ID NOT IN ("
-                f"  SELECT DISTINCT FILE_ID FROM {TAB_FILE_HISTORY} "
-                "  WHERE RUN_ID = %s AND KIND = 'EVENT' "
-                "  AND NAME IN ('DUPLICATE_SKIPPED', 'SUPERSEDED')"
-                ")",
-                (run_id, run_id),
-            )
-            files_completed = int(cur.fetchone()[0])
-
-            cur.execute(
-                f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
-                "WHERE RUN_ID = %s AND KIND = 'EVENT' "
-                "AND NAME IN ('RETRY_SCHEDULED', 'MOVED_TO_HOLD', 'WORKER_LOST') "
-                "AND FILE_ID NOT IN ("
-                f"  SELECT DISTINCT FILE_ID FROM {TAB_FILE_HISTORY} "
-                "  WHERE RUN_ID = %s AND KIND = 'EVENT' "
-                "  AND NAME IN ('COMPLETED', 'DUPLICATE_SKIPPED', 'SUPERSEDED')"
-                ")",
-                (run_id, run_id),
-            )
-            files_failed = int(cur.fetchone()[0])
+            agg = cur.fetchone() or (0, 0, 0, 0)
+            files_discovered = int(agg[0])
+            files_queued = int(agg[1])
+            files_completed = int(agg[2])
+            files_failed = int(agg[3])
 
             if files_failed == 0:
                 run_status = "COMPLETED"
@@ -666,9 +659,11 @@ class Worker:
             logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
         )
 
+        target_file_id = acq.file_id
+
         class _FileIdFilter(logging.Filter):
             def filter(self, _record: logging.LogRecord) -> bool:
-                return get_log_context().get("file_id") == acq.file_id
+                return get_log_file_id() == target_file_id
 
         file_handler.addFilter(_FileIdFilter())
         root_logger = logging.getLogger("onix_automation")
@@ -1343,20 +1338,20 @@ class Worker:
                 cur = conn.cursor()
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
-                    for item_id, _item_name, _code, reason in invalid_items:
-                        cur.execute(
-                            f"UPDATE {TAB_FILE_ITEMS} SET KIND = 'OTHER', ERROR_MSG = %s "
-                            "WHERE ITEM_ID = %s",
-                            (reason[:4000], item_id),
-                        )
-                        record_event(
-                            cur,
-                            file_id=ctx.file_id,
-                            process_id=ctx.process_id,
-                            run_id=ctx.run_id,
-                            event_type="STEP_SKIPPED",
-                            event_message=reason[:4000],
-                        )
+                    cur.executemany(
+                        f"UPDATE {TAB_FILE_ITEMS} SET KIND = 'OTHER', ERROR_MSG = %s "
+                        "WHERE ITEM_ID = %s",
+                        [(reason[:4000], item_id) for item_id, _, _, reason in invalid_items],
+                    )
+                    cur.executemany(
+                        f"INSERT INTO {TAB_FILE_HISTORY} "
+                        "(FILE_ID, RUN_ID, KIND, NAME, STARTED_AT, MESSAGE) "
+                        "VALUES (%s, %s, 'EVENT', 'STEP_SKIPPED', UTC_TIMESTAMP(), %s)",
+                        [
+                            (ctx.file_id, ctx.run_id, reason[:4000])
+                            for _item_id, _iname, _code, reason in invalid_items
+                        ],
+                    )
                 finally:
                     cur.close()
 

@@ -18,7 +18,7 @@ from onix_automation.errors import RetryableError
 from onix_automation.events import record_event
 from onix_automation.ftp_client import FtpClient, RemoteFileInfo
 from onix_automation.ordering import extract_filename_sequence, file_ordering_key
-from onix_automation.tables import TAB_FTP_FILES, TAB_SCAN
+from onix_automation.tables import TAB_FILE_HISTORY, TAB_FTP_FILES, TAB_SCAN
 
 logger = logging.getLogger(__name__)
 
@@ -349,104 +349,200 @@ def scan_and_register(
     already_registered = 0
     registered_files: list[RegisteredFileSummary] = []
     failed_registrations: list[RegistrationFailure] = []
+    unseen_candidates = []
     for info, dedupe_key, mtime_sql, seq in candidates:
         if dedupe_key in known_keys:
             already_registered += 1
-            continue
+        else:
+            unseen_candidates.append((info, dedupe_key, mtime_sql, seq))
+
+    def _record_inserted_summary(
+        info: RemoteFileInfo,
+        mtime_sql: str | None,
+        seq: int | None,
+    ) -> None:
+        nonlocal newly_registered
+        newly_registered += 1
+        logger.info(
+            "Registered new file %s (sequence=%s, modified_at=%s)",
+            info.name,
+            seq,
+            mtime_sql,
+        )
+        registered_files.append(
+            RegisteredFileSummary(
+                name=info.name,
+                remote_path=info.remote_path,
+                size=info.size,
+                modified_at=info.modified_at,
+                filename_sequence=seq,
+                extension=Path(info.name).suffix.lower(),
+            )
+        )
+
+    def _register_single_fallback(
+        batch_items: list[tuple[RemoteFileInfo, str, str | None, int | None]],
+    ) -> None:
+        nonlocal already_registered
+        for info, dedupe_key, mtime_sql, seq in batch_items:
+            if time.monotonic() > scan_deadline:
+                raise RetryableError(
+                    f"FTP scan exceeded FTP_SCAN_MAX_SECONDS={ftp_scan_max_seconds}s"
+                )
+
+            def _register_one(
+                conn: object,
+                _info: RemoteFileInfo = info,
+                _dedupe: str = dedupe_key,
+                _mtime: str | None = mtime_sql,
+                _seq: int | None = seq,
+            ) -> bool:
+                if not _info.name or len(_info.name) > 255:
+                    raise ValueError(
+                        f"Filename exceeds maximum 255 characters or is empty: {_info.name!r}"
+                    )
+                cur = conn.cursor()  # type: ignore[attr-defined]
+                try:
+                    try:
+                        cur.execute(
+                            f"INSERT INTO {TAB_FTP_FILES} "
+                            "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, "
+                            "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, "
+                            "MAX_RETRIES, DEDUPE_KEY) "
+                            "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
+                            "'SCHEDULED', 'SCHEDULED', 0, %s, %s)",
+                            (
+                                run_id,
+                                _info.remote_path,
+                                _info.size,
+                                _seq,
+                                _mtime,
+                                orch_cfg.max_retries,
+                                _dedupe,
+                            ),
+                        )
+                    except MySQLError as exc:
+                        if getattr(exc, "errno", None) == 1062:
+                            return False
+                        raise
+                    if cur.rowcount != 1:
+                        return False
+
+                    file_id = int(cur.lastrowid)
+                    record_event(
+                        cur,
+                        file_id=file_id,
+                        run_id=run_id,
+                        event_type="DISCOVERED",
+                        event_message=f"Discovered {_info.remote_path} ({_info.size} bytes)",
+                    )
+                    record_event(
+                        cur,
+                        file_id=file_id,
+                        process_id=file_id,
+                        run_id=run_id,
+                        event_type="QUEUED",
+                        event_message="Queued for processing",
+                    )
+                    return True
+                finally:
+                    cur.close()
+
+            try:
+                inserted = db.run_with_retry(_register_one, operation_name="register_ftp_file")
+            except Exception as exc:
+                if not continue_on_registration_error:
+                    raise
+                logger.error("Failed to register %s: %s", info.remote_path, exc)
+                failed_registrations.append(
+                    RegistrationFailure(
+                        name=info.name, remote_path=info.remote_path, error=str(exc)
+                    )
+                )
+                continue
+
+            if inserted:
+                _record_inserted_summary(info, mtime_sql, seq)
+            else:
+                already_registered += 1
+
+    batch_size = 100
+    for idx in range(0, len(unseen_candidates), batch_size):
+        chunk = unseen_candidates[idx : idx + batch_size]
         if time.monotonic() > scan_deadline:
             raise RetryableError(f"FTP scan exceeded FTP_SCAN_MAX_SECONDS={ftp_scan_max_seconds}s")
 
-        # Register one.
-        def _register_one(
+        # Validate chunk names up front before attempting fast batch registration
+        if any((not c[0].name or len(c[0].name) > 255) for c in chunk):
+            _register_single_fallback(chunk)
+            continue
+
+        def _register_batch(
             conn: object,
-            _info: RemoteFileInfo = info,
-            _dedupe: str = dedupe_key,
-            _mtime: str | None = mtime_sql,
-            _seq: int | None = seq,
-        ) -> bool:
-            if not _info.name or len(_info.name) > 255:
-                raise ValueError(
-                    f"Filename exceeds maximum 255 characters or is empty: {_info.name!r}"
-                )
+            _chunk: list[tuple[RemoteFileInfo, str, str | None, int | None]] = chunk,
+        ) -> list[tuple[RemoteFileInfo, str | None, int | None]]:
             cur = conn.cursor()  # type: ignore[attr-defined]
             try:
-                try:
-                    cur.execute(
-                        f"INSERT INTO {TAB_FTP_FILES} "
-                        "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, "
-                        "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, "
-                        "MAX_RETRIES, DEDUPE_KEY) "
-                        "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
-                        "'SCHEDULED', 'SCHEDULED', 0, %s, %s)",
+                cur.executemany(
+                    f"INSERT INTO {TAB_FTP_FILES} "
+                    "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, "
+                    "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, "
+                    "MAX_RETRIES, DEDUPE_KEY) "
+                    "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
+                    "'SCHEDULED', 'SCHEDULED', 0, %s, %s)",
+                    [
                         (
                             run_id,
-                            _info.remote_path,
-                            _info.size,
-                            _seq,
-                            _mtime,
+                            c_info.remote_path,
+                            c_info.size,
+                            c_seq,
+                            c_mtime,
                             orch_cfg.max_retries,
-                            _dedupe,
-                        ),
+                            c_dedupe,
+                        )
+                        for c_info, c_dedupe, c_mtime, c_seq in _chunk
+                    ],
+                )
+                dedupe_list = [c[1] for c in _chunk]
+                placeholders = ", ".join(["%s"] * len(dedupe_list))
+                cur.execute(
+                    f"SELECT FILE_ID, DEDUPE_KEY FROM {TAB_FTP_FILES} "
+                    f"WHERE DEDUPE_KEY IN ({placeholders})",
+                    tuple(dedupe_list),
+                )
+                id_by_key = {str(r[1]): int(r[0]) for r in cur.fetchall()}
+                event_rows: list[tuple[int, int | None, str, str]] = []
+                for c_info, c_dedupe, _c_mtime, _c_seq in _chunk:
+                    fid = id_by_key[c_dedupe]
+                    event_rows.append(
+                        (
+                            fid,
+                            run_id,
+                            "DISCOVERED",
+                            f"Discovered {c_info.remote_path} ({c_info.size} bytes)",
+                        )
                     )
-                except MySQLError as exc:
-                    if getattr(exc, "errno", None) == 1062:
-                        return False
-                    raise
-                if cur.rowcount != 1:
-                    return False
-
-                file_id = int(cur.lastrowid)
-
-                record_event(
-                    cur,
-                    file_id=file_id,
-                    run_id=run_id,
-                    event_type="DISCOVERED",
-                    event_message=f"Discovered {_info.remote_path} ({_info.size} bytes)",
+                    event_rows.append((fid, run_id, "QUEUED", "Queued for processing"))
+                cur.executemany(
+                    f"INSERT INTO {TAB_FILE_HISTORY} "
+                    "(FILE_ID, RUN_ID, KIND, NAME, STARTED_AT, MESSAGE) "
+                    "VALUES (%s, %s, 'EVENT', %s, UTC_TIMESTAMP(), %s)",
+                    event_rows,
                 )
-                record_event(
-                    cur,
-                    file_id=file_id,
-                    process_id=file_id,
-                    run_id=run_id,
-                    event_type="QUEUED",
-                    event_message="Queued for processing",
-                )
-                return True
+                return [(c[0], c[2], c[3]) for c in _chunk]
             finally:
                 cur.close()
 
         try:
-            inserted = db.run_with_retry(_register_one, operation_name="register_ftp_file")
-        except Exception as exc:
-            if not continue_on_registration_error:
-                raise
-            logger.error("Failed to register %s: %s", info.remote_path, exc)
-            failed_registrations.append(
-                RegistrationFailure(name=info.name, remote_path=info.remote_path, error=str(exc))
+            inserted_items = db.run_with_retry(
+                _register_batch, operation_name="register_ftp_files_batch"
             )
-            continue
-
-        if inserted:
-            newly_registered += 1
-            logger.info(
-                "Registered new file %s (sequence=%s, modified_at=%s)",
-                info.name,
-                seq,
-                mtime_sql,
-            )
-            registered_files.append(
-                RegisteredFileSummary(
-                    name=info.name,
-                    remote_path=info.remote_path,
-                    size=info.size,
-                    modified_at=info.modified_at,
-                    filename_sequence=seq,
-                    extension=Path(info.name).suffix.lower(),
-                )
-            )
-        else:
-            already_registered += 1
+            for b_info, b_mtime, b_seq in inserted_items:
+                _record_inserted_summary(b_info, b_mtime, b_seq)
+        except Exception:
+            # Fall back to single-row registration so 1062 races or per-file DB errors
+            # retain exact duplicate counting and continue_on_registration_error behavior.
+            _register_single_fallback(chunk)
 
     _record_scan_telemetry(db, run_id, clock_skew_count)
     if clock_skew_count > 0:

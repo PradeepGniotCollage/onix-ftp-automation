@@ -479,6 +479,8 @@ def _verify_post_upgrade(
         expected_idxs = {
             new_idx for t_idxs in mapping["indexes"].values() for new_idx in t_idxs.values()
         }
+        if not expect_v004_only:
+            expected_idxs |= {"idx_tab_ftp_files_status_completed", "idx_tab_scan_notif"}
         cur.execute(
             "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
             "WHERE TABLE_SCHEMA = %s AND INDEX_NAME <> 'PRIMARY' "

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import hashlib
 import logging
 import shutil
 import uuid
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from onix_automation.errors import NonRetryableError, RetryableError
-from onix_automation.steps import StepContext, sha256_file
+from onix_automation.steps import StepContext
 from onix_automation.steps.zip_validate import validate_zip_archive
 from onix_automation.tables import TAB_FILE_ITEMS
 
@@ -139,12 +140,16 @@ def _copy_bounded(
     entry_name: str,
     max_file_bytes: int,
     max_remaining_total: int,
+    hasher: Any = None,
 ) -> int:
     """Copy stream in 64 KiB chunks, enforcing actual decompressed byte limits."""
     written = 0
     chunk_size = 65536
+    src_read = src.read
+    dst_write = dst.write
+    hash_update = hasher.update if hasher is not None else None
     while True:
-        chunk = src.read(chunk_size)
+        chunk = src_read(chunk_size)
         if not chunk:
             break
         written += len(chunk)
@@ -154,7 +159,9 @@ def _copy_bounded(
             )
         if written > max_remaining_total:
             raise NonRetryableError("Actual total decompressed bytes exceed MAX_UNCOMPRESSED_BYTES")
-        dst.write(chunk)
+        dst_write(chunk)
+        if hash_update is not None:
+            hash_update(chunk)
     return written
 
 
@@ -185,6 +192,9 @@ def run_extract(ctx: StepContext) -> int | None:
     total_written = 0
     max_file_bytes = ctx.app_cfg.zip_val.max_file_bytes
     max_total_bytes = ctx.app_cfg.zip_val.max_uncompressed_bytes
+    created_dirs: set[Path] = {staging_resolved}
+    dd_patterns = ctx.app_cfg.components.dd_file_patterns
+    upd_patterns = ctx.app_cfg.components.upd_file_patterns
     try:
         with zipfile.ZipFile(ctx.local_zip_path, "r") as zf:
             for entry in entries:
@@ -193,21 +203,26 @@ def run_extract(ctx: StepContext) -> int | None:
                     raise NonRetryableError(
                         f"Resolved path escapes staging directory: {entry.raw_name!r}"
                     )
-                dest.parent.mkdir(parents=True, exist_ok=True)
+                parent = dest.parent
+                if parent not in created_dirs:
+                    parent.mkdir(parents=True, exist_ok=True)
+                    created_dirs.add(parent)
                 with zf.open(entry.raw_name, "r") as src, dest.open("wb") as dst:
+                    entry_hasher = hashlib.sha256()
                     item_size = _copy_bounded(
                         src,
                         dst,
                         entry_name=entry.raw_name,
                         max_file_bytes=max_file_bytes,
                         max_remaining_total=max_total_bytes - total_written,
+                        hasher=entry_hasher,
                     )
+                item_checksum = entry_hasher.hexdigest()
                 total_written += item_size
-                item_checksum = sha256_file(dest)
                 item_type = classify_item(
                     entry.safe_rel_path,
-                    dd_patterns=ctx.app_cfg.components.dd_file_patterns,
-                    upd_patterns=ctx.app_cfg.components.upd_file_patterns,
+                    dd_patterns=dd_patterns,
+                    upd_patterns=upd_patterns,
                 )
                 item_name = dest.name
                 extracted_records.append(
@@ -230,20 +245,13 @@ def run_extract(ctx: StepContext) -> int | None:
 
         target_dir = extracted_root / str(ctx.file_id)
 
-        # Upsert items.
+        # Upsert items in batches (eliminating per-item N+1 SQL round-trips).
         def _upsert_items(conn: Any) -> None:
             cur = conn.cursor()
             try:
                 ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
-                for (
-                    item_name,
-                    item_type,
-                    rel_path,
-                    path_hash,
-                    item_size,
-                    item_checksum,
-                ) in extracted_records:
-                    cur.execute(
+                if extracted_records:
+                    cur.executemany(
                         f"INSERT INTO {TAB_FILE_ITEMS} "
                         "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, CHECKSUM, "
                         "STATUS, CREATED_AT) "
@@ -258,48 +266,76 @@ def run_extract(ctx: StepContext) -> int | None:
                         "ERROR_MSG = IF(CHECKSUM <> VALUES(CHECKSUM) OR CHECKSUM IS NULL "
                         "OR STATUS <> 'COMPLETED', NULL, ERROR_MSG), "
                         "CHECKSUM = VALUES(CHECKSUM)",
-                        (
-                            ctx.file_id,
-                            item_type,
-                            item_name,
-                            rel_path,
-                            path_hash,
-                            item_size,
-                            item_checksum,
-                        ),
-                    )
-                    if item_type == "XML":
-                        final_item_path = str(target_dir / rel_path)
-                        cur.execute(
-                            f"SELECT ITEM_ID FROM {TAB_FILE_ITEMS} "
-                            "WHERE FILE_ID = %s "
-                            "AND KIND = 'EXTRACTED_XML' AND PATH = %s "
-                            "LIMIT 1",
-                            (ctx.file_id, final_item_path),
-                        )
-                        existing_art = cur.fetchone()
-                        if existing_art is not None:
-                            cur.execute(
-                                f"UPDATE {TAB_FILE_ITEMS} "
-                                "SET SIZE = %s, CHECKSUM = %s "
-                                "WHERE ITEM_ID = %s",
-                                (item_size, item_checksum, existing_art[0]),
+                        [
+                            (
+                                ctx.file_id,
+                                item_type,
+                                item_name,
+                                rel_path,
+                                path_hash,
+                                item_size,
+                                item_checksum,
                             )
+                            for (
+                                item_name,
+                                item_type,
+                                rel_path,
+                                path_hash,
+                                item_size,
+                                item_checksum,
+                            ) in extracted_records
+                        ],
+                    )
+
+                xml_records = [rec for rec in extracted_records if rec[1] == "XML"]
+                if xml_records:
+                    cur.execute(
+                        f"SELECT ITEM_ID, PATH FROM {TAB_FILE_ITEMS} "
+                        "WHERE FILE_ID = %s AND KIND = 'EXTRACTED_XML'",
+                        (ctx.file_id,),
+                    )
+                    existing_by_path: dict[str, int] = {
+                        str(r[1]): int(r[0]) for r in cur.fetchall()
+                    }
+                    to_update: list[tuple[int, str, int]] = []
+                    to_insert: list[tuple[int, str, str, int, str]] = []
+                    for (
+                        item_name,
+                        _item_type,
+                        rel_path,
+                        _path_hash,
+                        item_size,
+                        item_checksum,
+                    ) in xml_records:
+                        final_item_path = str(target_dir / rel_path)
+                        existing_id = existing_by_path.get(final_item_path)
+                        if existing_id is not None:
+                            to_update.append((item_size, item_checksum, existing_id))
                         else:
-                            cur.execute(
-                                f"INSERT INTO {TAB_FILE_ITEMS} "
-                                "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, "
-                                "CHECKSUM, STATUS, CREATED_AT) "
-                                "VALUES (%s, 'EXTRACTED_XML', %s, %s, NULL, %s, "
-                                "%s, NULL, UTC_TIMESTAMP())",
+                            to_insert.append(
                                 (
                                     ctx.file_id,
                                     item_name,
                                     final_item_path,
                                     item_size,
                                     item_checksum,
-                                ),
+                                )
                             )
+                    if to_update:
+                        cur.executemany(
+                            f"UPDATE {TAB_FILE_ITEMS} SET SIZE = %s, CHECKSUM = %s "
+                            "WHERE ITEM_ID = %s",
+                            to_update,
+                        )
+                    if to_insert:
+                        cur.executemany(
+                            f"INSERT INTO {TAB_FILE_ITEMS} "
+                            "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, "
+                            "CHECKSUM, STATUS, CREATED_AT) "
+                            "VALUES (%s, 'EXTRACTED_XML', %s, %s, NULL, %s, "
+                            "%s, NULL, UTC_TIMESTAMP())",
+                            to_insert,
+                        )
             finally:
                 cur.close()
 

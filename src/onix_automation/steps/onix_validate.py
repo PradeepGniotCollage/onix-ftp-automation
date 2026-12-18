@@ -6,14 +6,15 @@ import codecs
 import csv
 import html.entities
 import logging
+import os
 import re
+import xml.parsers.expat as expat
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from defusedxml import ElementTree as ET
-from defusedxml.common import DefusedXmlException
+from defusedxml.common import DefusedXmlException, EntitiesForbidden, ExternalReferenceForbidden
 
 from onix_automation.errors import NonRetryableError
 
@@ -56,19 +57,24 @@ def _detect_bom_encoding(prefix: bytes) -> tuple[str, int]:
     return "utf-8", 0
 
 
+# Precompute named entity byte replacements once at module load (avoid per-match decode/encode)
+_NAMED_ENTITY_BYTES: dict[bytes, bytes] = {
+    name.encode("ascii"): f"&#{cp};".encode("ascii")
+    for name, cp in html.entities.name2codepoint.items()
+}
+for _builtin in _XML_BUILTIN_ENTITIES:
+    _NAMED_ENTITY_BYTES.pop(_builtin, None)
+
+
+def _replace_entity_match(match: re.Match[bytes]) -> bytes:
+    return _NAMED_ENTITY_BYTES.get(match.group(1), match.group(0))
+
+
 def _replace_known_named_entities(data: bytes) -> bytes:
     """Translate HTML/ONIX 2.1 named entities (e.g. &eacute;) to numeric refs (&#233;)."""
-
-    def _sub(match: re.Match[bytes]) -> bytes:
-        name = match.group(1)
-        if name in _XML_BUILTIN_ENTITIES:
-            return match.group(0)
-        cp = html.entities.name2codepoint.get(name.decode("ascii", errors="ignore"))
-        if cp is not None:
-            return f"&#{cp};".encode("ascii")
-        return match.group(0)
-
-    return _NAMED_ENTITY_RE.sub(_sub, data)
+    if b"&" not in data:
+        return data
+    return _NAMED_ENTITY_RE.sub(_replace_entity_match, data)
 
 
 @dataclass(frozen=True)
@@ -169,50 +175,50 @@ def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:
 
     with file_path.open("rb") as fh:
         prefix = fh.read(65536)
-    file_size = file_path.stat().st_size
 
-    enc, bom_len = _detect_bom_encoding(prefix)
-    try:
-        decoded_prefix = prefix[bom_len:].decode(enc, errors="ignore").lstrip()
-    except LookupError:
-        decoded_prefix = ""
-    if not decoded_prefix:
-        return ContentDetectionResult(
-            is_valid_onix_xml=False,
-            status_code=SKIPPED_NON_XML_FORMAT,
-            reason=f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} is empty",
-            is_empty=True,
-        )
-    if not decoded_prefix.startswith("<"):
-        is_empty, is_binary, is_delimited = _inspect_non_xml_text(prefix, total_size=file_size)
-        return ContentDetectionResult(
-            is_valid_onix_xml=False,
-            status_code=SKIPPED_NON_XML_FORMAT,
-            reason=(
-                f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} does not contain XML "
-                "(e.g. TSV/CSV/plain text)"
-            ),
-            is_delimited_text=is_delimited,
-            is_empty=is_empty,
-            is_binary=is_binary,
-        )
+        enc, bom_len = _detect_bom_encoding(prefix)
+        try:
+            decoded_prefix = prefix[bom_len:].decode(enc, errors="ignore").lstrip()
+        except LookupError:
+            decoded_prefix = ""
+        if not decoded_prefix:
+            return ContentDetectionResult(
+                is_valid_onix_xml=False,
+                status_code=SKIPPED_NON_XML_FORMAT,
+                reason=f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} is empty",
+                is_empty=True,
+            )
+        if not decoded_prefix.startswith("<"):
+            file_size = os.fstat(fh.fileno()).st_size
+            is_empty, is_binary, is_delimited = _inspect_non_xml_text(prefix, total_size=file_size)
+            return ContentDetectionResult(
+                is_valid_onix_xml=False,
+                status_code=SKIPPED_NON_XML_FORMAT,
+                reason=(
+                    f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} does not contain XML "
+                    "(e.g. TSV/CSV/plain text)"
+                ),
+                is_delimited_text=is_delimited,
+                is_empty=is_empty,
+                is_binary=is_binary,
+            )
 
-    try:
-        with file_path.open("rb") as fh:
+        fh.seek(0)
+        try:
             parsed = _parse_onix_xml_stream(fh, entry_name=file_path.name)
-    except NonRetryableError as exc:
-        msg = str(exc)
-        if "DOCTYPE/ENTITY" in msg:
+        except NonRetryableError as exc:
+            msg = str(exc)
+            if "DOCTYPE/ENTITY" in msg:
+                return ContentDetectionResult(
+                    is_valid_onix_xml=False,
+                    status_code=SKIPPED_MALFORMED_XML,
+                    reason=f"{SKIPPED_MALFORMED_XML}: {msg}",
+                )
             return ContentDetectionResult(
                 is_valid_onix_xml=False,
                 status_code=SKIPPED_MALFORMED_XML,
-                reason=f"{SKIPPED_MALFORMED_XML}: {msg}",
+                reason=f"{SKIPPED_MALFORMED_XML}: Malformed XML in {file_path.name!r}: {msg}",
             )
-        return ContentDetectionResult(
-            is_valid_onix_xml=False,
-            status_code=SKIPPED_MALFORMED_XML,
-            reason=f"{SKIPPED_MALFORMED_XML}: Malformed XML in {file_path.name!r}: {msg}",
-        )
 
     if not parsed.root_found or parsed.local_root not in _ONIX_ROOT_TAGS:
         return ContentDetectionResult(
@@ -265,15 +271,15 @@ class OnixValidationReport:
     files: tuple[OnixFileInfo, ...]
 
 
-def _split_tag(tag: str) -> tuple[str | None, str]:
-    if tag.startswith("{") and "}" in tag:
-        ns, local = tag[1:].split("}", 1)
-        return ns, local
+def _split_expat_tag(tag: str) -> tuple[str | None, str]:
+    ns, sep, local = tag.rpartition("}")
+    if sep:
+        return (ns or None), local
     return None, tag
 
 
-def _detect_onix_version(root: ET.Element, namespace: str | None) -> str:
-    release = (root.attrib.get("release") or "").strip()
+def _detect_onix_version_attrs(attrs: dict[str, str], namespace: str | None) -> str:
+    release = (attrs.get("release") or "").strip()
     if release:
         return release
     if namespace:
@@ -359,25 +365,61 @@ class _BoundedXmlStream:
                 self._stripped = True
 
             window = self._overlap + chunk
-            if _DISALLOWED_XML_DECL_RE.search(window):
+            if b"<!" in window and _DISALLOWED_XML_DECL_RE.search(window):
                 self.disallowed_decl = True
                 raise NonRetryableError("disallowed DOCTYPE/ENTITY declaration")
             self._overlap = window[-64:]
 
-            combined = self._entity_tail + chunk
-            # Hold back any incomplete '&name' at the end of the chunk
-            amp_idx = combined.rfind(b"&")
-            if amp_idx != -1 and b";" not in combined[amp_idx:] and len(combined) - amp_idx <= 16:
-                self._entity_tail = combined[amp_idx:]
-                combined = combined[:amp_idx]
-            else:
+            if self._entity_tail:
+                combined = self._entity_tail + chunk
                 self._entity_tail = b""
+            else:
+                combined = chunk
 
-            combined = _replace_known_named_entities(combined)
-            if combined.strip():
+            # Hold back any incomplete '&name' at the end of the chunk
+            if b"&" in combined:
+                amp_idx = combined.rfind(b"&")
+                if amp_idx != -1 and b";" not in combined[amp_idx:] and len(combined) - amp_idx <= 16:
+                    self._entity_tail = combined[amp_idx:]
+                    combined = combined[:amp_idx]
+                if b"&" in combined:
+                    combined = _replace_known_named_entities(combined)
+
+            if not self.saw_non_ws and combined.strip():
                 self.saw_non_ws = True
             if combined:
                 return combined
+
+
+def _defused_entity_decl(
+    name: str,
+    _is_parameter_entity: int,
+    value: str | None,
+    base: str | None,
+    sysid: str | None,
+    pubid: str | None,
+    notation_name: str | None,
+) -> None:
+    raise EntitiesForbidden(name, value, base, sysid, pubid, notation_name)
+
+
+def _defused_unparsed_entity_decl(
+    name: str,
+    base: str | None,
+    sysid: str | None,
+    pubid: str | None,
+    notation_name: str | None,
+) -> None:
+    raise EntitiesForbidden(name, None, base, sysid, pubid, notation_name)
+
+
+def _defused_external_entity_ref(
+    context: str,
+    base: str | None,
+    sysid: str | None,
+    pubid: str | None,
+) -> int:
+    raise ExternalReferenceForbidden(context, base, sysid, pubid)
 
 
 def _parse_onix_xml_stream(
@@ -396,30 +438,58 @@ def _parse_onix_xml_stream(
     product_count = 0
     has_header = False
 
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.EntityDeclHandler = _defused_entity_decl
+    parser.UnparsedEntityDeclHandler = _defused_unparsed_entity_decl
+    parser.ExternalEntityRefHandler = _defused_external_entity_ref
+
+    def _on_doctype(
+        _name: str,
+        _sysid: str | None,
+        _pubid: str | None,
+        has_internal_subset: int,
+    ) -> None:
+        if has_internal_subset:
+            bounded.disallowed_decl = True
+            raise NonRetryableError("disallowed DOCTYPE/ENTITY declaration")
+
+    parser.StartDoctypeDeclHandler = _on_doctype
+
+    def _on_start(tag: str, attrs: dict[str, str]) -> None:
+        nonlocal depth, root_found, ns, local_root, version, product_count, has_header
+        depth += 1
+        if depth == 1 and not root_found:
+            root_found = True
+            ns, local_root = _split_expat_tag(tag)
+            version = _detect_onix_version_attrs(attrs, ns)
+        elif depth == 2:
+            child_local = tag.rsplit("}", 1)[1] if "}" in tag else tag
+            if child_local in ("Product", "product"):
+                product_count += 1
+            elif child_local in ("Header", "header"):
+                has_header = True
+
+    def _on_end(_tag: str) -> None:
+        nonlocal depth
+        depth -= 1
+
+    parser.StartElementHandler = _on_start
+    parser.EndElementHandler = _on_end
+
     try:
-        for event, elem in ET.iterparse(bounded, events=("start", "end")):
-            if event == "start":
-                depth += 1
-                if depth == 1 and not root_found:
-                    root_found = True
-                    ns, local_root = _split_tag(elem.tag)
-                    version = _detect_onix_version(elem, ns)
-                elif depth == 2:
-                    _, child_local = _split_tag(elem.tag)
-                    if child_local in {"Product", "product"}:
-                        product_count += 1
-                    elif child_local in {"Header", "header"}:
-                        has_header = True
-            else:
-                depth -= 1
-                elem.clear()
+        while True:
+            chunk = bounded.read(65536)
+            if not chunk:
+                break
+            parser.Parse(chunk, False)
+        parser.Parse(b"", True)
     except NonRetryableError as exc:
         if bounded.disallowed_decl:
             raise NonRetryableError(
                 f"ONIX file {entry_name!r} contains disallowed DOCTYPE/ENTITY declaration"
             ) from exc
         raise
-    except (DefusedXmlException, ET.ParseError, UnicodeDecodeError) as exc:
+    except (DefusedXmlException, expat.ExpatError, UnicodeDecodeError) as exc:
         if not bounded.saw_non_ws:
             raise NonRetryableError(f"ONIX file {entry_name!r} is empty") from exc
         raise NonRetryableError(f"Malformed XML in ONIX file {entry_name!r}: {exc}") from exc

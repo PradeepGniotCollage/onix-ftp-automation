@@ -128,11 +128,19 @@ ALTER TABLE `tab_app_locks`
     ADD PRIMARY KEY (`LOCK_NAME`);
 
 -- 5. Rename retained indexes consistently
-ALTER TABLE `tab_ftp_files` RENAME INDEX `fk_ftp_files_run` TO `fk_tab_ftp_files_run`, RENAME INDEX `idx_ftp_files_file_status` TO `idx_tab_ftp_files_file_status`, RENAME INDEX `idx_ftp_files_ordering` TO `idx_tab_ftp_files_ordering`, RENAME INDEX `idx_ftp_files_status_retry` TO `idx_tab_ftp_files_status_retry`, RENAME INDEX `uq_ftp_files_dedupe` TO `uq_tab_ftp_files_dedupe`;
+ALTER TABLE `tab_ftp_files`
+    RENAME INDEX `fk_ftp_files_run` TO `fk_tab_ftp_files_run`,
+    RENAME INDEX `idx_ftp_files_file_status` TO `idx_tab_ftp_files_file_status`,
+    RENAME INDEX `idx_ftp_files_ordering` TO `idx_tab_ftp_files_ordering`,
+    RENAME INDEX `idx_ftp_files_status_retry` TO `idx_tab_ftp_files_status_retry`,
+    RENAME INDEX `uq_ftp_files_dedupe` TO `uq_tab_ftp_files_dedupe`,
+    ADD KEY `idx_tab_ftp_files_status_completed` (`STATUS`, `COMPLETED_AT`, `FILE_ID`);
 ALTER TABLE `tab_file_items` RENAME INDEX `idx_file_items_file_kind` TO `idx_tab_file_items_file_kind`, RENAME INDEX `uq_file_items_path_hash` TO `uq_tab_file_items_path_hash`;
 ALTER TABLE `tab_file_history` RENAME INDEX `idx_file_history_file_time` TO `idx_tab_file_history_file_time`, RENAME INDEX `idx_file_history_run_kind` TO `idx_tab_file_history_run_kind`, RENAME INDEX `uq_file_history_step_attempt` TO `uq_tab_file_history_step_attempt`;
 ALTER TABLE `tab_update_logs` RENAME INDEX `idx_update_logs_attempt` TO `idx_tab_update_logs_attempt`, RENAME INDEX `idx_update_logs_item` TO `idx_tab_update_logs_item`;
-ALTER TABLE `tab_scan` RENAME INDEX `idx_scan_runs_slot` TO `idx_tab_scan_slot`;
+ALTER TABLE `tab_scan`
+    RENAME INDEX `idx_scan_runs_slot` TO `idx_tab_scan_slot`,
+    ADD KEY `idx_tab_scan_notif` (`NOTIF_TYPE`, `NOTIF_HASH`, `STARTED_AT`);
 ALTER TABLE `tab_app_locks` RENAME INDEX `fk_app_locks_file` TO `fk_tab_app_locks_file`;
 
 -- 6. Re-add foreign keys with updated identifier names

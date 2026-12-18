@@ -19,6 +19,8 @@ _TYPE_SUFFIX_RE = re.compile(r"(?i)\.(?:add|upd|del|xml|dd|txt|csv|tsv)$")
 
 # Matches common trailing date formats like YYYY-MM-DD, YYYY_MM_DD, DD-MM-YYYY, DD_MM_YYYY.
 _TRAILING_DATE_RE = re.compile(r"(?:^|[_-])(?:\d{4}[-_]\d{2}[-_]\d{2}|\d{2}[-_]\d{2}[-_]\d{4})$")
+_DATE_SEP_RE = re.compile(r"(?:^|[_-])(\d{4})[-_](\d{2})[-_](\d{2})(?:[_.-]|$)")
+_DATE_COMPACT_RE = re.compile(r"(?:^|[_-])(\d{8})(?:[_.-]|$)")
 
 
 def _looks_like_yyyymmdd(digits: str) -> bool:
@@ -41,12 +43,12 @@ def extract_filename_date(filename: str) -> int | None:
     base = posixpath.basename(filename.strip())
     if not base:
         return None
-    m_sep = re.search(r"(?:^|[_-])(\d{4})[-_](\d{2})[-_](\d{2})(?:[_.-]|$)", base)
+    m_sep = _DATE_SEP_RE.search(base)
     if m_sep:
         cand = f"{m_sep.group(1)}{m_sep.group(2)}{m_sep.group(3)}"
         if _looks_like_yyyymmdd(cand):
             return int(cand)
-    for m_compact in re.finditer(r"(?:^|[_-])(\d{8})(?:[_.-]|$)", base):
+    for m_compact in _DATE_COMPACT_RE.finditer(base):
         cand = m_compact.group(1)
         if _looks_like_yyyymmdd(cand):
             return int(cand)

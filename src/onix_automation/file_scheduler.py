@@ -116,7 +116,7 @@ def build_pick_query(ordering_mode: str, key_mode: str = "date_seq") -> str:
                     ELSE 0
                 END AS is_eligible
             FROM {TAB_FTP_FILES} ff
-            WHERE ff.STATUS NOT IN ('COMPLETED', 'SKIPPED')
+            WHERE ff.STATUS IN ('SCHEDULED', 'RUNNING', 'FAILED', 'HOLD')
               AND NOT (
                   ff.STATUS = 'HOLD'
                   AND COALESCE(ff.ERROR_MSG, '') LIKE '[STRICT_BLOCK_TIMEOUT]%'

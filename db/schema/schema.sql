@@ -18,6 +18,7 @@ CREATE TABLE tab_scan (
     ERROR_MSG TEXT NULL,
     PRIMARY KEY (RUN_ID),
     KEY idx_tab_scan_slot (SLOT_DATE, SLOT_TIME),
+    KEY idx_tab_scan_notif (NOTIF_TYPE, NOTIF_HASH, STARTED_AT),
     CONSTRAINT chk_tab_scan_status
         CHECK (STATUS IN ('RUNNING', 'COMPLETED', 'FAILED', 'PARTIAL')),
     CONSTRAINT chk_tab_scan_notif_status
@@ -49,6 +50,7 @@ CREATE TABLE tab_ftp_files (
     UNIQUE KEY uq_tab_ftp_files_dedupe (DEDUPE_KEY),
     KEY idx_tab_ftp_files_file_status (FILE_STATUS),
     KEY idx_tab_ftp_files_status_retry (STATUS, RETRY_AT),
+    KEY idx_tab_ftp_files_status_completed (STATUS, COMPLETED_AT, FILE_ID),
     KEY idx_tab_ftp_files_ordering (FILE_SEQ, REMOTE_MTIME, FOUND_AT, FILE_ID),
     KEY fk_tab_ftp_files_run (RUN_ID),
     CONSTRAINT fk_tab_ftp_files_run
