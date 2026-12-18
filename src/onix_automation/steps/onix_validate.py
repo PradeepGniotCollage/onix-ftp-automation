@@ -379,7 +379,11 @@ class _BoundedXmlStream:
             # Hold back any incomplete '&name' at the end of the chunk
             if b"&" in combined:
                 amp_idx = combined.rfind(b"&")
-                if amp_idx != -1 and b";" not in combined[amp_idx:] and len(combined) - amp_idx <= 16:
+                if (
+                    amp_idx != -1
+                    and b";" not in combined[amp_idx:]
+                    and len(combined) - amp_idx <= 16
+                ):
                     self._entity_tail = combined[amp_idx:]
                     combined = combined[:amp_idx]
                 if b"&" in combined:
