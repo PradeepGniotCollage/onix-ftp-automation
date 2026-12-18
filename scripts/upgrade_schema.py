@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -17,6 +18,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = PROJECT_ROOT / "src"
@@ -186,16 +189,30 @@ def _fetch_table_names(cur: Any, db_name: str) -> set[str]:
     return {str(r[0]) for r in cur.fetchall()}
 
 
-def _verify_upgrade_preconditions(cur: Any, db_cfg: DbConfig, backup_dir: Path) -> None:
+def _verify_upgrade_preconditions(
+    cur: Any,
+    db_cfg: DbConfig,
+    backup_dir: Path,
+    *,
+    legacy_no_migrations_table: bool = False,
+) -> bool:
     tables = _fetch_table_names(cur, db_cfg.database)
-    expected = set(LEGACY_TABLES) | {"schema_migrations"}
+    has_migrations_table = "schema_migrations" in tables
+    expected = set(LEGACY_TABLES) | ({"schema_migrations"} if has_migrations_table else set())
 
     missing_legacy = sorted(set(LEGACY_TABLES) - tables)
     if missing_legacy:
         raise UpgradePreconditionError(f"Missing legacy ONIX table(s): {missing_legacy}")
-    if "schema_migrations" not in tables:
-        raise UpgradePreconditionError(
-            "Missing schema_migrations table required to verify V001..V003"
+    if not has_migrations_table:
+        if not legacy_no_migrations_table:
+            raise UpgradePreconditionError(
+                "Missing schema_migrations table required to verify V001..V003 "
+                "(pass --legacy-no-migrations-table after verifying legacy baseline structure)"
+            )
+        logger.warning(
+            "WARNING: schema_migrations missing on %s; proceeding under "
+            "--legacy-no-migrations-table using structural baseline verification.",
+            db_cfg.database,
         )
 
     unexpected_new = sorted(set(NEW_TABLES) & tables)
@@ -234,31 +251,33 @@ def _verify_upgrade_preconditions(cur: Any, db_cfg: DbConfig, backup_dir: Path) 
             f"{running_files} ftp_files row(s) have status='RUNNING'; aborting"
         )
 
-    # Confirm schema matches V001 + V002 + V003
-    cur.execute(
-        "SELECT version, filename, checksum, status " "FROM schema_migrations ORDER BY version ASC"
-    )
-    mig_rows = cur.fetchall()
-    expected_migs = [
-        (1, "V001__core_schema.sql"),
-        (2, "V002__audit_fixes.sql"),
-        (3, "V003__audit_phase2_fixes.sql"),
-    ]
-    if [(int(r[0]), str(r[1])) for r in mig_rows] != expected_migs:
-        raise UpgradePreconditionError(
-            f"schema_migrations versions {[(r[0], r[1], r[3]) for r in mig_rows]} "
-            "do not match V001..V003"
+    # Confirm schema matches V001 + V002 + V003 when schema_migrations is present
+    if has_migrations_table:
+        cur.execute(
+            "SELECT version, filename, checksum, status "
+            "FROM schema_migrations ORDER BY version ASC"
         )
-    for ver, fname, csum, status in mig_rows:
-        if status != "APPLIED":
+        mig_rows = cur.fetchall()
+        expected_migs = [
+            (1, "V001__core_schema.sql"),
+            (2, "V002__audit_fixes.sql"),
+            (3, "V003__audit_phase2_fixes.sql"),
+        ]
+        if [(int(r[0]), str(r[1])) for r in mig_rows] != expected_migs:
             raise UpgradePreconditionError(
-                f"Migration V{ver:03d} ({fname}) has non-APPLIED status={status!r}"
+                f"schema_migrations versions {[(r[0], r[1], r[3]) for r in mig_rows]} "
+                "do not match V001..V003"
             )
-        expected_hash = _lf_sha256((MIGRATIONS_DIR / fname).read_text(encoding="utf-8"))
-        if csum != expected_hash:
-            raise UpgradePreconditionError(
-                f"Checksum mismatch on {fname}: DB={csum}, file={expected_hash}"
-            )
+        for ver, fname, csum, status in mig_rows:
+            if status != "APPLIED":
+                raise UpgradePreconditionError(
+                    f"Migration V{ver:03d} ({fname}) has non-APPLIED status={status!r}"
+                )
+            expected_hash = _lf_sha256((MIGRATIONS_DIR / fname).read_text(encoding="utf-8"))
+            if csum != expected_hash:
+                raise UpgradePreconditionError(
+                    f"Checksum mismatch on {fname}: DB={csum}, file={expected_hash}"
+                )
 
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     expected_cols = [
@@ -296,6 +315,7 @@ def _verify_upgrade_preconditions(cur: Any, db_cfg: DbConfig, backup_dir: Path) 
         raise UpgradePreconditionError(
             f"Backup location {backup_dir} is not writable: {exc}"
         ) from exc
+    return has_migrations_table
 
 
 def _capture_row_counts(cur: Any, tables: tuple[str, ...]) -> dict[str, int]:
@@ -463,6 +483,7 @@ def run_upgrade(
     *,
     backup_dir: Path,
     confirm_maintenance: bool,
+    legacy_no_migrations_table: bool = False,
     upgrade_sql_path: Path = UPGRADE_SQL_PATH,
 ) -> UpgradeResult:
     if not confirm_maintenance:
@@ -475,7 +496,12 @@ def run_upgrade(
     try:
         cur = conn.cursor()
         try:
-            _verify_upgrade_preconditions(cur, db_cfg, backup_dir)
+            _verify_upgrade_preconditions(
+                cur,
+                db_cfg,
+                backup_dir,
+                legacy_no_migrations_table=legacy_no_migrations_table,
+            )
             step = "prechecks_passed"
 
             pre_counts = _capture_row_counts(cur, LEGACY_TABLES)
@@ -514,7 +540,7 @@ def run_upgrade(
             )
             step = "post_upgrade_verified_before_drop"
 
-            cur.execute("DROP TABLE schema_migrations")
+            cur.execute("DROP TABLE IF EXISTS schema_migrations")
             conn.commit()
             step = "schema_migrations_dropped"
 
@@ -643,12 +669,38 @@ def run_rollback(
                 )
 
             final_tables = _fetch_table_names(cur, db_cfg.database)
-            if "schema_migrations" in final_tables:
-                raise UpgradeExecutionError("Unexpected schema_migrations present after rollback")
             if final_tables != set(LEGACY_TABLES):
                 raise UpgradeExecutionError(
                     f"Unexpected table set after rollback: {sorted(final_tables)}"
                 )
+
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version INT NOT NULL, "
+                "filename VARCHAR(255) NOT NULL, "
+                "checksum CHAR(64) NOT NULL, "
+                "status VARCHAR(20) NOT NULL, "
+                "applied_at DATETIME NOT NULL DEFAULT (UTC_TIMESTAMP()), "
+                "error_message TEXT NULL, "
+                "PRIMARY KEY (version), "
+                "CONSTRAINT chk_schema_migrations_status "
+                "CHECK (status IN ('STARTED', 'APPLIED', 'FAILED'))"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+            )
+            for ver, fname in (
+                (1, "V001__core_schema.sql"),
+                (2, "V002__audit_fixes.sql"),
+                (3, "V003__audit_phase2_fixes.sql"),
+            ):
+                csum = _lf_sha256((MIGRATIONS_DIR / fname).read_text(encoding="utf-8"))
+                cur.execute(
+                    "INSERT INTO schema_migrations (version, filename, checksum, status) "
+                    "VALUES (%s, %s, %s, 'APPLIED') "
+                    "ON DUPLICATE KEY UPDATE filename=VALUES(filename), "
+                    "checksum=VALUES(checksum), status='APPLIED'",
+                    (ver, fname, csum),
+                )
+            conn.commit()
             step = "rollback_completed"
             return UpgradeResult(
                 mode="rollback",
@@ -905,6 +957,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--confirm-rollback", action="store_true")
+    parser.add_argument("--legacy-no-migrations-table", action="store_true")
     parser.add_argument("--backup-file", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -944,6 +997,7 @@ def main(argv: list[str] | None = None) -> int:
                 db_cfg,
                 backup_dir=args.backup_dir,
                 confirm_maintenance=args.confirm_maintenance,
+                legacy_no_migrations_table=args.legacy_no_migrations_table,
             )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

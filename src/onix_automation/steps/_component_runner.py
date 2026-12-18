@@ -225,6 +225,24 @@ def run_component_step(
 
             if ctx.lock_lost_event.is_set():
                 raise LockLostError(f"Lock lost during {component_name} item_id={item_id}")
+            if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+
+                def _reset_interrupted_item(conn: Any, _iid: int = item_id) -> None:
+                    cur = conn.cursor()
+                    try:
+                        ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                        cur.execute(
+                            f"UPDATE {TAB_FILE_ITEMS} SET STATUS = 'EXTRACTED' "
+                            "WHERE ITEM_ID = %s AND STATUS = 'PROCESSING'",
+                            (_iid,),
+                        )
+                    finally:
+                        cur.close()
+
+                ctx.db.run_with_retry(
+                    _reset_interrupted_item, operation_name="reset_interrupted_item"
+                )
+                raise RetryableError(f"Interrupted during {component_name} item_id={item_id}")
 
             item_ok = result.status == "SUCCESS" or (
                 result.status == "PARTIAL" and ctx.app_cfg.components.allow_partial

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import logging
 import os
@@ -178,6 +179,18 @@ class CliAdapter(ComponentAdapter):
         if raw_mode not in {"strict", "last_line"}:
             raise ConfigError(f"CLI_JSON_MODE must be strict|last_line, got {raw_mode!r}")
         self.json_mode = raw_mode
+        raw_max_out = os.getenv("CLI_ADAPTER_MAX_OUTPUT_BYTES", "1048576").strip()
+        try:
+            max_output_bytes = int(raw_max_out)
+        except ValueError as exc:
+            raise ConfigError(
+                f"CLI_ADAPTER_MAX_OUTPUT_BYTES must be an integer, got {raw_max_out!r}"
+            ) from exc
+        if max_output_bytes < 1024:
+            raise ConfigError(
+                f"CLI_ADAPTER_MAX_OUTPUT_BYTES must be >= 1024, got {max_output_bytes}"
+            )
+        self.max_output_bytes = max_output_bytes
         self._lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
 
@@ -223,25 +236,88 @@ class CliAdapter(ComponentAdapter):
         with self._lock:
             self._active_proc = proc
         try:
-            try:
-                stdout, stderr = proc.communicate(timeout=self.item_timeout_seconds)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc)
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=5)
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None:
-                        with contextlib.suppress(Exception):
-                            stream.close()
-                return ItemResult(
-                    status="FAILED",
-                    error_message=(f"{self.name} CLI timed out after {self.item_timeout_seconds}s"),
+            real_streams = isinstance(proc.stdout, io.IOBase) or isinstance(proc.stderr, io.IOBase)
+            if not real_streams:
+                try:
+                    stdout, stderr = proc.communicate(timeout=self.item_timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    _kill_process_group(proc)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=5)
+                    return ItemResult(
+                        status="FAILED",
+                        error_message=(
+                            f"{self.name} CLI timed out after {self.item_timeout_seconds}s"
+                        ),
+                    )
+                stdout = (stdout or "")[-self.max_output_bytes :]
+                stderr = (stderr or "")[-self.max_output_bytes :]
+            else:
+                stdout_chunks: list[str] = []
+                stderr_chunks: list[str] = []
+                byte_state = {"total": 0}
+                overflow_event = threading.Event()
+                stream_lock = threading.Lock()
+
+                def _drain_stream(stream: Any, target: list[str]) -> None:
+                    if stream is None:
+                        return
+                    try:
+                        while True:
+                            chunk = stream.read(8192)
+                            if not chunk or not isinstance(chunk, str):
+                                break
+                            chunk_bytes = len(chunk.encode("utf-8", errors="replace"))
+                            with stream_lock:
+                                byte_state["total"] += chunk_bytes
+                                if byte_state["total"] > self.max_output_bytes:
+                                    overflow_event.set()
+                                    _kill_process_group(proc)
+                                    break
+                                target.append(chunk)
+                    except Exception:
+                        pass
+
+                t_out = threading.Thread(
+                    target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True
                 )
-            max_chars = 1_048_576
-            if stdout and len(stdout) > max_chars:
-                stdout = stdout[-max_chars:]
-            if stderr and len(stderr) > max_chars:
-                stderr = stderr[-max_chars:]
+                t_err = threading.Thread(
+                    target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True
+                )
+                t_out.start()
+                t_err.start()
+
+                try:
+                    proc.wait(timeout=self.item_timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    _kill_process_group(proc)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=5)
+                    for stream in (proc.stdout, proc.stderr):
+                        if stream is not None:
+                            with contextlib.suppress(Exception):
+                                stream.close()
+                    t_out.join(timeout=1.0)
+                    t_err.join(timeout=1.0)
+                    return ItemResult(
+                        status="FAILED",
+                        error_message=(
+                            f"{self.name} CLI timed out after {self.item_timeout_seconds}s"
+                        ),
+                    )
+
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                if overflow_event.is_set():
+                    return ItemResult(
+                        status="FAILED",
+                        error_message=(
+                            f"{self.name} CLI output exceeded limit ({self.max_output_bytes} bytes)"
+                        ),
+                    )
+
+                stdout = "".join(stdout_chunks)
+                stderr = "".join(stderr_chunks)
             if proc.returncode != 0:
                 err_tail = (stderr or stdout or "").strip()[-500:]
                 logger.warning(

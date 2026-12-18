@@ -242,9 +242,11 @@ class PythonServiceAdapter(ComponentAdapter):
             )
         self._lock = threading.Lock()
         self._active_proc: Any = None
+        self._aborted = threading.Event()
 
     # Abort active.
     def abort_active(self) -> None:
+        self._aborted.set()
         with self._lock:
             proc = self._active_proc
         if proc is not None and proc.is_alive():
@@ -253,6 +255,7 @@ class PythonServiceAdapter(ComponentAdapter):
 
     # Process item.
     def process_item(self, ctx: ItemContext) -> ItemResult:
+        self._aborted.clear()
         mp_ctx = multiprocessing.get_context("spawn")
         q = mp_ctx.Queue(maxsize=1)
         proc = mp_ctx.Process(
@@ -276,6 +279,8 @@ class PythonServiceAdapter(ComponentAdapter):
             result_item: tuple[str, Any] | None = None
 
             while True:
+                if self._aborted.is_set():
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -284,6 +289,8 @@ class PythonServiceAdapter(ComponentAdapter):
                     result_item = q.get(timeout=slice_timeout)
                     break
                 except queue.Empty:
+                    if self._aborted.is_set():
+                        break
                     if not proc.is_alive():
                         # Drain once more in case feeder thread just flushed before exit
                         try:
@@ -291,6 +298,15 @@ class PythonServiceAdapter(ComponentAdapter):
                         except queue.Empty:
                             result_item = None
                         break
+
+            if self._aborted.is_set():
+                if proc.is_alive():
+                    _kill_process_tree(proc.pid)
+                proc.join(timeout=2)
+                return ItemResult(
+                    status="FAILED",
+                    error_message=f"{self.name} aborted on shutdown signal",
+                )
 
             if result_item is None and proc.is_alive():
                 _kill_process_tree(proc.pid)

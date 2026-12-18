@@ -205,6 +205,7 @@ class ScheduledFtpScanner:
                 cfg.ftp,
                 alert_webhook_url=cfg.ops.alert_webhook_url,
                 email_cfg=cfg.email,
+                db=self.db,
             )
         )
         self._captured_email_sink = captured_email_sink
@@ -302,6 +303,7 @@ class ScheduledFtpScanner:
                     "NOTIF_TYPE, NOTIF_HASH, ERROR_MSG "
                     f"FROM {TAB_SCAN} "
                     "WHERE SLOT_DATE IN (%s, %s) "
+                    "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
                     "AND STATUS IN ('COMPLETED', 'PARTIAL') "
                     "AND NOTIF_STATUS = 'FAILED' "
                     "ORDER BY RUN_ID ASC",

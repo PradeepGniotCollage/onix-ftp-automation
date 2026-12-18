@@ -27,10 +27,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: dummy-ftp
     container_name: onix-dummy-ftp
     restart: unless-stopped
     env_file:
-      - ${APP_ENV_FILE:-.env.app}
+      - ${APP_ENV_FILE:-.env}
     environment:
       DUMMY_FTP_HOST: 0.0.0.0
       DUMMY_FTP_PORT: ${DUMMY_FTP_PORT:-2121}
@@ -48,14 +49,15 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime
     container_name: onix-automation-app
     restart: unless-stopped
-    stop_grace_period: 120s
+    stop_grace_period: ${STOP_GRACE_PERIOD:-120s}
     depends_on:
       mysql:
         condition: service_healthy
     env_file:
-      - ${APP_ENV_FILE:-.env.app}
+      - ${APP_ENV_FILE:-.env}
     environment:
       PYTHONPATH: /app/src
     volumes:

@@ -34,6 +34,7 @@ from onix_automation.worker import (
 )
 
 logger = logging.getLogger(__name__)
+_PROCESS_START_MONO = time.monotonic()
 
 
 class _JsonFormatter(logging.Formatter):
@@ -240,7 +241,9 @@ def get_status_snapshot(
             cur.execute(
                 "SELECT RUN_ID, STATUS, STARTED_AT, COMPLETED_AT, "
                 "DISCOVERED, QUEUED, COMPLETED, CLOCK_SKEW, SLOT_DATE "
-                f"FROM {TAB_SCAN} ORDER BY RUN_ID DESC LIMIT 1"
+                f"FROM {TAB_SCAN} "
+                "WHERE COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
+                "ORDER BY RUN_ID DESC LIMIT 1"
             )
             lr = cur.fetchone()
             ftp_clock_skew_suspected = bool(lr and lr[7] and int(lr[7]) > 0)
@@ -344,6 +347,10 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                         "SELECT FILE_ID, STATUS, RETRY_AT "
                         f"FROM {TAB_FTO_FILES} "
                         "WHERE STATUS NOT IN ('COMPLETED', 'SKIPPED') "
+                        "AND NOT ("
+                        "  STATUS = 'HOLD' "
+                        "  AND COALESCE(ERROR_MSG, '') LIKE '[STRICT_BLOCK_TIMEOUT]%'"
+                        ") "
                         "ORDER BY (FILE_SEQ IS NULL) ASC, FILE_SEQ ASC, "
                         "COALESCE(REMOTE_MTIME, FOUND_AT) ASC, "
                         "FILE_ID ASC LIMIT 1"
@@ -376,7 +383,9 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
 
                 # 6. Consecutive failed scans
                 cur.execute(
-                    f"SELECT STATUS FROM {TAB_SCAN} " "ORDER BY RUN_ID DESC LIMIT %s",
+                    f"SELECT STATUS FROM {TAB_SCAN} "
+                    "WHERE COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
+                    "ORDER BY RUN_ID DESC LIMIT %s",
                     (app_cfg.ops.health_max_failed_scans,),
                 )
                 recent_statuses = [str(r[0]) for r in cur.fetchall()]
@@ -386,13 +395,18 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                     criticals.append("consecutive_failed_scans")
 
                 # 7. Latest scan clock skew (raw FTP entry counter retired)
-                cur.execute(f"SELECT CLOCK_SKEW FROM {TAB_SCAN} ORDER BY RUN_ID DESC LIMIT 1")
+                cur.execute(
+                    f"SELECT CLOCK_SKEW FROM {TAB_SCAN} "
+                    "WHERE COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
+                    "ORDER BY RUN_ID DESC LIMIT 1"
+                )
                 latest_run = cur.fetchone()
                 if latest_run is not None and latest_run[0] and int(latest_run[0]) > 0:
                     warnings.append("ftp_clock_skew_suspected")
 
-                # 8. Daemon loop heartbeat (if tab_app_locks.LAST_LOOP_AT is populated;
-                #    do not flag when an active worker lock has a fresh heartbeat)
+                # 8. Daemon loop heartbeat (tab_app_locks.LAST_LOOP_AT):
+                #    - warn when LAST_LOOP_AT IS NULL past the 2-min startup grace window
+                #    - critical when stale (>10m) without an active healthy lock heartbeat
                 try:
                     cur.execute(
                         "SELECT TIMESTAMPDIFF(SECOND, LAST_LOOP_AT, UTC_TIMESTAMP()), "
@@ -400,7 +414,24 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                         f"FROM {TAB_APP_LOCKS} WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
                     )
                     hb_row = cur.fetchone()
-                    if hb_row is not None and hb_row[0] is not None and int(hb_row[0]) > 600:
+                    if hb_row is not None and hb_row[0] is None:
+                        uptime_past_grace = (time.monotonic() - _PROCESS_START_MONO) > 120.0
+                        cur.execute(
+                            f"SELECT 1 FROM {TAB_SCAN} "
+                            "WHERE COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
+                            "AND STARTED_AT < "
+                            "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 120 SECOND) LIMIT 1"
+                        )
+                        old_scan = cur.fetchone() is not None
+                        cur.execute(
+                            f"SELECT 1 FROM {TAB_FTO_FILES} "
+                            "WHERE FOUND_AT < "
+                            "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 120 SECOND) LIMIT 1"
+                        )
+                        old_file = cur.fetchone() is not None
+                        if uptime_past_grace or old_scan or old_file:
+                            warnings.append("daemon_loop_never_started")
+                    elif hb_row is not None and hb_row[0] is not None and int(hb_row[0]) > 600:
                         lock_st = str(hb_row[1]) if len(hb_row) > 1 and hb_row[1] else ""
                         hb_age = (
                             int(hb_row[2]) if len(hb_row) > 2 and hb_row[2] is not None else None
@@ -420,7 +451,9 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                 # 9. Last successful scan age (>8h)
                 cur.execute(
                     "SELECT TIMESTAMPDIFF(SECOND, MAX(COMPLETED_AT), UTC_TIMESTAMP()) "
-                    f"FROM {TAB_SCAN} WHERE STATUS IN ('COMPLETED', 'PARTIAL')"
+                    f"FROM {TAB_SCAN} "
+                    "WHERE STATUS IN ('COMPLETED', 'PARTIAL') "
+                    "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE'"
                 )
                 last_ok = cur.fetchone()
                 if last_ok is not None and last_ok[0] is not None and int(last_ok[0]) > 28800:
@@ -486,7 +519,8 @@ def write_metrics_snapshot(app_cfg: AppConfig, db: DatabaseManager) -> Path | No
             hold_count = int(cur.fetchone()[0])
             cur.execute(
                 f"SELECT MAX(COMPLETED_AT) FROM {TAB_SCAN} "
-                "WHERE STATUS IN ('COMPLETED', 'PARTIAL')"
+                "WHERE STATUS IN ('COMPLETED', 'PARTIAL') "
+                "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE'"
             )
             last_scan = cur.fetchone()[0]
             cur.execute(f"SELECT MAX(COMPLETED_AT) FROM {TAB_FTO_FILES} WHERE STATUS = 'COMPLETED'")
@@ -587,6 +621,7 @@ def maybe_run_download_worker(
                 app_cfg.ftp,
                 alert_webhook_url=app_cfg.ops.alert_webhook_url,
                 email_cfg=app_cfg.email,
+                db=db,
             )
             with ftp_client:
                 processed, interrupted = worker.process_queued_files(
@@ -596,7 +631,11 @@ def maybe_run_download_worker(
             def _recent_scan_run_ids(conn: Any) -> list[int]:
                 cur = conn.cursor()
                 try:
-                    cur.execute(f"SELECT RUN_ID FROM {TAB_SCAN} ORDER BY RUN_ID DESC LIMIT 10")
+                    cur.execute(
+                        f"SELECT RUN_ID FROM {TAB_SCAN} "
+                        "WHERE COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
+                        "ORDER BY RUN_ID DESC LIMIT 10"
+                    )
                     return [int(r[0]) for r in cur.fetchall()]
                 finally:
                     cur.close()
@@ -733,6 +772,10 @@ def _has_eligible_queued_files(
                     "SELECT STATUS, RETRY_AT, RETRIES, MAX_RETRIES, NETWORK_RETRIES "
                     f"FROM {TAB_FTO_FILES} "
                     "WHERE STATUS NOT IN ('COMPLETED', 'SKIPPED') "
+                    "AND NOT ("
+                    "  STATUS = 'HOLD' "
+                    "  AND COALESCE(ERROR_MSG, '') LIKE '[STRICT_BLOCK_TIMEOUT]%'"
+                    ") "
                     "ORDER BY (FILE_SEQ IS NULL) ASC, FILE_SEQ ASC, "
                     "COALESCE(REMOTE_MTIME, FOUND_AT) ASC, FILE_ID ASC LIMIT 1"
                 )

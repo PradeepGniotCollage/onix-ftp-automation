@@ -151,7 +151,6 @@ def run_cleanup(
 
     # 5. Optional event pruning for COMPLETED files
     if app_cfg.ops.event_retention_days > 0:
-
         # Prune events.
         def _prune_events(conn: Any) -> int:
             cur = conn.cursor()

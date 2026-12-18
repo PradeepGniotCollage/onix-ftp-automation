@@ -81,14 +81,16 @@ def test_issue2_docker_secrets_isolation_and_allowlist_child_env(
 
     compose = Path("docker-compose.yml").read_text(encoding="utf-8")
     assert "MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required" in compose
-    assert "APP_ENV_FILE:-.env.app" in compose
-    assert "env_file:\n      - .env\n" not in compose
+    assert "APP_ENV_FILE:-.env" in compose
+    assert "target: runtime" in compose
+    assert "target: dummy-ftp" in compose
+    assert "STOP_GRACE_PERIOD" in compose
 
     from dotenv import dotenv_values
 
-    app_example_keys = set(dotenv_values(Path(".env.app.example")).keys())
-    assert "MYSQL_ROOT_PASSWORD" not in app_example_keys
-    assert not any(k.startswith(("DB_MIGRATOR_", "DB_REPORT_")) for k in app_example_keys)
+    ex_keys = set(dotenv_values(Path(".env.example")).keys())
+    assert "MYSQL_ROOT_PASSWORD" in ex_keys
+    assert "FTP_CLOCK_PROBE_ALLOW_UPLOAD" in ex_keys
 
     env = build_sanitized_child_env(
         {

@@ -276,6 +276,7 @@ def test_issue8_webhook_dedupe_and_failure_safety() -> None:
                 file_name="a.upd.zip",
                 error_summary="lost",
                 dedupe_key="WORKER_LOST:42:1",
+                allow_private=True,
             )
             is True
         )
@@ -288,6 +289,7 @@ def test_issue8_webhook_dedupe_and_failure_safety() -> None:
                 file_name="a.upd.zip",
                 error_summary="lost",
                 dedupe_key="WORKER_LOST:42:1",
+                allow_private=True,
             )
             is False
         )
@@ -303,6 +305,7 @@ def test_issue8_webhook_dedupe_and_failure_safety() -> None:
                 file_name="/incoming",
                 error_summary="skew",
                 dedupe_key="FTP_CLOCK_SKEW:99",
+                allow_private=True,
             )
             is False
         )
@@ -439,6 +442,7 @@ def test_mysql_issue1_stale_running_and_lock_recovery_without_queued_files(
 
         cfg_hook = _make_cfg(tmp_path, ftp_port=port, monkeypatch=monkeypatch)
         monkeypatch.setenv("ALERT_WEBHOOK_URL", "http://127.0.0.1:9999/hook")
+        monkeypatch.setenv("ALERT_WEBHOOK_ALLOW_PRIVATE", "true")
         cfg_hook = AppConfig.from_env()
         worker = Worker(cfg_hook, db)
 

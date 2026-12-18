@@ -242,6 +242,7 @@ def scan_and_register(
                 email_cfg=email_cfg,
                 remote_dir=remote_dir_label,
                 ignored_entries=ignored_first,
+                db=db,
             )
         _record_scan_telemetry(db, run_id, 0)
         return ScanResult(
@@ -458,7 +459,9 @@ def scan_and_register(
             file_id=0,
             file_name=remote_dir_label,
             error_summary=skew_summary,
-            dedupe_key=f"FTP_CLOCK_SKEW:{run_id}",
+            dedupe_key=f"FTP_CLOCK_SKEW:{remote_dir_label}",
+            dedupe_ttl_seconds=86400.0,
+            db=db,
         )
         send_event_alert_email(
             email_cfg,
@@ -467,6 +470,8 @@ def scan_and_register(
             file_name=remote_dir_label,
             error_summary=skew_summary,
             dedupe_key=f"FTP_CLOCK_SKEW:{remote_dir_label}",
+            dedupe_ttl_seconds=86400.0,
+            db=db,
         )
     if ignored_entries:
         _emit_unexpected_entries_alert(
@@ -474,6 +479,7 @@ def scan_and_register(
             email_cfg=email_cfg,
             remote_dir=remote_dir_label,
             ignored_entries=ignored_entries,
+            db=db,
         )
     return ScanResult(
         total_zip_seen=len(second_snapshot),
@@ -496,6 +502,7 @@ def _emit_unexpected_entries_alert(
     email_cfg: EmailConfig | None,
     remote_dir: str,
     ignored_entries: list[str],
+    db: DatabaseManager | None = None,
 ) -> None:
     if not ignored_entries:
         return
@@ -511,6 +518,8 @@ def _emit_unexpected_entries_alert(
         file_name=remote_dir,
         error_summary=msg,
         dedupe_key=dedupe_key,
+        dedupe_ttl_seconds=86400.0,
+        db=db,
     )
     send_event_alert_email(
         email_cfg,
@@ -519,6 +528,8 @@ def _emit_unexpected_entries_alert(
         file_name=remote_dir,
         error_summary=msg,
         dedupe_key=dedupe_key,
+        dedupe_ttl_seconds=86400.0,
+        db=db,
     )
 
 

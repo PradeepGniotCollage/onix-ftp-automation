@@ -255,10 +255,12 @@ class LockManager:
         """Acquire ONIX_GLOBAL_LOCK (or take over stale lock) and pick next file in one tx."""
 
         recovered_alerts: list[tuple[int, str, str]] = []
+        strict_hold_alerts: list[tuple[int, str, str]] = []
 
         # Run this database operation inside a retryable transaction.
         def _op(conn: Any) -> LockAcquisition | None:
             recovered_alerts.clear()
+            strict_hold_alerts.clear()
             cur = conn.cursor()
             try:
                 cur.execute(
@@ -318,6 +320,62 @@ class LockManager:
                         backoff_cap=self.orch_cfg.backoff_cap,
                     )
                     recovered_alerts.append((int(orphan_fid), fname, rstatus))
+
+                # Escalate head FAILED file in strict mode past STRICT_MODE_MAX_BLOCK_MINUTES
+                if (
+                    self.orch_cfg.ordering_mode == "strict"
+                    and self.orch_cfg.strict_mode_max_block_minutes > 0
+                ):
+                    cur.execute(
+                        "SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS, ERROR_MSG, "
+                        "(COALESCE(STARTED_AT, FOUND_AT) <= "
+                        "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s MINUTE)) AS exceeded "
+                        f"FROM {TAB_FTO_FILES} "
+                        "WHERE STATUS NOT IN ('COMPLETED', 'SKIPPED') "
+                        "AND NOT ("
+                        "  STATUS = 'HOLD' "
+                        "  AND COALESCE(ERROR_MSG, '') LIKE '[STRICT_BLOCK_TIMEOUT]%'"
+                        ") "
+                        "ORDER BY (FILE_SEQ IS NULL) ASC, FILE_SEQ ASC, "
+                        "COALESCE(REMOTE_MTIME, FOUND_AT) ASC, FILE_ID ASC LIMIT 1 FOR UPDATE",
+                        (self.orch_cfg.strict_mode_max_block_minutes,),
+                    )
+                    head_blk = cur.fetchone()
+                    if (
+                        head_blk is not None
+                        and str(head_blk[2]) == "FAILED"
+                        and int(head_blk[4] or 0) == 1
+                    ):
+                        blk_fid = int(head_blk[0])
+                        blk_name = str(head_blk[1])
+                        cur.execute(
+                            f"SELECT 1 FROM {TAB_FTO_FILES} "
+                            "WHERE FILE_ID <> %s AND STATUS IN ('SCHEDULED', 'FAILED') LIMIT 1",
+                            (blk_fid,),
+                        )
+                        if cur.fetchone() is not None:
+                            max_m = self.orch_cfg.strict_mode_max_block_minutes
+                            blk_err = (
+                                f"[STRICT_BLOCK_TIMEOUT] Exceeded "
+                                f"STRICT_MODE_MAX_BLOCK_MINUTES={max_m}: "
+                                f"{head_blk[3] or 'retrying'}"
+                            )[:4000]
+                            cur.execute(
+                                f"UPDATE {TAB_FTO_FILES} "
+                                "SET STATUS = 'HOLD', FILE_STATUS = 'FAILED', RETRY_AT = NULL, "
+                                "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
+                                "WHERE FILE_ID = %s",
+                                (blk_err, blk_fid),
+                            )
+                            record_event(
+                                cur,
+                                file_id=blk_fid,
+                                process_id=blk_fid,
+                                run_id=run_id,
+                                event_type="MOVED_TO_HOLD",
+                                event_message=blk_err,
+                            )
+                            strict_hold_alerts.append((blk_fid, blk_name, blk_err))
 
                 candidate = pick_next_candidate(
                     cur,
@@ -383,6 +441,7 @@ class LockManager:
                 file_name=rec_name,
                 error_summary=f"worker lost during run_id={run_id}; status={rec_status}",
                 dedupe_key=f"WORKER_LOST:{rec_fid}:{run_id}",
+                db=self.db,
             )
             send_event_alert_email(
                 self.email_cfg,
@@ -391,6 +450,7 @@ class LockManager:
                 file_name=rec_name,
                 error_summary=f"worker lost during run_id={run_id}; status={rec_status}",
                 dedupe_key=f"WORKER_LOST:{rec_fid}:{run_id}",
+                db=self.db,
             )
             if rec_status == "HOLD":
                 send_alert_webhook(
@@ -400,6 +460,7 @@ class LockManager:
                     file_name=rec_name,
                     error_summary="worker lost and retries exhausted",
                     dedupe_key=f"MOVED_TO_HOLD:{rec_fid}",
+                    db=self.db,
                 )
                 send_event_alert_email(
                     self.email_cfg,
@@ -408,7 +469,27 @@ class LockManager:
                     file_name=rec_name,
                     error_summary="worker lost and retries exhausted",
                     dedupe_key=f"MOVED_TO_HOLD:{rec_fid}",
+                    db=self.db,
                 )
+        for blk_fid, blk_name, blk_err in strict_hold_alerts:
+            send_alert_webhook(
+                self.alert_webhook_url,
+                event_type="MOVED_TO_HOLD",
+                file_id=blk_fid,
+                file_name=blk_name,
+                error_summary=blk_err,
+                dedupe_key=f"MOVED_TO_HOLD:{blk_fid}",
+                db=self.db,
+            )
+            send_event_alert_email(
+                self.email_cfg,
+                event_type="MOVED_TO_HOLD",
+                file_id=blk_fid,
+                file_name=blk_name,
+                error_summary=blk_err,
+                dedupe_key=f"MOVED_TO_HOLD:{blk_fid}",
+                db=self.db,
+            )
         return acq
 
     # Verify lock ownership and fencing_token inside the active transaction.

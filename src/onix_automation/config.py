@@ -6,10 +6,12 @@ Database, locking, validation, and component settings will be expanded in later 
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import os
 import re
+import socket
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -176,6 +178,7 @@ class FtpConfig:
     warn_file_count: int = 5000
     scan_max_seconds: int = 120
     clock_offset_auto: bool = False
+    clock_probe_allow_upload: bool = False
     allowed_extensions: tuple[str, ...] = (".zip",)
     recursive_dirs: tuple[str, ...] = ()
 
@@ -259,6 +262,10 @@ class FtpConfig:
                 os.getenv("FTP_CLOCK_OFFSET_AUTO", "false"),
                 "FTP_CLOCK_OFFSET_AUTO",
             ),
+            clock_probe_allow_upload=_parse_bool(
+                os.getenv("FTP_CLOCK_PROBE_ALLOW_UPLOAD", "false"),
+                "FTP_CLOCK_PROBE_ALLOW_UPLOAD",
+            ),
             allowed_extensions=allowed_extensions,
             recursive_dirs=recursive_dirs,
         )
@@ -282,6 +289,7 @@ class OrchestratorConfig:
     network_max_retries: int = 12
     network_backoff_base: int = 120
     network_backoff_cap: int = 3600
+    strict_mode_max_block_minutes: int = 60
 
     # Load and validate Stage 3 orchestrator settings from environment.
     @classmethod
@@ -377,6 +385,11 @@ class OrchestratorConfig:
             network_max_retries=network_max_retries,
             network_backoff_base=network_backoff_base,
             network_backoff_cap=network_backoff_cap,
+            strict_mode_max_block_minutes=_parse_int(
+                os.getenv("STRICT_MODE_MAX_BLOCK_MINUTES", "60"),
+                "STRICT_MODE_MAX_BLOCK_MINUTES",
+                minimum=0,
+            ),
         )
 
 
@@ -581,6 +594,7 @@ class ComponentConfig:
     allow_partial: bool
     validate_add_upd_xml: bool = False
     dd_file_format: str = "auto"
+    cli_adapter_max_output_bytes: int = 1_048_576
 
     # From env.
     @classmethod
@@ -649,7 +663,80 @@ class ComponentConfig:
                 "ONIX_VALIDATE_ADD_UPD_XML",
             ),
             dd_file_format=dd_file_format,
+            cli_adapter_max_output_bytes=_parse_int(
+                os.getenv("CLI_ADAPTER_MAX_OUTPUT_BYTES", "1048576"),
+                "CLI_ADAPTER_MAX_OUTPUT_BYTES",
+                minimum=1024,
+            ),
         )
+
+
+def _is_disallowed_webhook_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_private
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+    )
+
+
+def validate_webhook_url(
+    url: str,
+    *,
+    allow_private: bool = False,
+    require_https: bool = False,
+) -> str:
+    """Validate ALERT_WEBHOOK_URL scheme and reject local/private/metadata targets."""
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise ConfigError(f"ALERT_WEBHOOK_URL must be an http:// or https:// URL, got {url!r}")
+    if require_https and scheme != "https":
+        raise ConfigError(f"ALERT_WEBHOOK_URL must use https:// in production, got {url!r}")
+
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ConfigError(f"ALERT_WEBHOOK_URL is missing a valid hostname: {url!r}")
+
+    if allow_private:
+        return url.strip()
+
+    if host in {"localhost", "localhost.localdomain"} or host.endswith((".localhost", ".local")):
+        raise ConfigError(
+            f"ALERT_WEBHOOK_URL cannot target loopback/local host {host!r} "
+            "(set ALERT_WEBHOOK_ALLOW_PRIVATE=true to override)"
+        )
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if _is_disallowed_webhook_ip(ip_obj):
+            raise ConfigError(
+                f"ALERT_WEBHOOK_URL cannot target loopback/link-local/private IP {host!r} "
+                "(set ALERT_WEBHOOK_ALLOW_PRIVATE=true to override)"
+            )
+    else:
+        try:
+            addr_infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        except OSError:
+            addr_infos = []
+        for _fam, _typ, _proto, _canon, sockaddr in addr_infos:
+            resolved_ip_raw = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(resolved_ip_raw)
+            except ValueError:
+                continue
+            if _is_disallowed_webhook_ip(resolved_ip):
+                raise ConfigError(
+                    f"ALERT_WEBHOOK_URL host {host!r} resolved to disallowed IP {resolved_ip_raw!r}"
+                )
+
+    return url.strip()
 
 
 @dataclass(frozen=True)
@@ -673,6 +760,7 @@ class OperationalConfig:
     filter_eligible_zip_extensions: bool = False
     content_detect_onix_xml: bool = False
     remote_action_on_skipped: bool = False
+    alert_webhook_allow_private: bool = False
 
     # From env.
     @classmethod
@@ -684,13 +772,18 @@ class OperationalConfig:
         if log_format not in {"text", "json"}:
             raise ConfigError(f"LOG_FORMAT must be text|json, got {log_format!r}")
 
+        allow_private_hook = _parse_bool(
+            os.getenv("ALERT_WEBHOOK_ALLOW_PRIVATE", "false"),
+            "ALERT_WEBHOOK_ALLOW_PRIVATE",
+        )
+        app_env = os.getenv("APP_ENV", "development").strip().lower()
         webhook = os.getenv("ALERT_WEBHOOK_URL", "").strip() or None
         if webhook is not None:
-            parsed_hook = urlsplit(webhook)
-            if parsed_hook.scheme.lower() not in {"http", "https"} or not parsed_hook.netloc:
-                raise ConfigError(
-                    f"ALERT_WEBHOOK_URL must be an http:// or https:// URL, got {webhook!r}"
-                )
+            webhook = validate_webhook_url(
+                webhook,
+                allow_private=allow_private_hook,
+                require_https=(app_env == "production"),
+            )
         log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO"
         if log_level not in {"DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL"}:
             raise ConfigError(
@@ -755,6 +848,7 @@ class OperationalConfig:
                 os.getenv("REMOTE_ACTION_ON_SKIPPED", "false"),
                 "REMOTE_ACTION_ON_SKIPPED",
             ),
+            alert_webhook_allow_private=allow_private_hook,
         )
 
 
@@ -827,6 +921,7 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "FTP_LIST_TIMEZONE",
     "FTP_CLOCK_OFFSET_SECONDS",
     "FTP_CLOCK_OFFSET_AUTO",
+    "FTP_CLOCK_PROBE_ALLOW_UPLOAD",
     "FTP_ALLOWED_EXTENSIONS",
     "FTP_RECURSIVE_DIRS",
     "FTP_WARN_FILE_COUNT",
@@ -1126,6 +1221,12 @@ def validate_production_config(cfg: AppConfig) -> None:
             raise ConfigError("At least one EMAIL_TO/EMAIL_CC/EMAIL_BCC recipient is required")
     if cfg.ops.alert_webhook_url is None:
         logger.error("ALERT_WEBHOOK_URL is unset in production; HOLD/WORKER_LOST alerts disabled")
+    else:
+        validate_webhook_url(
+            cfg.ops.alert_webhook_url,
+            allow_private=cfg.ops.alert_webhook_allow_private,
+            require_https=True,
+        )
 
 
 @dataclass(frozen=True)

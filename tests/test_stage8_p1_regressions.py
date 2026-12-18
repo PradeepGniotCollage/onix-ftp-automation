@@ -315,7 +315,7 @@ def test_p1_7_docker_gitattributes_and_release_clean_check() -> None:
 
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
     assert 'profiles: ["dev"]' in compose
-    assert "stop_grace_period: 120s" in compose
+    assert "stop_grace_period: ${STOP_GRACE_PERIOD:-120s}" in compose
     assert "MYSQL_ROOT_PASSWORD is required" in compose
     assert "DB_PASSWORD is required" in compose
     assert "healthcheck:" in compose

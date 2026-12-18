@@ -593,11 +593,15 @@ def test_b21_to_b27_cleanup_phase4_regressions(
     assert data["queue_depth"] == 3
     assert data["hold_count"] == 1
 
-    # B26: .env.example and .env.app.example stay in sync (except admin/dummy keys)
+    # B26 / F12: unified .env.example stays aligned with config.py env keys
     ex_keys = set(dotenv_values(Path(".env.example")).keys())
-    app_keys = set(dotenv_values(Path(".env.app.example")).keys())
-    admin_only = {"MYSQL_ROOT_PASSWORD", "APP_ENV_FILE"} | {
-        k for k in ex_keys if k.startswith("DUMMY_FTP_")
-    }
-    assert (ex_keys - admin_only) == app_keys
+    assert {
+        "MYSQL_ROOT_PASSWORD",
+        "APP_ENV_FILE",
+        "FTP_CLOCK_PROBE_ALLOW_UPLOAD",
+        "STRICT_MODE_MAX_BLOCK_MINUTES",
+        "ALERT_WEBHOOK_ALLOW_PRIVATE",
+        "CLI_ADAPTER_MAX_OUTPUT_BYTES",
+        "STOP_GRACE_PERIOD",
+    } <= ex_keys
     logging.getLogger("onix_automation").debug("b22 check complete")

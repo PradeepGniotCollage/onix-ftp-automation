@@ -249,7 +249,8 @@ def cleanup_orphaned_runs(db: DatabaseManager, *, lease_timeout_seconds: int) ->
                 "    AND fh.RUN_ID = sr.RUN_ID "
                 "    AND COALESCE(al.HEARTBEAT_AT, al.LOCKED_AT) >= "
                 "        DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)"
-                ")",
+                ") "
+                "AND COALESCE(sr.NOTIF_TYPE, '') <> 'ALERT_DEDUPE'",
                 (threshold_seconds, lease_timeout_seconds),
             )
             return int(cur.rowcount)
@@ -269,7 +270,6 @@ def _create_serialized_attempt(
     """Create a step attempt row under FOR UPDATE + fencing with duplicate-key retry."""
     for try_idx in range(2):
         try:
-
             # Run this database operation inside a retryable transaction.
             def _op(conn: Any) -> int:
                 cur = conn.cursor()
@@ -996,6 +996,7 @@ class Worker:
                     file_name=ctx.remote_file_name,
                     error_summary=skip_reason,
                     dedupe_key=f"REMOTE_GONE:{ctx.file_id}",
+                    db=self.db,
                 )
                 send_event_alert_email(
                     self.app_cfg.email,
@@ -1004,13 +1005,13 @@ class Worker:
                     file_name=ctx.remote_file_name,
                     error_summary=skip_reason,
                     dedupe_key=f"REMOTE_GONE:{ctx.file_id}",
+                    db=self.db,
                 )
             ext_dir = self.app_cfg.storage.extracted_dir / str(ctx.file_id)
             if ext_dir.exists():
                 shutil.rmtree(ext_dir, ignore_errors=True)
 
         except InterruptedBySignalError:
-
             # Interrupt.
             def _interrupt(conn: Any) -> None:
                 cur = conn.cursor()
@@ -1091,6 +1092,7 @@ class Worker:
                 file_id=ctx.file_id,
                 file_name=ctx.remote_file_name,
                 error_summary=err_text,
+                db=self.db,
             )
             send_event_alert_email(
                 self.app_cfg.email,
@@ -1099,6 +1101,7 @@ class Worker:
                 file_name=ctx.remote_file_name,
                 error_summary=err_text,
                 dedupe_key=f"MOVED_TO_HOLD:{ctx.file_id}",
+                db=self.db,
             )
             outcome = "HOLD"
 
@@ -1148,6 +1151,7 @@ class Worker:
                     file_id=ctx.file_id,
                     file_name=ctx.remote_file_name,
                     error_summary=err_text,
+                    db=self.db,
                 )
                 send_event_alert_email(
                     self.app_cfg.email,
@@ -1156,6 +1160,7 @@ class Worker:
                     file_name=ctx.remote_file_name,
                     error_summary=err_text,
                     dedupe_key=f"MOVED_TO_HOLD:{ctx.file_id}",
+                    db=self.db,
                 )
 
         finally:
@@ -1418,6 +1423,7 @@ class Worker:
                 file_name=ctx.remote_file_name,
                 error_summary=reason,
                 dedupe_key=f"UNEXPECTED_SKIPPED:{ctx.file_id}",
+                db=self.db,
             )
             send_event_alert_email(
                 self.app_cfg.email,
@@ -1426,6 +1432,7 @@ class Worker:
                 file_name=ctx.remote_file_name,
                 error_summary=reason,
                 dedupe_key=f"UNEXPECTED_SKIPPED:{ctx.file_id}",
+                db=self.db,
             )
         raise SkipProcessOutcome(
             reason=reason,
@@ -1635,6 +1642,7 @@ class Worker:
                 file_name=ctx.remote_file_name,
                 error_summary=detail,
                 dedupe_key=f"REMOTE_ACTION_SKIPPED:{ctx.file_id}",
+                db=self.db,
             )
             return False
         return True
@@ -1672,6 +1680,7 @@ class Worker:
                 self.app_cfg.ftp,
                 alert_webhook_url=self.app_cfg.ops.alert_webhook_url,
                 email_cfg=self.app_cfg.email,
+                db=self.db,
             )
             with ftp_client:
                 scan_and_register(

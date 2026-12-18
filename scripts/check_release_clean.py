@@ -30,7 +30,7 @@ def _is_forbidden_path(entry_name: str) -> str | None:
     if overlap:
         return f"forbidden path component {sorted(overlap)}"
     base = p.name
-    if base.startswith(".env") and base not in {".env.example", ".env.app.example"}:
+    if base.startswith(".env") and base != ".env.example":
         return f"forbidden env file {base!r}"
     if entry_name.endswith((".log", ".part", ".pyc", ".pyo")):
         return f"forbidden generated/runtime artifact {entry_name!r}"

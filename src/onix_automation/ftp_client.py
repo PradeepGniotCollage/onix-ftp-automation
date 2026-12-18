@@ -194,10 +194,12 @@ class FtpClient:
         *,
         alert_webhook_url: str | None = None,
         email_cfg: EmailConfig | None = None,
+        db: Any | None = None,
     ) -> None:
         self.cfg = cfg
         self.alert_webhook_url = alert_webhook_url
         self.email_cfg = email_cfg
+        self.db = db
         self._ftp: ftplib.FTP | None = None
         self.last_ignored_dirs: list[str] = []
         self.last_invalid_entries: list[str] = []
@@ -291,7 +293,15 @@ class FtpClient:
         except Exception:
             pass
 
-        # 2. Fallback: upload and MDTM a tiny temporary warmup probe if remote dir is writable
+        # 2. Optional fallback: upload and MDTM a tiny temporary probe only when explicitly allowed
+        if not self.cfg.clock_probe_allow_upload:
+            logger.info(
+                "FTP TIME unavailable and FTP_CLOCK_PROBE_ALLOW_UPLOAD=false; "
+                "skipping probe upload and using clock offset 0s"
+            )
+            self._detected_clock_offset_seconds = 0
+            return 0
+
         probe_name = f".onix_clock_probe_{uuid.uuid4().hex[:8]}"
         probe_path = posixpath.join(self.cfg.remote_dir, probe_name)
         try:
@@ -326,6 +336,8 @@ class FtpClient:
             file_name=target_dir,
             error_summary=summary,
             dedupe_key=dedupe_key,
+            dedupe_ttl_seconds=86400.0,
+            db=self.db,
         )
         send_event_alert_email(
             self.email_cfg,
@@ -334,6 +346,8 @@ class FtpClient:
             file_name=target_dir,
             error_summary=summary,
             dedupe_key=dedupe_key,
+            dedupe_ttl_seconds=86400.0,
+            db=self.db,
         )
 
     def _list_single_dir(

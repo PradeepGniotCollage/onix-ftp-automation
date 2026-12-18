@@ -117,6 +117,10 @@ def build_pick_query(ordering_mode: str, key_mode: str = "date_seq") -> str:
                 END AS is_eligible
             FROM {TAB_FTO_FILES} ff
             WHERE ff.STATUS NOT IN ('COMPLETED', 'SKIPPED')
+              AND NOT (
+                  ff.STATUS = 'HOLD'
+                  AND COALESCE(ff.ERROR_MSG, '') LIKE '[STRICT_BLOCK_TIMEOUT]%'
+              )
             ORDER BY {order_by}
             LIMIT 1
             FOR UPDATE

@@ -405,7 +405,7 @@ def test_p0_2_silent_zero_guard_fires_alert_webhook(tmp_path: Path) -> None:
             list_timezone="UTC",
         )
         with (
-            FtpClient(cfg, alert_webhook_url="http://127.0.0.1:9999/hook") as client,
+            FtpClient(cfg, alert_webhook_url="https://hooks.example.com/onix") as client,
             patch("urllib.request.urlopen", side_effect=_fake_urlopen),
             patch.object(
                 client._ftp,

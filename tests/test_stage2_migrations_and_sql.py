@@ -140,8 +140,9 @@ def test_database_manager_ping_utc_reconnect_and_unique_pool_names() -> None:
     ) as pool_cls:
         mgr1 = DatabaseManager(_dummy_db_cfg())
         mgr2 = DatabaseManager(_dummy_db_cfg())
-        assert pool_cls.call_args_list[0].kwargs["pool_name"] != (
-            pool_cls.call_args_list[1].kwargs["pool_name"]
+        assert (
+            pool_cls.call_args_list[0].kwargs["pool_name"]
+            != (pool_cls.call_args_list[1].kwargs["pool_name"])
         )
         assert mgr1.ping() is True
         assert mgr2 is not None
