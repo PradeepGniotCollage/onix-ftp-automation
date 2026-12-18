@@ -211,7 +211,7 @@ class FtpClient:
         return self
 
     # Exit context manager and clean up the resource.
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(self, *_exc: object) -> None:
         self.close()
 
     # Open a connection and authenticate with the server.

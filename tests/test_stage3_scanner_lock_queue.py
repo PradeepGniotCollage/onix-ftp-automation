@@ -7,7 +7,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -38,7 +37,6 @@ def _db_cfg_from_env() -> DbConfig:
         connect_timeout=5,
         lock_retry_attempts=3,
         lock_retry_base_seconds=0.05,
-        migration_lock_timeout=5,
     )
 
 
@@ -90,7 +88,7 @@ def test_orchestrator_config_validation(monkeypatch: pytest.MonkeyPatch) -> None
     with pytest.raises(ConfigError, match="3 \\* HEARTBEAT_SECONDS"):
         OrchestratorConfig.from_env()
 
-    # fail_limit >= lease / 2
+    # Enforce fail limit >= half of lease timeout
     monkeypatch.setenv("LEASE_TIMEOUT_SECONDS", "120")
     monkeypatch.setenv("HEARTBEAT_FAIL_LIMIT_SECONDS", "60")
     with pytest.raises(ConfigError, match="LEASE_TIMEOUT_SECONDS / 2"):
@@ -179,7 +177,7 @@ def test_backoff_and_ordering_query_structures() -> None:
     assert "FOR UPDATE" in q_strict
 
 
-def test_scanner_half_upload_stability_and_zip_filter(tmp_path: Path) -> None:
+def test_scanner_half_upload_stability_and_zip_filter() -> None:
     now_old = datetime.now(UTC) - timedelta(minutes=5)
     now_fresh = datetime.now(UTC)
 
@@ -252,7 +250,6 @@ def test_heartbeat_self_fencing_on_continuous_db_failure() -> None:
             connect_timeout=1,
             lock_retry_attempts=1,
             lock_retry_base_seconds=0.1,
-            migration_lock_timeout=1,
         ),
         worker_id="w1",
         fencing_token=1,

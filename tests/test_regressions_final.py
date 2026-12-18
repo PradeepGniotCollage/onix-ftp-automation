@@ -27,7 +27,6 @@ from scripts.upgrade_schema import (
 
 from onix_automation.adapters.base import ItemContext
 from onix_automation.adapters.cli import CliAdapter
-from onix_automation.alerts import clear_alert_dedupe_cache
 from onix_automation.config import (
     ConfigError,
     DbConfig,
@@ -43,6 +42,7 @@ from onix_automation.main import evaluate_healthcheck, maybe_run_download_worker
 from onix_automation.scanner import create_automation_run, scan_and_register
 from onix_automation.sql_utils import split_sql_statements
 from onix_automation.worker import Worker
+from tests.helpers import clear_alert_dedupe_cache
 from tests.test_stage4_pipeline_and_cli import _cleanup_db, _make_app_cfg
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -146,8 +146,6 @@ def test_f2_dockerfile_targets_and_f12_env_key_parity() -> None:
 
     legacy_or_test_only = {
         "PYTEST_CURRENT_TEST",
-        "DB_MIGRATION_LOCK_TIMEOUT",
-        "MIGRATION_LOCK_TIMEOUT",
     }
     missing_from_example = (src_keys - legacy_or_test_only) - example_keys
     assert (
@@ -186,7 +184,7 @@ def test_f6_webhook_url_ssrf_and_scheme_validation(monkeypatch: pytest.MonkeyPat
 
 
 def test_f4_clock_probe_upload_gated_behind_explicit_flag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     ftp_root = tmp_path / "ftp_root"
     (ftp_root / "incoming").mkdir(parents=True, exist_ok=True)
@@ -302,7 +300,6 @@ def test_f1_rollback_then_reupgrade_idempotent_roundtrip(tmp_path: Path) -> None
         connect_timeout=5,
         lock_retry_attempts=3,
         lock_retry_base_seconds=0.1,
-        migration_lock_timeout=5,
     )
     conn = mysql.connector.connect(
         host=mig_cfg.host,

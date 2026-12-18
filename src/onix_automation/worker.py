@@ -667,7 +667,7 @@ class Worker:
         )
 
         class _FileIdFilter(logging.Filter):
-            def filter(self, record: logging.LogRecord) -> bool:
+            def filter(self, _record: logging.LogRecord) -> bool:
                 return get_log_context().get("file_id") == acq.file_id
 
         file_handler.addFilter(_FileIdFilter())
@@ -1725,7 +1725,7 @@ def install_signal_handlers(worker: Worker) -> None:
     """Install SIGTERM and SIGINT handlers for cooperative shutdown."""
 
     # Handle OS shutdown signals (SIGTERM/SIGINT) gracefully.
-    def _handle(signum: int, _frame: Any) -> None:
+    def _handle(_signum: int, _frame: Any) -> None:
         # Only set the shutdown event in the signal handler; never acquire locks or abort here.
         worker.shutdown_event.set()
 

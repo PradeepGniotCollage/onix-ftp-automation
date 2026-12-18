@@ -130,7 +130,7 @@ def test_stage22_4_sigterm_shutdown_aborts_active_child_immediately(
     app_cfg = _make_app_cfg(tmp_path)
     db = MagicMock()
 
-    def _run(fn, *, operation_name="op"):
+    def _run(_fn, *, operation_name="op"):
         if operation_name.endswith("_prepare_items"):
             return [(50, "item.upd", "UPD", "item.upd", "h1", "c1")]
         return None

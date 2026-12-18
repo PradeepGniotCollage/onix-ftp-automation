@@ -26,12 +26,6 @@ _ALERT_DEDUPE_LOCK = threading.Lock()
 _ALERT_DEDUPE_CACHE: dict[tuple[str, str, str], float] = {}
 
 
-def clear_alert_dedupe_cache() -> None:
-    """Clear in-memory webhook duplicate suppression cache (for tests)."""
-    with _ALERT_DEDUPE_LOCK:
-        _ALERT_DEDUPE_CACHE.clear()
-
-
 def _db_dedupe_hash(channel: str, event_type: str, dedupe_key: str) -> str:
     return hashlib.sha256(f"{channel}|{event_type}|{dedupe_key}".encode()).hexdigest()
 

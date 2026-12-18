@@ -98,9 +98,7 @@ def test_zip_validate_size_path_name_and_entry_limits(tmp_path: Path) -> None:
         validate_zip_archive(z5, base_cfg)
 
 
-def test_structured_json_logging_context_and_exit_codes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_structured_json_logging_context_and_exit_codes() -> None:
     set_log_context(run_reference="RUN-20261205-001", file_id=7, process_id=19)
     try:
         record = logging.LogRecord(
@@ -144,17 +142,17 @@ def test_structured_json_logging_context_and_exit_codes(
 
 
 class _NoneCountsAdapter(ComponentAdapter):
-    def process_item(self, ctx: ItemContext) -> ItemResult:
+    def process_item(self, _ctx: ItemContext) -> ItemResult:
         return ItemResult(status="SUCCESS", counts=None, records_processed=1)
 
 
 class _EmptyCountsAdapter(ComponentAdapter):
-    def process_item(self, ctx: ItemContext) -> ItemResult:
+    def process_item(self, _ctx: ItemContext) -> ItemResult:
         return ItemResult(status="SUCCESS", counts=[], records_processed=0)
 
 
 class _PartialAdapter(ComponentAdapter):
-    def process_item(self, ctx: ItemContext) -> ItemResult:
+    def process_item(self, _ctx: ItemContext) -> ItemResult:
         return ItemResult(status="PARTIAL", counts=[], error_message="partial err")
 
 
@@ -179,7 +177,7 @@ def test_adapter_result_semantics_none_empty_and_partial(tmp_path: Path) -> None
         cur.execute.side_effect = _exec
 
         db = MagicMock()
-        db.run_with_retry.side_effect = lambda fn, operation_name="": fn(conn)
+        db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
         cfg = _make_app_cfg(tmp_path)
         object.__setattr__(cfg.components, "allow_partial", allow_partial)
 
@@ -234,6 +232,7 @@ def python_service_sample(
     db_conn_factory: object,
 ) -> dict:
     """Top-level picklable callable for PythonServiceAdapter spawn test."""
+    _ = (item_type, idempotency_key, fencing_token, db_conn_factory)
     if Path(item_path).name == "slow.xml":
         time.sleep(5)
     return {
@@ -534,7 +533,6 @@ def test_mysql_stage5_low_disk_concurrent_attempts_cross_day_and_migrations(
             connect_timeout=5,
             lock_retry_attempts=3,
             lock_retry_base_seconds=0.05,
-            migration_lock_timeout=10,
         )
         with pytest.raises(SchemaInitError, match="non-empty database"):
             init_database(mig_cfg)

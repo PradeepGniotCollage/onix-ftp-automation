@@ -269,6 +269,7 @@ class _FakeDb:
         self.state = _InMemoryState()
 
     def run_with_retry(self, fn: Any, operation_name: str = "") -> Any:
+        _ = operation_name
         return fn(_FakeConn(self.state))
 
 
@@ -282,9 +283,7 @@ def _make_app_cfg(
     email_test_mode: bool = True,
 ) -> AppConfig:
     return AppConfig(
-        db=DbConfig(
-            "127.0.0.1", 3306, "onix_tracking", "onix_app", "secret123456", 2, 5, 3, 0.01, 5
-        ),
+        db=DbConfig("127.0.0.1", 3306, "onix_tracking", "onix_app", "secret123456", 2, 5, 3, 0.01),
         ftp=FtpConfig(
             "ftp.test",
             21,
@@ -395,7 +394,7 @@ def test_build_pick_query_includes_sequence_and_preserves_modes() -> None:
     assert "FOR UPDATE SKIP LOCKED" not in build_pick_query("strict")
 
 
-def test_scan_and_register_orders_by_sequence_and_preserves_filename(tmp_path: Any) -> None:
+def test_scan_and_register_orders_by_sequence_and_preserves_filename() -> None:
     db = _FakeDb()
     old_t = datetime.now(UTC) - timedelta(hours=2)
     ftp_files = [
@@ -757,7 +756,6 @@ def _mysql_test_db() -> Any:
         connect_timeout=5,
         lock_retry_attempts=3,
         lock_retry_base_seconds=0.05,
-        migration_lock_timeout=5,
     )
     return DatabaseManager(cfg)
 
@@ -783,7 +781,7 @@ def _cleanup_mysql_tables(db: Any) -> None:
 
 
 @pytest.mark.mysql_integration
-def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None:
+def test_mysql_v008_schema_backfill_and_sequence_ordering() -> None:
     """Verify V008 columns/indexes/constraints, backfill, and real MySQL queue ordering."""
     import os
 
@@ -822,7 +820,7 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
                 run_id = int(cur.lastrowid)
 
                 rows = [
-                    # (name, mtime, seq)
+                    # Expected ordering tuples: filename, mtime, sequence
                     ("ONIX_010.zip", "2026-12-08 08:00:00", 10),
                     ("ONIX_002.zip", "2026-12-08 12:00:00", 2),
                     ("ONIX_001.zip", "2026-12-08 11:00:00", 1),
@@ -1195,7 +1193,6 @@ def test_smtp_no_internal_configured_blocks_gmail_and_fails(
 
 def test_internal_smtp_config_loading_and_partial_config_guard(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify Internal SMTP env loading and that partial config does not connect to any SMTP."""
@@ -1233,7 +1230,6 @@ def test_internal_smtp_config_loading_and_partial_config_guard(
 
 
 def test_internal_smtp_only_auth_failure_and_no_gmail_connection(
-    tmp_path: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify only mail.bookswagon.in is selected, no Gmail is attempted, and no real send."""

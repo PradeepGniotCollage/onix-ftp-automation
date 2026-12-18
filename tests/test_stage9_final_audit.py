@@ -35,6 +35,7 @@ def huge_error_parser(
     db_conn_factory: object,
 ) -> dict:
     """Return a >100 KB error message to verify no pipe deadlock and 4000-char truncation."""
+    _ = (item_path, item_type, idempotency_key, fencing_token, db_conn_factory)
     return {"status": "FAILED", "error_message": "E" * 120_000}
 
 
@@ -121,7 +122,7 @@ def test_audit_download_detects_remote_file_replaced_during_download(tmp_path: P
     conn = MagicMock()
     cur = conn.cursor.return_value
     cur.fetchone.return_value = (4, t1.replace(tzinfo=None), None)
-    db.run_with_retry.side_effect = lambda fn, operation_name="": fn(conn)
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
 
     ctx = StepContext(
         app_cfg=cfg,
@@ -162,7 +163,7 @@ def test_audit_verify_rejects_missing_audit_log(tmp_path: Path) -> None:
         [(10, "COMPLETED")],
         [],
     ]
-    db.run_with_retry.side_effect = lambda fn, operation_name="": fn(conn)
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
 
     ctx = StepContext(
         app_cfg=cfg,

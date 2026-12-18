@@ -1,7 +1,7 @@
 """Configuration loading for ONIX FTP Automation.
 
-Stage 1 implements FTP, dummy FTP, and storage path settings from environment/.env.
-Database, locking, validation, and component settings will be expanded in later stages.
+Loads and validates database, FTP/FTPS, storage, orchestrator, component, and alerting settings
+from environment variables.
 """
 
 from __future__ import annotations
@@ -93,7 +93,6 @@ class DbConfig:
     connect_timeout: int
     lock_retry_attempts: int
     lock_retry_base_seconds: float
-    migration_lock_timeout: int
     ssl_ca: str | None = None
     ssl_verify_identity: bool = True
 
@@ -119,12 +118,6 @@ class DbConfig:
             raise ConfigError("DB_USER is required")
         if not password:
             raise ConfigError("DB_PASSWORD is required")
-
-        raw_mig_lock_timeout = os.getenv("DB_MIGRATION_LOCK_TIMEOUT")
-        mig_lock_key = "DB_MIGRATION_LOCK_TIMEOUT"
-        if raw_mig_lock_timeout is None:
-            raw_mig_lock_timeout = os.getenv("MIGRATION_LOCK_TIMEOUT", "30")
-            mig_lock_key = "MIGRATION_LOCK_TIMEOUT"
 
         ssl_ca = os.getenv("DB_SSL_CA", "").strip() or None
         if ssl_ca is not None and not Path(ssl_ca).is_file():
@@ -152,7 +145,6 @@ class DbConfig:
                 "DB_LOCK_RETRY_BASE_SECONDS",
                 minimum=0.01,
             ),
-            migration_lock_timeout=_parse_int(raw_mig_lock_timeout, mig_lock_key, minimum=1),
             ssl_ca=ssl_ca,
             ssl_verify_identity=ssl_verify_identity,
         )
@@ -291,10 +283,10 @@ class OrchestratorConfig:
     network_backoff_cap: int = 3600
     strict_mode_max_block_minutes: int = 60
 
-    # Load and validate Stage 3 orchestrator settings from environment.
+    # Load and validate orchestrator settings from environment.
     @classmethod
     def from_env(cls) -> OrchestratorConfig:
-        """Load and validate Stage 3 orchestrator settings from environment."""
+        """Load and validate orchestrator settings from environment."""
         max_retries = _parse_int(os.getenv("MAX_RETRIES", "3"), "MAX_RETRIES", minimum=0)
         backoff_base = _parse_int(os.getenv("BACKOFF_BASE", "60"), "BACKOFF_BASE", minimum=1)
         backoff_cap = _parse_int(os.getenv("BACKOFF_CAP", "3600"), "BACKOFF_CAP", minimum=1)
@@ -902,8 +894,6 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "DB_CONNECT_TIMEOUT",
     "DB_LOCK_RETRY_ATTEMPTS",
     "DB_LOCK_RETRY_BASE_SECONDS",
-    "DB_MIGRATION_LOCK_TIMEOUT",
-    "MIGRATION_LOCK_TIMEOUT",
     "DB_ALLOWED_HOST",
     "DB_SSL_CA",
     "DB_SSL_VERIFY_IDENTITY",

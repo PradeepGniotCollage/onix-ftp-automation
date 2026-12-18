@@ -207,7 +207,7 @@ def test_p0_1_real_onix_sizes_and_single_component_routing(
 # ---------------------------------------------------------------------------
 # P0-2: FTP server without MLSD + TYPE I before SIZE + silent-zero guard
 # ---------------------------------------------------------------------------
-def _build_no_mlsd_server(tmp_path: Path, incoming: Path, port: int) -> object:
+def _build_no_mlsd_server(tmp_path: Path, _incoming: Path, port: int) -> object:
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.servers import FTPServer
 
@@ -386,6 +386,7 @@ def test_p0_2_silent_zero_guard_fires_alert_webhook(tmp_path: Path) -> None:
             return None
 
     def _fake_urlopen(req: object, timeout: float = 3.0) -> _Resp:
+        _ = timeout
         posted_payloads.append(json.loads(req.data.decode("utf-8")))  # type: ignore[attr-defined]
         return _Resp()
 
@@ -519,9 +520,7 @@ def _print_run_status_counts(db: DatabaseManager, label: str) -> dict[str, int]:
 
 
 @pytest.mark.mysql_integration
-def test_p0_3_ftp_down_3_cycles_no_stuck_running(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_p0_3_ftp_down_3_cycles_no_stuck_running(tmp_path: Path) -> None:
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
 

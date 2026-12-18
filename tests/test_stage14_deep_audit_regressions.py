@@ -38,7 +38,7 @@ from onix_automation.steps.verify import run_verify
 
 def _dummy_db_cfg() -> DbConfig:
     return DbConfig(
-        "127.0.0.1", 3306, "onix_tracking", "onix_app", "StrongPass!1234", 2, 5, 3, 0.01, 5
+        "127.0.0.1", 3306, "onix_tracking", "onix_app", "StrongPass!1234", 2, 5, 3, 0.01
     )
 
 
@@ -127,9 +127,6 @@ def test_config_and_alerts_validation(monkeypatch: pytest.MonkeyPatch, tmp_path:
     monkeypatch.delenv("DB_MIGRATOR_PASSWORD", raising=False)
     with pytest.raises(ConfigError, match="DB_MIGRATOR_PASSWORD is required"):
         DbConfig.from_env(prefer_migrator=True)
-
-    monkeypatch.setenv("DB_MIGRATION_LOCK_TIMEOUT", "45")
-    assert DbConfig.from_env().migration_lock_timeout == 45
 
     monkeypatch.setenv("ALERT_WEBHOOK_URL", "ftp://bad.example/hook")
     with pytest.raises(ConfigError, match="ALERT_WEBHOOK_URL"):
@@ -254,7 +251,7 @@ def test_cli_json_rejects_bool_and_verify_requires_all_rows() -> None:
     conn = MagicMock()
     conn.cursor.return_value = cur
     db = MagicMock()
-    db.run_with_retry.side_effect = lambda fn, operation_name="": fn(conn)
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
 
     from onix_automation.config import ComponentConfig
 
@@ -309,7 +306,7 @@ def test_cleanup_protects_queued_and_checks_actual_deletion(tmp_path: Path) -> N
     cur.fetchall.return_value = [(7, "SCHEDULED")]
     conn.cursor.return_value = cur
     db = MagicMock()
-    db.run_with_retry.side_effect = lambda fn, operation_name="": fn(conn)
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
 
     app_cfg = MagicMock()
     app_cfg.storage.download_dir = dl
@@ -380,7 +377,7 @@ def test_heartbeat_request_stop_suppresses_spurious_self_fence() -> None:
     assert not hb.lock_lost.is_set()
 
 
-def test_scheduler_midnight_grace_and_get_lock_null_fail_closed(tmp_path: Path) -> None:
+def test_scheduler_midnight_grace_and_get_lock_null_fail_closed() -> None:
     from onix_automation.config import EmailConfig, ScanScheduleConfig
 
     app_cfg = MagicMock()

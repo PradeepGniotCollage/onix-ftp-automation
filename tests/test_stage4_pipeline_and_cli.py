@@ -80,7 +80,6 @@ def _make_app_cfg(
             connect_timeout=5,
             lock_retry_attempts=3,
             lock_retry_base_seconds=0.05,
-            migration_lock_timeout=5,
         ),
         ftp=FtpConfig(
             host="127.0.0.1",
@@ -340,7 +339,7 @@ class InterruptingOnixAdapter(ComponentAdapter):
 
     worker_ref: Worker | None = None
 
-    def process_item(self, ctx: ItemContext) -> ItemResult:
+    def process_item(self, _ctx: ItemContext) -> ItemResult:
         if InterruptingOnixAdapter.worker_ref is not None:
             InterruptingOnixAdapter.worker_ref.request_shutdown()
         return ItemResult(status="SUCCESS", counts=[], records_processed=0)
@@ -635,7 +634,7 @@ def test_verify_rejects_when_latest_non_skipped_attempt_is_failed(tmp_path: Path
     cur.fetchone.side_effect = [("SUCCESS",), ("FAILED",)]
 
     db = MagicMock()
-    db.run_with_retry.side_effect = lambda fn, operation_name="": fn(conn)
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
     lock_mgr = MagicMock(spec=LockManager)
 
     ctx = StepContext(

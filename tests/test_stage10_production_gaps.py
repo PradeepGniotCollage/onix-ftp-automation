@@ -46,7 +46,7 @@ def _free_port() -> int:
 # ---------------------------------------------------------------------------
 # Area 1: FTP Source Changed Before First Download
 # ---------------------------------------------------------------------------
-def test_gap1_dedupe_key_and_content_identity_scenarios(tmp_path: Path) -> None:
+def test_gap1_dedupe_key_and_content_identity_scenarios() -> None:
     t1 = datetime(2026, 12, 7, 10, 0, 0, tzinfo=UTC)
     t2 = datetime(2026, 12, 7, 10, 0, 5, tzinfo=UTC)
 
@@ -187,7 +187,7 @@ def test_gap2_disk_full_enospc_win112_cleanup_and_preservation(
 
     def _make_ctx() -> StepContext:
         db = MagicMock()
-        db.run_with_retry.side_effect = lambda fn, operation_name="": fn(MagicMock())
+        db.run_with_retry.side_effect = lambda fn, **_kw: fn(MagicMock())
         return StepContext(
             app_cfg=cfg,
             db=db,

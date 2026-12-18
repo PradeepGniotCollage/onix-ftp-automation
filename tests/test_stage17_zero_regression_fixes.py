@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from scripts.dummy_ftp_server import DummyFtpConfig, build_ftp_server
 
-from onix_automation.alerts import clear_alert_dedupe_cache, send_alert_webhook
+from onix_automation.alerts import send_alert_webhook
 from onix_automation.config import AppConfig, OperationalConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.email_notifier import (
@@ -34,9 +34,9 @@ from onix_automation.scanner import create_automation_run
 from onix_automation.scheduler import ScheduledFtpScanner
 from onix_automation.steps.onix_validate import (
     identify_and_validate_onix_zip,
-    validate_onix_xml_bytes,
 )
 from onix_automation.worker import Worker
+from tests.helpers import clear_alert_dedupe_cache, validate_onix_xml_bytes
 
 
 def _free_port() -> int:
@@ -263,7 +263,7 @@ def test_issue8_webhook_dedupe_and_failure_safety() -> None:
         def __exit__(self, *args: object) -> None:
             pass
 
-    def _ok_urlopen(req: object, timeout: float = 3.0) -> _Resp:
+    def _ok_urlopen(_req: object, timeout: float = 3.0) -> _Resp:
         calls.append(str(timeout))
         return _Resp()
 
@@ -437,6 +437,7 @@ def test_mysql_issue1_stale_running_and_lock_recovery_without_queued_files(
                 pass
 
         def _cap_hook(req: object, timeout: float = 3.0) -> _Ok:
+            _ = timeout
             webhooks.append(req.data.decode("utf-8"))  # type: ignore[attr-defined]
             return _Ok()
 
@@ -504,7 +505,7 @@ def test_mysql_issue4_sigterm_does_not_increment_retry_count(
         run_id, run_ref = create_automation_run(db)
         worker = Worker(cfg, db)
 
-        def _aborting_download(*args: object, **kwargs: object) -> None:
+        def _aborting_download(*_args: object, **_kwargs: object) -> None:
             worker.request_shutdown()
             raise RetryableError("aborted by shutdown")
 

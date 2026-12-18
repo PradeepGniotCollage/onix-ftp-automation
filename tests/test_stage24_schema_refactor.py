@@ -122,9 +122,7 @@ def test_schema_and_identifier_mapping_completeness() -> None:
 
 
 def test_upgrade_and_rollback_safety_guards(tmp_path: Path) -> None:
-    cfg = DbConfig(
-        "127.0.0.1", 3306, "onix_tracking_test", "mig", "SuperSecret!123", 2, 5, 3, 0.1, 5
-    )
+    cfg = DbConfig("127.0.0.1", 3306, "onix_tracking_test", "mig", "SuperSecret!123", 2, 5, 3, 0.1)
     cmd = build_sanitized_mysqldump_cmd(cfg, tmp_path / "bkp.sql", mysqldump_bin="mysqldump")
     assert all("SuperSecret!123" not in arg for arg in cmd)
     assert f"--result-file={tmp_path / 'bkp.sql'}" in cmd
@@ -144,7 +142,7 @@ def test_upgrade_and_rollback_safety_guards(tmp_path: Path) -> None:
 def test_upgrade_prechecks_fail_when_daemon_active_or_running_rows(tmp_path: Path) -> None:
     from scripts.upgrade_schema import _verify_upgrade_preconditions
 
-    cfg = DbConfig("127.0.0.1", 3306, "onix_test", "mig", "Secret!123", 2, 5, 3, 0.1, 5)
+    cfg = DbConfig("127.0.0.1", 3306, "onix_test", "mig", "Secret!123", 2, 5, 3, 0.1)
     cur = MagicMock()
     # Active global lock -> must abort
     cur.fetchall.side_effect = [
@@ -227,7 +225,6 @@ def test_mysql_schema_parity_and_binary_uppercase_columns() -> None:
                     connect_timeout=5,
                     lock_retry_attempts=3,
                     lock_retry_base_seconds=0.1,
-                    migration_lock_timeout=5,
                 )
             )
         cur.close()

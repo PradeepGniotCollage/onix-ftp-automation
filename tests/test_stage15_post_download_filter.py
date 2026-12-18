@@ -545,7 +545,7 @@ def test_mysql_excluded_crash_recovery_after_local_archive_and_remote_action(
         run1_id, run1_ref = create_automation_run(db)
         orig_release = LockManager.release_lock
 
-        def _crash_on_skip(self_lm: LockManager, conn: object, token: int) -> bool:
+        def _crash_on_skip(_self_lm: LockManager, _conn: object, _token: int) -> bool:
             raise RuntimeError("simulated crash before SKIPPED commit")
 
         with (

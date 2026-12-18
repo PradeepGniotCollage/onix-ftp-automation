@@ -74,7 +74,6 @@ def _make_cfg(
             connect_timeout=5,
             lock_retry_attempts=3,
             lock_retry_base_seconds=0.05,
-            migration_lock_timeout=5,
         ),
         ftp=FtpConfig(
             "127.0.0.1",

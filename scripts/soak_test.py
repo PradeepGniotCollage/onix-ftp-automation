@@ -119,7 +119,6 @@ def _build_soak_config(
             connect_timeout=5,
             lock_retry_attempts=3,
             lock_retry_base_seconds=0.05,
-            migration_lock_timeout=10,
         ),
         ftp=FtpConfig(
             host="127.0.0.1",
@@ -246,7 +245,6 @@ def run_soak(
             connect_timeout=5,
             lock_retry_attempts=3,
             lock_retry_base_seconds=0.05,
-            migration_lock_timeout=10,
         )
         init_database(mig_cfg)
     db = DatabaseManager(cfg.db)

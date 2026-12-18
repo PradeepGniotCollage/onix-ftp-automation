@@ -53,7 +53,6 @@ class ScanResult:
     newly_registered: int
     skipped_unstable: int
     already_registered: int
-    total_entries_seen: int = 0
     clock_skew_count: int = 0
     registered_files: tuple[RegisteredFileSummary, ...] = ()
     failed_registrations: tuple[RegistrationFailure, ...] = ()
@@ -251,7 +250,6 @@ def scan_and_register(
             0,
             0,
             0,
-            total_entries_seen=len(first_entries),
             clock_skew_count=0,
             ignored_entries=tuple(ignored_first),
         )
@@ -487,7 +485,6 @@ def scan_and_register(
         newly_registered=newly_registered,
         skipped_unstable=skipped_unstable,
         already_registered=already_registered,
-        total_entries_seen=len(second_entries),
         clock_skew_count=clock_skew_count,
         registered_files=tuple(registered_files),
         failed_registrations=tuple(failed_registrations),

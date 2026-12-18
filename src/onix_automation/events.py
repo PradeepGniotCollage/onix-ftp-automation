@@ -64,6 +64,7 @@ def record_event(
     run_id: int | None = None,
 ) -> None:
     """Insert an immutable event row into tab_file_history using UTC_TIMESTAMP()."""
+    _ = process_id
     cur.execute(
         f"INSERT INTO {TAB_FILE_HISTORY} "
         "(FILE_ID, RUN_ID, KIND, NAME, STARTED_AT, MESSAGE) "

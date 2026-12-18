@@ -109,6 +109,7 @@ def python_subproc_helper(
     fencing_token: int,
     db_conn_factory: object,
 ) -> dict[str, object]:
+    _ = (item_path, item_type, idempotency_key, fencing_token, db_conn_factory)
     p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
     try:
         p.wait(timeout=0.5)
@@ -312,7 +313,7 @@ def test_item9_ftp_client_invalid_dates_mlst_size_and_stat_network_error() -> No
 def test_item12_heartbeat_unexpected_exception_triggers_self_fence() -> None:
     on_fence = MagicMock()
     hb = HeartbeatThread(
-        db_cfg=DbConfig("127.0.0.1", 3306, "onix_tracking_stage2_test", "u", "p", 1, 5, 1, 0.1, 5),
+        db_cfg=DbConfig("127.0.0.1", 3306, "onix_tracking_stage2_test", "u", "p", 1, 5, 1, 0.1),
         worker_id="w1",
         fencing_token=1,
         process_id=1,

@@ -126,9 +126,9 @@ def _set_mtime(path: Path, timestamp: float) -> None:
     os.utime(path, (timestamp, timestamp))
 
 
-# Generate the full suite of Stage 1 dummy test files in target_dir.
+# Generate the full suite of dummy test files in target_dir.
 def generate_dummy_files(target_dir: Path, clean: bool = False) -> list[Path]:
-    """Generate the full suite of Stage 1 dummy test files in target_dir.
+    """Generate the full suite of dummy test files in target_dir.
 
     Normal test files receive an mtime 120 seconds in the past so they are immediately
     stable; `still_uploading.zip` keeps a fresh mtime (`now`) to simulate an active upload.

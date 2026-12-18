@@ -25,10 +25,6 @@ class LockLostError(OnixAutomationError):
     """Raised when the worker loses ownership or fencing token of the global lock."""
 
 
-class MigrationError(OnixAutomationError):
-    """Raised when schema migration validation, locking, or execution fails."""
-
-
 class DatabaseError(RetryableError):
     """Raised for transient MySQL connectivity or lock/deadlock errors."""
 

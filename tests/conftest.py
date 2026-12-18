@@ -66,7 +66,6 @@ def _ensure_test_db_initialized() -> None:
         connect_timeout=5,
         lock_retry_attempts=3,
         lock_retry_base_seconds=0.1,
-        migration_lock_timeout=10,
     )
     with contextlib.suppress(Exception):
         conn = mysql.connector.connect(

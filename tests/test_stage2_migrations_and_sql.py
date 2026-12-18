@@ -89,7 +89,6 @@ def _dummy_db_cfg() -> DbConfig:
         connect_timeout=5,
         lock_retry_attempts=3,
         lock_retry_base_seconds=0.01,
-        migration_lock_timeout=5,
     )
 
 
@@ -144,7 +143,13 @@ def test_database_manager_ping_utc_reconnect_and_unique_pool_names() -> None:
             pool_cls.call_args_list[0].kwargs["pool_name"]
             != (pool_cls.call_args_list[1].kwargs["pool_name"])
         )
-        assert mgr1.ping() is True
+        with mgr1.connection() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT 1")
+                assert cur.fetchone() == (1,)
+            finally:
+                cur.close()
         assert mgr2 is not None
 
     mock_conn.reconnect.assert_called_once_with(attempts=1, delay=0)
@@ -163,7 +168,7 @@ def test_database_manager_retries_on_lock_timeout_and_deadlock(errno: int) -> No
 
     attempts = {"count": 0}
 
-    def op(conn: Any) -> str:
+    def op(_conn: Any) -> str:
         attempts["count"] += 1
         if attempts["count"] < 3:
             raise MySQLError(msg="transient lock error", errno=errno)
@@ -188,7 +193,7 @@ def test_database_manager_no_blind_replay_on_commit_disconnect() -> None:
 
     calls = {"count": 0}
 
-    def op(conn: Any) -> str:
+    def op(_conn: Any) -> str:
         calls["count"] += 1
         return "done"
 
@@ -314,7 +319,6 @@ def _mysql_cfg_from_env(
         connect_timeout=5,
         lock_retry_attempts=3,
         lock_retry_base_seconds=0.05,
-        migration_lock_timeout=5,
     )
 
 
@@ -330,7 +334,6 @@ def test_mysql_integration_schema_and_uppercase_columns() -> None:
 
     app_cfg = _mysql_cfg_from_env("DB_USER", "DB_PASSWORD")
     db = DatabaseManager(app_cfg)
-    assert db.ping() is True
 
     with db.connection() as conn:
         cur = conn.cursor()

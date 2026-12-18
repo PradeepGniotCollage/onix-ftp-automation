@@ -510,7 +510,7 @@ def test_mysql_non_xml_ftp_failure_retry_and_crash_recovery(
         run2_id, run2_ref = create_automation_run(db)
         orig_release = LockManager.release_lock
 
-        def _crash_on_skip(self_lm: LockManager, conn: object, token: int) -> bool:
+        def _crash_on_skip(_self_lm: LockManager, _conn: object, _token: int) -> bool:
             raise RuntimeError("crash before SKIPPED commit")
 
         with (

@@ -115,18 +115,6 @@ class DatabaseManager:
             with contextlib.suppress(MySQLError):
                 conn.close()
 
-    # Check if the database is reachable with SELECT 1.
-    def ping(self) -> bool:
-        """Check whether the database is reachable and responds to SELECT 1."""
-        with self.connection() as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute("SELECT 1")
-                row = cur.fetchone()
-                return row is not None and row[0] == 1
-            finally:
-                cur.close()
-
     # Execute a transactional operation with bounded retry on deadlocks/timeouts.
     def run_with_retry(
         self,

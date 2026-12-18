@@ -192,8 +192,9 @@ def test_issue3_hold_and_worker_lost_email_alerts_dedupe_and_smtp_failure(
     """HOLD and WORKER_LOST send deduped email alerts; missing config logs warning."""
     import logging
 
-    from onix_automation.alerts import clear_alert_dedupe_cache, send_event_alert_email
+    from onix_automation.alerts import send_event_alert_email
     from onix_automation.config import EmailConfig
+    from tests.helpers import clear_alert_dedupe_cache
 
     clear_alert_dedupe_cache()
     sink: list[dict] = []
@@ -294,9 +295,7 @@ def test_issue3_hold_and_worker_lost_email_alerts_dedupe_and_smtp_failure(
         )
 
 
-def test_issue4_db_error_classification_and_run_once_isolation(
-    tmp_path: pytest.TempPathFactory,
-) -> None:
+def test_issue4_db_error_classification_and_run_once_isolation() -> None:
     """Transient DB errors retry; permanent errors raise PermanentDatabaseError."""
     import contextlib
     from datetime import UTC, datetime
@@ -316,7 +315,7 @@ def test_issue4_db_error_classification_and_run_once_isolation(
 
     class _FakeDb(DatabaseManager):
         def __init__(self, attempts: int = 3) -> None:
-            self.cfg = DbConfig("127.0.0.1", 3306, "t", "u", "p", 1, 5, attempts, 0.0, 5)
+            self.cfg = DbConfig("127.0.0.1", 3306, "t", "u", "p", 1, 5, attempts, 0.0)
             self.calls = 0
 
         @contextlib.contextmanager
@@ -367,7 +366,7 @@ def test_issue4_db_error_classification_and_run_once_isolation(
     # 5. One registration failure does not stop registration of unrelated files
     class _RegDb(DatabaseManager):
         def __init__(self) -> None:
-            self.cfg = DbConfig("127.0.0.1", 3306, "t", "u", "p", 1, 5, 1, 0.0, 5)
+            self.cfg = DbConfig("127.0.0.1", 3306, "t", "u", "p", 1, 5, 1, 0.0)
             self.inserted: list[str] = []
 
         @contextlib.contextmanager
@@ -513,7 +512,7 @@ def test_issue6_silent_exception_suppression_removed_and_logged(
 
     call_idx = {"n": 0}
 
-    def _run_with_retry(fn, *, operation_name="op"):
+    def _run_with_retry(_fn, *, operation_name="op"):
         call_idx["n"] += 1
         if operation_name.endswith("_prepare_items"):
             return [(100, "item.upd", "UPD", "item.upd", "h1", "c1")]
@@ -524,7 +523,7 @@ def test_issue6_silent_exception_suppression_removed_and_logged(
     db.run_with_retry.side_effect = _run_with_retry
 
     class _BoomAdapter(ComponentAdapter):
-        def process_item(self, ctx) -> ItemResult:
+        def process_item(self, _ctx) -> ItemResult:
             raise ValueError("original parser boom")
 
     ctx = StepContext(
@@ -576,7 +575,7 @@ def test_issue7_consistent_found_rows_pooled_and_direct(
     from onix_automation.config import DbConfig
     from onix_automation.db import _conn_kwargs
 
-    cfg = DbConfig("127.0.0.1", 3306, "onix_tracking_stage2_test", "u", "p", 1, 5, 1, 0.0, 5)
+    cfg = DbConfig("127.0.0.1", 3306, "onix_tracking_stage2_test", "u", "p", 1, 5, 1, 0.0)
     assert ClientFlag.FOUND_ROWS in _conn_kwargs(cfg)["client_flags"]
 
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":

@@ -5,7 +5,6 @@ from __future__ import annotations
 import codecs
 import csv
 import html.entities
-import io
 import logging
 import re
 import zipfile
@@ -153,44 +152,6 @@ def _inspect_non_xml_text(prefix: bytes, *, total_size: int) -> tuple[bool, bool
             return False, False, True
 
     return False, False, False
-
-
-def _has_disallowed_xml_decl_streaming(file_path: Path, chunk_size: int = 65536) -> bool:
-    """Scan file in bounded chunks for <!DOCTYPE or <!ENTITY without loading full file."""
-    overlap = b""
-    with file_path.open("rb") as fh:
-        while True:
-            chunk = fh.read(chunk_size)
-            if not chunk:
-                break
-            window = overlap + chunk
-            if _DISALLOWED_XML_DECL_RE.search(window):
-                return True
-            overlap = window[-32:]
-    return False
-
-
-class _LeadingStripStream:
-    """Streaming binary file wrapper that strips leading UTF-8 BOM and whitespace."""
-
-    def __init__(self, raw_fh: Any) -> None:
-        self._fh = raw_fh
-        self._stripped = False
-
-    def read(self, size: int = -1) -> bytes:
-        if self._stripped:
-            return self._fh.read(size)
-        while True:
-            chunk = self._fh.read(size if size and size > 0 else 65536)
-            if not chunk:
-                self._stripped = True
-                return b""
-            if chunk.startswith(b"\xef\xbb\xbf"):
-                chunk = chunk[3:]
-            chunk = chunk.lstrip(b" \t\r\n")
-            if chunk:
-                self._stripped = True
-                return chunk
 
 
 def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:
@@ -514,14 +475,6 @@ def _validate_onix_xml_stream(
         ),
         parsed.bytes_read,
     )
-
-
-def validate_onix_xml_bytes(raw_bytes: bytes, *, entry_name: str) -> OnixFileInfo:
-    """Safely stream-parse and validate a single .add or .upd byte payload as ONIX XML."""
-    if not raw_bytes or not raw_bytes.strip():
-        raise NonRetryableError(f"ONIX file {entry_name!r} is empty")
-    info, _ = _validate_onix_xml_stream(io.BytesIO(raw_bytes), entry_name=entry_name)
-    return info
 
 
 def identify_and_validate_onix_zip(

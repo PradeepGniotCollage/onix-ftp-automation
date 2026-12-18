@@ -65,7 +65,7 @@ def test_h1_large_ftp_scan_batches_known_keys_and_warns_count(
     lookup_calls = {"count": 0}
     register_calls = {"count": 0}
 
-    def _run_with_retry(fn, operation_name=""):  # type: ignore[no-untyped-def]
+    def _run_with_retry(_fn, operation_name=""):  # type: ignore[no-untyped-def]
         if operation_name == "lookup_known_dedupe_keys":
             idx = lookup_calls["count"]
             lookup_calls["count"] += 1
@@ -170,7 +170,7 @@ def test_h5_download_missing_remote_file_after_transfer_cleans_part(tmp_path: Pa
     conn = MagicMock()
     cur = conn.cursor.return_value
     cur.fetchone.return_value = (4, t1.replace(tzinfo=None), None)
-    db.run_with_retry.side_effect = lambda fn, operation_name="": fn(conn)
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
 
     ctx = StepContext(
         app_cfg=cfg,

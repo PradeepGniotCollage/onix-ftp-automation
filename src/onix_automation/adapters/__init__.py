@@ -1,1 +1,1 @@
-"""Component adapter interfaces and implementations (Stage 4)."""
+"""Component adapter interfaces and implementations."""

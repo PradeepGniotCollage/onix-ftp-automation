@@ -20,7 +20,7 @@ from scripts.dummy_ftp_server import DummyFtpConfig, build_ftp_server
 
 from onix_automation.adapters.base import ItemContext
 from onix_automation.adapters.python_service import PythonServiceAdapter
-from onix_automation.alerts import clear_alert_dedupe_cache, send_event_alert_email
+from onix_automation.alerts import send_event_alert_email
 from onix_automation.cleanup import run_cleanup
 from onix_automation.config import (
     AppConfig,
@@ -41,9 +41,9 @@ from onix_automation.scheduler import ScheduledFtpScanner
 from onix_automation.steps.onix_validate import (
     detect_onix_xml_file,
     identify_and_validate_onix_zip,
-    validate_onix_xml_bytes,
 )
 from onix_automation.worker import Worker
+from tests.helpers import clear_alert_dedupe_cache, validate_onix_xml_bytes
 from tests.test_stage18_bugfixes import _cleanup_db, _free_port, _make_cfg
 
 
@@ -66,6 +66,7 @@ def _failing_py_parser(
     fencing_token: int,
     db_conn_factory: Any,
 ) -> dict[str, Any]:
+    _ = (item_path, item_type, idempotency_key, fencing_token, db_conn_factory)
     raise RuntimeError("boom from child parser")
 
 
@@ -77,6 +78,7 @@ def _slow_py_parser(
     fencing_token: int,
     db_conn_factory: Any,
 ) -> dict[str, Any]:
+    _ = (item_path, item_type, idempotency_key, fencing_token, db_conn_factory)
     time.sleep(10)
     return {"status": "SUCCESS", "records_processed": 1}
 
@@ -96,7 +98,7 @@ def test_b10_poll_default_and_retry_at_wake_window() -> None:
     assert _compute_daemon_wait_seconds(db, 60) == 60.0
 
 
-def test_b30_clock_skew_sends_email_and_auto_offset(tmp_path: Path) -> None:
+def test_b30_clock_skew_sends_email_and_auto_offset() -> None:
     clear_alert_dedupe_cache()
     future_dt = datetime.now(UTC) + timedelta(minutes=10)
     ftp_cfg = FtpConfig(
@@ -163,7 +165,7 @@ def test_b30_clock_skew_sends_email_and_auto_offset(tmp_path: Path) -> None:
     assert mock_em.call_args.kwargs["event_type"] == "FTP_CLOCK_SKEW"
 
 
-def test_b31_unexpected_files_ignored_and_alerted_with_recursive_dirs(tmp_path: Path) -> None:
+def test_b31_unexpected_files_ignored_and_alerted_with_recursive_dirs() -> None:
     clear_alert_dedupe_cache()
     from onix_automation.ftp_client import RemoteFileInfo
 
@@ -311,7 +313,6 @@ def test_b32_db_ssl_ca_and_production_validation(
         connect_timeout=10,
         lock_retry_attempts=3,
         lock_retry_base_seconds=0.1,
-        migration_lock_timeout=10,
         ssl_ca=str(ca_file),
         ssl_verify_identity=True,
     )
@@ -585,7 +586,7 @@ def test_b42_db_pool_exhaustion_waits_and_recovers() -> None:
         PoolError("exhausted 2"),
         mock_conn,
     ]
-    cfg = DbConfig("127.0.0.1", 3306, "db", "u", "p", 5, 2, 3, 0.05, 5)
+    cfg = DbConfig("127.0.0.1", 3306, "db", "u", "p", 5, 2, 3, 0.05)
     with patch("onix_automation.db.pooling.MySQLConnectionPool", return_value=mock_pool):
         mgr = DatabaseManager(cfg)
         with mgr.connection() as conn:
