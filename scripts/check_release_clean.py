@@ -13,6 +13,7 @@ FORBIDDEN_NAMES = {
     ".env",
     ".venv",
     "venv",
+    ".vscode",
     ".git",
     "storage",
     "__pycache__",
@@ -95,6 +96,18 @@ def build_release_archive(repo_root: Path, output_zip: Path) -> Path:
     return output_zip
 
 
+def build_git_archive(repo_root: Path, output_zip: Path, ref: str = "HEAD") -> Path:
+    """Create a release ZIP directly from committed git *ref* via ``git archive``."""
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "-C", str(repo_root), "archive", "--format=zip", f"--output={output_zip}", ref],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return output_zip
+
+
 # Main command-line entry point for running this tool.
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate release cleanliness")
@@ -105,6 +118,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Build a clean release ZIP from git ls-files and validate it",
     )
+    parser.add_argument(
+        "--git-archive",
+        type=Path,
+        default=None,
+        help="Build a clean release ZIP from committed git HEAD using git archive and validate it",
+    )
     args = parser.parse_args(argv)
 
     root = Path(__file__).resolve().parent.parent
@@ -113,8 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: Forbidden files tracked in git: {bad}", file=sys.stderr)
         return 1
     dockerignore = (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
-    if ".env" not in dockerignore or ".venv/" not in dockerignore:
-        print("ERROR: .dockerignore must exclude .env and .venv/", file=sys.stderr)
+    if ".env" not in dockerignore or ".venv/" not in dockerignore or "venv/" not in dockerignore:
+        print("ERROR: .dockerignore must exclude .env, .venv/, and venv/", file=sys.stderr)
         return 1
 
     if args.build_archive is not None:
@@ -122,6 +141,13 @@ def main(argv: list[str] | None = None) -> int:
         bad_built = check_release_archive(args.build_archive)
         if bad_built:
             print(f"ERROR: Built release archive invalid: {bad_built}", file=sys.stderr)
+            return 1
+
+    if args.git_archive is not None:
+        build_git_archive(root, args.git_archive)
+        bad_git = check_release_archive(args.git_archive)
+        if bad_git:
+            print(f"ERROR: Git release archive invalid: {bad_git}", file=sys.stderr)
             return 1
 
     if args.archive is not None:

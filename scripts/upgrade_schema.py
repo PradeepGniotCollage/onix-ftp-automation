@@ -56,9 +56,9 @@ V005_SQL_PATH = PROJECT_ROOT / "db" / "upgrade" / "V005__naming_and_scan_counter
 V005_ROLLBACK_SQL_PATH = (
     PROJECT_ROOT / "db" / "upgrade" / "V005__naming_and_scan_counters_rollback.sql"
 )
-BASELINE_PATH = PROJECT_ROOT / "db" / "schema" / "baseline_v001_v003.json"
-MAPPING_PATH = PROJECT_ROOT / "db" / "schema" / "identifier_mapping.json"
-MIGRATIONS_DIR = PROJECT_ROOT / "db" / "migrations"
+BASELINE_PATH = PROJECT_ROOT / "db" / "legacy" / "baseline_v001_v003.json"
+MAPPING_PATH = PROJECT_ROOT / "db" / "legacy" / "identifier_mapping.json"
+MIGRATIONS_DIR = PROJECT_ROOT / "db" / "legacy"
 
 FINAL_EXPECTED_COLUMN_COUNTS: dict[str, int] = {
     "tab_scan": 13,

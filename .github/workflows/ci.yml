@@ -41,7 +41,7 @@ jobs:
       - name: Lint and format check
         run: |
           ruff check src tests scripts
-          black --check .
+          ruff format --check .
 
       - name: Generate ephemeral CI test credentials
         run: |

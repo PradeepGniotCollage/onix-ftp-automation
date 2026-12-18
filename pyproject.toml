@@ -6,8 +6,24 @@ build-backend = "setuptools.build_meta"
 name = "onix-ftp-automation"
 version = "0.1.0"
 description = "Production-grade ONIX FTP Automation service with MySQL 8 tracking and global DB locking."
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 readme = "README.md"
+dependencies = [
+    "mysql-connector-python==9.1.0",
+    "python-dotenv==1.2.2",
+    "defusedxml==0.7.1",
+    "tzdata==2024.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.4",
+    "pytest-cov==7.1.0",
+    "ruff==0.8.4",
+    "pyftpdlib==2.0.1",
+    "pyOpenSSL==24.3.0",
+    "vulture==2.16",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

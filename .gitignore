@@ -1,4 +1,6 @@
 .venv/
+venv/
+.vscode/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -9,6 +11,8 @@ storage/
 *.log
 *.part
 .coverage
+.coverage.*
+coverage.xml
 dist/
 build/
 *.egg-info/

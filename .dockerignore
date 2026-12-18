@@ -3,6 +3,7 @@
 !.env.example
 .venv/
 venv/
+.vscode/
 storage/
 tests/
 __pycache__/
