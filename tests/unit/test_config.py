@@ -972,8 +972,15 @@ def test_sftp_protocol_config_and_production_host_key_validation(
     with pytest.raises(ConfigError, match="SFTP_ALLOW_UNKNOWN_HOST_KEY"):
         AppConfig.from_env()
 
+    monkeypatch.setenv("FTP_PROTOCOL", "sftp")
+    monkeypatch.setenv("FTP_PORT", "21222")
     monkeypatch.setenv("SFTP_ALLOW_UNKNOWN_HOST_KEY", "false")
     monkeypatch.setenv("SFTP_HOST_KEY_FINGERPRINT", "SHA256:abc123")
+    monkeypatch.delenv("FTP_POST_DOWNLOAD_MTIME_CHECK", raising=False)
     cfg_prod = AppConfig.from_env()
     assert cfg_prod.ftp.protocol == "sftp"
     assert cfg_prod.ftp.sftp_host_key_fingerprint == "SHA256:abc123"
+    assert cfg_prod.ftp.post_download_mtime_check is False
+
+    monkeypatch.setenv("FTP_POST_DOWNLOAD_MTIME_CHECK", "true")
+    assert AppConfig.from_env().ftp.post_download_mtime_check is True

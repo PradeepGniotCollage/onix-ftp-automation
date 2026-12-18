@@ -177,6 +177,7 @@ class FtpConfig:
     sftp_host_key_fingerprint: str | None = None
     sftp_known_hosts_file: str | None = None
     sftp_allow_unknown_host_key: bool = False
+    post_download_mtime_check: bool = True
 
     # Load and validate FTP configuration from environment variables.
     @classmethod
@@ -253,6 +254,11 @@ class FtpConfig:
             os.getenv("SFTP_ALLOW_UNKNOWN_HOST_KEY", "false"),
             "SFTP_ALLOW_UNKNOWN_HOST_KEY",
         )
+        raw_post_mtime = os.getenv("FTP_POST_DOWNLOAD_MTIME_CHECK", "auto").strip().lower()
+        if raw_post_mtime == "auto":
+            post_mtime_check = protocol != "sftp"
+        else:
+            post_mtime_check = _parse_bool(raw_post_mtime, "FTP_POST_DOWNLOAD_MTIME_CHECK")
 
         return cls(
             host=host,
@@ -297,6 +303,7 @@ class FtpConfig:
             sftp_host_key_fingerprint=sftp_fp,
             sftp_known_hosts_file=sftp_kh,
             sftp_allow_unknown_host_key=sftp_allow_unknown,
+            post_download_mtime_check=post_mtime_check,
         )
 
 
@@ -947,6 +954,7 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "SFTP_HOST_KEY_FINGERPRINT",
     "SFTP_KNOWN_HOSTS_FILE",
     "SFTP_ALLOW_UNKNOWN_HOST_KEY",
+    "FTP_POST_DOWNLOAD_MTIME_CHECK",
     "FTP_TIMEOUT",
     "FTP_TIME_SOURCE",
     "FTP_LIST_TIMEZONE",

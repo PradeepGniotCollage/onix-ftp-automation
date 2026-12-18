@@ -152,7 +152,8 @@ def run_download(ctx: StepContext) -> int | None:
             if post_stat.modified_at is not None
             else None
         )
-        if post_stat.size != reg_size or post_mtime_naive != reg_mtime:
+        check_post_mtime = getattr(ctx.app_cfg.ftp, "post_download_mtime_check", True)
+        if post_stat.size != reg_size or (check_post_mtime and post_mtime_naive != reg_mtime):
             raise SkipProcessOutcome(
                 reason=(
                     f"Remote file changed during download "

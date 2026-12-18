@@ -718,6 +718,20 @@ class Worker:
         current_step_name: str | None = None
 
         try:
+            logger.info(
+                "Processing file_id=%s (%s, size=%s bytes)",
+                ctx.file_id,
+                ctx.remote_file_name,
+                ctx.expected_file_size,
+            )
+
+            logger.info(
+                "Processing file_id=%s (%s, size=%s bytes)",
+                ctx.file_id,
+                ctx.remote_file_name,
+                ctx.expected_file_size,
+            )
+
             # Query prior SUCCESS steps for resume check:
             # a step is done only if its latest non-SKIPPED attempt is SUCCESS
             # and is not older than the latest successful DOWNLOAD.
@@ -939,6 +953,7 @@ class Worker:
             self.db.run_with_retry(_complete, operation_name="mark_completed")
             finalized = True
             outcome = "COMPLETED"
+            logger.info("Completed file_id=%s (%s)", ctx.file_id, ctx.remote_file_name)
             try:
                 self._post_success_housekeeping(ctx, already_archived=archived_path is not None)
             except Exception as hk_exc:
