@@ -52,7 +52,7 @@ def _cleanup_db(db: DatabaseManager) -> None:
             cur.execute("DELETE FROM tab_update_logs")
             cur.execute("DELETE FROM tab_file_items")
             cur.execute("DELETE FROM tab_file_history")
-            cur.execute("DELETE FROM tab_fto_files")
+            cur.execute("DELETE FROM tab_ftp_files")
             cur.execute("DELETE FROM tab_scan")
             cur.execute(
                 "UPDATE tab_app_locks SET STATUS = 'RELEASED', FILE_ID = NULL, "
@@ -401,11 +401,11 @@ def test_mysql_issue1_stale_running_and_lock_recovery_without_queued_files(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, DEDUPE_KEY, FILE_STATUS, STATUS, "
                 "started_at, heartbeat_at) "
                 "VALUES (%s, '/incoming/crashed.upd.zip', 100, %s, "
-                "'QUEUED', 'RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND), "
+                "'SCHEDULED', 'RUNNING', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND), "
                 "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 600 SECOND))",
                 (run_id, "k" * 64),
             )
@@ -451,7 +451,7 @@ def test_mysql_issue1_stale_running_and_lock_recovery_without_queued_files(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS FROM tab_fto_files WHERE FILE_ID = %s", (fid,))
+            cur.execute("SELECT STATUS FROM tab_ftp_files WHERE FILE_ID = %s", (fid,))
             assert cur.fetchone() == ("FAILED",)
             cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
@@ -514,7 +514,7 @@ def test_mysql_issue4_sigterm_does_not_increment_retry_count(
         assert summary.interrupted is True
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS, RETRIES FROM tab_fto_files")
+            cur.execute("SELECT STATUS, RETRIES FROM tab_ftp_files")
             assert cur.fetchone() == ("FAILED", 0)
             cur.close()
     finally:
@@ -579,7 +579,7 @@ def test_mysql_issue6_and_13_remote_action_skipped_safe_default_and_auto_skip_ev
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS FROM tab_fto_files")
+            cur.execute("SELECT STATUS FROM tab_ftp_files")
             assert cur.fetchone() == ("SKIPPED",)
             # Issue 13: automatic skip uses STEP_SKIPPED, NOT SKIPPED_BY_OPERATOR
             cur.execute(

@@ -346,11 +346,11 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, "
                 "REMOTE_MTIME, CHECKSUM, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                 "VALUES (%s, '/incoming/ONIX_Daily_001.zip', %s, "
-                "%s, %s, 'QUEUED', 'SCHEDULED', 0, 3, %s)",
+                "%s, %s, 'SCHEDULED', 'SCHEDULED', 0, 3, %s)",
                 (
                     run1_id,
                     zip_path.stat().st_size,
@@ -369,7 +369,7 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS FROM tab_fto_files WHERE FILE_ID = %s", (fid,))
+            cur.execute("SELECT STATUS FROM tab_ftp_files WHERE FILE_ID = %s", (fid,))
             assert cur.fetchone()[0] == "HOLD"
             cur.close()
 
@@ -382,11 +382,11 @@ def test_mysql_stage5_superseded_source_changed_and_requeue_from_download(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, "
                 "FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                 "VALUES (%s, '/incoming/ONIX_Daily_001.zip', 123, "
-                "'QUEUED', 'SCHEDULED', 0, 3, %s)",
+                "'SCHEDULED', 'SCHEDULED', 0, 3, %s)",
                 (run2_id, "m" * 64),
             )
             f_sup = int(cur.lastrowid)
@@ -447,10 +447,10 @@ def test_mysql_stage5_low_disk_concurrent_attempts_cross_day_and_migrations(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_STATUS, STATUS, "
                 "RETRIES, MAX_RETRIES, DEDUPE_KEY) "
-                "VALUES (%s, '/incoming/day1.zip', 100, 'QUEUED', 'RUNNING', 0, 3, %s)",
+                "VALUES (%s, '/incoming/day1.zip', 100, 'SCHEDULED', 'RUNNING', 0, 3, %s)",
                 (run1_id, "y" * 64),
             )
             fid = int(cur.lastrowid)

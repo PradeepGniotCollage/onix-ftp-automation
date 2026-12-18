@@ -14,7 +14,7 @@ SELECT
     MAX_RETRIES,
     ERROR_MSG,
     HEARTBEAT_AT
-FROM tab_fto_files
+FROM tab_ftp_files
 WHERE STATUS = 'HOLD'
 ORDER BY FILE_ID ASC;
 
@@ -41,7 +41,7 @@ SELECT
     ff.HEARTBEAT_AT,
     COALESCE(CASE WHEN al.LEASE_SEC > 0 THEN al.LEASE_SEC ELSE NULL END, 300) AS effective_lease_seconds,
     TIMESTAMPDIFF(SECOND, COALESCE(ff.HEARTBEAT_AT, ff.STARTED_AT), UTC_TIMESTAMP()) AS seconds_without_heartbeat
-FROM tab_fto_files ff
+FROM tab_ftp_files ff
 LEFT JOIN tab_app_locks al ON al.LOCK_NAME = 'ONIX_GLOBAL_LOCK'
 WHERE ff.STATUS = 'RUNNING'
   AND COALESCE(ff.HEARTBEAT_AT, ff.STARTED_AT) < DATE_SUB(
@@ -58,7 +58,7 @@ SELECT
     STARTED_AT,
     HEARTBEAT_AT,
     TIMESTAMPDIFF(SECOND, STARTED_AT, UTC_TIMESTAMP()) AS runtime_seconds
-FROM tab_fto_files
+FROM tab_ftp_files
 WHERE STATUS = 'RUNNING'
   AND STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1800 SECOND)
 ORDER BY STARTED_AT ASC;
@@ -67,7 +67,7 @@ ORDER BY STARTED_AT ASC;
 SELECT
     MAX(COMPLETED_AT) AS last_successful_completion_utc,
     TIMESTAMPDIFF(HOUR, MAX(COMPLETED_AT), UTC_TIMESTAMP()) AS hours_since_last_success
-FROM tab_fto_files
+FROM tab_ftp_files
 WHERE STATUS = 'COMPLETED';
 
 -- 6. Recent operational alert events (last 24 hours)
@@ -79,7 +79,7 @@ SELECT
     SUBSTRING_INDEX(ff.FILE_PATH, '/', -1) AS FILE_NAME,
     fh.MESSAGE
 FROM tab_file_history fh
-JOIN tab_fto_files ff ON ff.FILE_ID = fh.FILE_ID
+JOIN tab_ftp_files ff ON ff.FILE_ID = fh.FILE_ID
 WHERE fh.KIND = 'EVENT'
   AND fh.NAME IN ('MOVED_TO_HOLD', 'WORKER_LOST', 'INTERRUPTED')
   AND fh.STARTED_AT >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
@@ -109,14 +109,14 @@ ORDER BY STARTED_AT ASC;
 SELECT
     COUNT(*) AS queued_or_failed_count,
     MIN(FOUND_AT) AS oldest_waiting_utc
-FROM tab_fto_files
+FROM tab_ftp_files
 WHERE STATUS IN ('SCHEDULED', 'FAILED')
   AND NOT EXISTS (
-      SELECT 1 FROM tab_fto_files f2
+      SELECT 1 FROM tab_ftp_files f2
       WHERE f2.STATUS = 'RUNNING'
   )
   AND NOT EXISTS (
-      SELECT 1 FROM tab_fto_files f3
+      SELECT 1 FROM tab_ftp_files f3
       WHERE f3.STATUS = 'COMPLETED'
         AND f3.COMPLETED_AT >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
   )

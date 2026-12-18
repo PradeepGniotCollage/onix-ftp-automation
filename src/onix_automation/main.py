@@ -26,7 +26,7 @@ from onix_automation.ftp_client import FtpClient
 from onix_automation.init_db import SchemaInitError, init_database
 from onix_automation.scanner import create_automation_run
 from onix_automation.scheduler import ScheduledFtpScanner
-from onix_automation.tables import TAB_APP_LOCKS, TAB_FILE_HISTORY, TAB_FTO_FILES, TAB_SCAN
+from onix_automation.tables import TAB_APP_LOCKS, TAB_FILE_HISTORY, TAB_FTP_FILES, TAB_SCAN
 from onix_automation.worker import (
     Worker,
     cleanup_orphaned_runs,
@@ -106,7 +106,7 @@ def requeue_hold_file(
         cur = conn.cursor()
         try:
             cur.execute(
-                f"SELECT STATUS FROM {TAB_FTO_FILES} WHERE FILE_ID = %s FOR UPDATE",
+                f"SELECT STATUS FROM {TAB_FTP_FILES} WHERE FILE_ID = %s FOR UPDATE",
                 (file_id,),
             )
             row = cur.fetchone()
@@ -121,11 +121,11 @@ def requeue_hold_file(
                     shutil.rmtree(ext_dir, ignore_errors=True)
 
             cur.execute(
-                f"UPDATE {TAB_FTO_FILES} "
+                f"UPDATE {TAB_FTP_FILES} "
                 "SET STATUS = 'SCHEDULED', RETRIES = 0, NETWORK_RETRIES = 0, "
                 "RETRY_AT = NULL, ERROR_MSG = NULL, "
                 "CHECKSUM = IF(%s, NULL, CHECKSUM), "
-                "FILE_STATUS = IF(%s OR CHECKSUM IS NULL, 'QUEUED', 'DOWNLOADED') "
+                "FILE_STATUS = IF(%s OR CHECKSUM IS NULL, 'SCHEDULED', 'DOWNLOADED') "
                 "WHERE FILE_ID = %s AND STATUS = 'HOLD'",
                 (from_download, from_download, file_id),
             )
@@ -166,7 +166,7 @@ def skip_hold_file(
         cur = conn.cursor()
         try:
             cur.execute(
-                f"UPDATE {TAB_FTO_FILES} "
+                f"UPDATE {TAB_FTP_FILES} "
                 "SET STATUS = 'SKIPPED', COMPLETED_AT = UTC_TIMESTAMP(), "
                 "RETRY_AT = NULL, ERROR_MSG = %s "
                 "WHERE FILE_ID = %s AND STATUS IN ('HOLD', 'FAILED')",
@@ -204,13 +204,13 @@ def get_status_snapshot(
                 "SELECT al.STATUS, al.WORKER_ID, al.FENCE_TOKEN, "
                 "ff.FILE_ID, SUBSTRING_INDEX(ff.FILE_PATH, '/', -1), ff.STEP "
                 f"FROM {TAB_APP_LOCKS} al "
-                f"LEFT JOIN {TAB_FTO_FILES} ff ON ff.FILE_ID = al.FILE_ID "
+                f"LEFT JOIN {TAB_FTP_FILES} ff ON ff.FILE_ID = al.FILE_ID "
                 "WHERE al.LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
             )
             lock_row = cur.fetchone()
             cur.execute(
                 "SELECT COUNT(*), TIMESTAMPDIFF(SECOND, MIN(FOUND_AT), UTC_TIMESTAMP()) "
-                f"FROM {TAB_FTO_FILES} "
+                f"FROM {TAB_FTP_FILES} "
                 "WHERE STATUS IN ('SCHEDULED', 'FAILED')"
             )
             q_row = cur.fetchone()
@@ -223,7 +223,7 @@ def get_status_snapshot(
                 (stuck_threshold,),
             )
             stuck_running_runs = int(cur.fetchone()[0])
-            cur.execute(f"SELECT MAX(COMPLETED_AT) FROM {TAB_FTO_FILES} WHERE STATUS = 'COMPLETED'")
+            cur.execute(f"SELECT MAX(COMPLETED_AT) FROM {TAB_FTP_FILES} WHERE STATUS = 'COMPLETED'")
             last_completed_row = cur.fetchone()
             last_completed_at = (
                 str(last_completed_row[0])
@@ -232,7 +232,7 @@ def get_status_snapshot(
             )
             cur.execute(
                 "SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1), ERROR_MSG "
-                f"FROM {TAB_FTO_FILES} "
+                f"FROM {TAB_FTP_FILES} "
                 "WHERE STATUS = 'HOLD' ORDER BY FILE_ID ASC"
             )
             hold_files = [
@@ -240,23 +240,27 @@ def get_status_snapshot(
             ]
             cur.execute(
                 "SELECT RUN_ID, STATUS, STARTED_AT, COMPLETED_AT, "
-                "DISCOVERED, QUEUED, COMPLETED, CLOCK_SKEW, SLOT_DATE "
+                "DISCOVERED, SCHEDULED_COUNT, CLOCK_SKEW, SLOT_DATE "
                 f"FROM {TAB_SCAN} "
                 "WHERE COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
                 "ORDER BY RUN_ID DESC LIMIT 1"
             )
             lr = cur.fetchone()
-            ftp_clock_skew_suspected = bool(lr and lr[7] and int(lr[7]) > 0)
+            ftp_clock_skew_suspected = bool(lr and lr[6] and int(lr[6]) > 0)
             last_run = None
             if lr:
                 lr_id = int(lr[0])
-                lr_ref = f"SCAN-{lr_id}" if lr[8] is not None else f"RUN-{lr_id}"
+                lr_ref = f"SCAN-{lr_id}" if lr[7] is not None else f"RUN-{lr_id}"
                 cur.execute(
-                    f"SELECT COUNT(*) FROM {TAB_FTO_FILES} "
-                    "WHERE RUN_ID = %s AND STATUS IN ('FAILED', 'HOLD')",
+                    "SELECT "
+                    "COALESCE(SUM(CASE WHEN STATUS = 'COMPLETED' THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(SUM(CASE WHEN STATUS IN ('FAILED', 'HOLD') THEN 1 ELSE 0 END), 0) "
+                    f"FROM {TAB_FTP_FILES} WHERE RUN_ID = %s",
                     (lr_id,),
                 )
-                reg_failed = int(cur.fetchone()[0])
+                agg_row = cur.fetchone()
+                reg_completed = int(agg_row[0]) if agg_row else 0
+                reg_failed = int(agg_row[1]) if agg_row else 0
                 cur.execute(
                     f"SELECT COUNT(DISTINCT FILE_ID) FROM {TAB_FILE_HISTORY} "
                     "WHERE RUN_ID = %s AND KIND = 'EVENT' "
@@ -276,7 +280,7 @@ def get_status_snapshot(
                     "completed_at": str(lr[3]) if lr[3] else None,
                     "files_discovered": lr[4],
                     "files_queued": lr[5],
-                    "files_completed": lr[6],
+                    "files_completed": reg_completed,
                     "files_failed": max(reg_failed, hist_failed),
                 }
             return {
@@ -326,7 +330,7 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
 
                 # 2. Stuck RUNNING process without heartbeat
                 cur.execute(
-                    f"SELECT COUNT(*) FROM {TAB_FTO_FILES} "
+                    f"SELECT COUNT(*) FROM {TAB_FTP_FILES} "
                     "WHERE STATUS = 'RUNNING' "
                     "AND COALESCE(HEARTBEAT_AT, STARTED_AT) < "
                     "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
@@ -336,7 +340,7 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                     criticals.append("process_stuck_running")
 
                 # 3. HOLD files
-                cur.execute(f"SELECT COUNT(*) FROM {TAB_FTO_FILES} WHERE STATUS = 'HOLD'")
+                cur.execute(f"SELECT COUNT(*) FROM {TAB_FTP_FILES} WHERE STATUS = 'HOLD'")
                 hold_count = int(cur.fetchone()[0])
                 if hold_count > 0:
                     warnings.append(f"hold_files_exist:{hold_count}")
@@ -345,7 +349,7 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                 if app_cfg.orch.ordering_mode == "strict":
                     cur.execute(
                         "SELECT FILE_ID, STATUS, RETRY_AT "
-                        f"FROM {TAB_FTO_FILES} "
+                        f"FROM {TAB_FTP_FILES} "
                         "WHERE STATUS NOT IN ('COMPLETED', 'SKIPPED') "
                         "AND NOT ("
                         "  STATUS = 'HOLD' "
@@ -369,11 +373,11 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                                     warnings.append(f"strict_mode_blocked_by_file_id:{head_fid}")
 
                 # 5. Idle too long while files scheduled/queued
-                cur.execute(f"SELECT COUNT(*) FROM {TAB_FTO_FILES} WHERE STATUS = 'SCHEDULED'")
+                cur.execute(f"SELECT COUNT(*) FROM {TAB_FTP_FILES} WHERE STATUS = 'SCHEDULED'")
                 queued_count = int(cur.fetchone()[0])
                 if queued_count > 0:
                     cur.execute(
-                        f"SELECT COUNT(*) FROM {TAB_FTO_FILES} "
+                        f"SELECT COUNT(*) FROM {TAB_FTP_FILES} "
                         "WHERE STATUS = 'COMPLETED' "
                         "AND COMPLETED_AT >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
                         (app_cfg.ops.health_max_idle_hours,),
@@ -424,7 +428,7 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                         )
                         old_scan = cur.fetchone() is not None
                         cur.execute(
-                            f"SELECT 1 FROM {TAB_FTO_FILES} "
+                            f"SELECT 1 FROM {TAB_FTP_FILES} "
                             "WHERE FOUND_AT < "
                             "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 120 SECOND) LIMIT 1"
                         )
@@ -512,10 +516,10 @@ def write_metrics_snapshot(app_cfg: AppConfig, db: DatabaseManager) -> Path | No
         cur = conn.cursor()
         try:
             cur.execute(
-                f"SELECT COUNT(*) FROM {TAB_FTO_FILES} WHERE STATUS IN ('SCHEDULED', 'FAILED')"
+                f"SELECT COUNT(*) FROM {TAB_FTP_FILES} WHERE STATUS IN ('SCHEDULED', 'FAILED')"
             )
             queue_depth = int(cur.fetchone()[0])
-            cur.execute(f"SELECT COUNT(*) FROM {TAB_FTO_FILES} WHERE STATUS = 'HOLD'")
+            cur.execute(f"SELECT COUNT(*) FROM {TAB_FTP_FILES} WHERE STATUS = 'HOLD'")
             hold_count = int(cur.fetchone()[0])
             cur.execute(
                 f"SELECT MAX(COMPLETED_AT) FROM {TAB_SCAN} "
@@ -523,7 +527,7 @@ def write_metrics_snapshot(app_cfg: AppConfig, db: DatabaseManager) -> Path | No
                 "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE'"
             )
             last_scan = cur.fetchone()[0]
-            cur.execute(f"SELECT MAX(COMPLETED_AT) FROM {TAB_FTO_FILES} WHERE STATUS = 'COMPLETED'")
+            cur.execute(f"SELECT MAX(COMPLETED_AT) FROM {TAB_FTP_FILES} WHERE STATUS = 'COMPLETED'")
             last_comp = cur.fetchone()[0]
             return {
                 "queue_depth": queue_depth,
@@ -628,42 +632,6 @@ def maybe_run_download_worker(
                     run_id=None, ftp_client=ftp_client
                 )
 
-            def _recent_scan_run_ids(conn: Any) -> list[int]:
-                cur = conn.cursor()
-                try:
-                    cur.execute(
-                        f"SELECT RUN_ID FROM {TAB_SCAN} "
-                        "WHERE COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
-                        "ORDER BY RUN_ID DESC LIMIT 10"
-                    )
-                    return [int(r[0]) for r in cur.fetchall()]
-                finally:
-                    cur.close()
-
-            with contextlib.suppress(Exception):
-                for s_rid in db.run_with_retry(
-                    _recent_scan_run_ids, operation_name="list_recent_scan_runs"
-                ):
-
-                    def _sync_scan_counts(conn: Any, _sid: int = s_rid) -> None:
-                        cur = conn.cursor()
-                        try:
-                            cur.execute(
-                                "SELECT COALESCE(SUM(STATUS = 'COMPLETED'), 0) "
-                                f"FROM {TAB_FTO_FILES} WHERE RUN_ID = %s",
-                                (_sid,),
-                            )
-                            row = cur.fetchone()
-                            comp = int(row[0]) if row else 0
-                            cur.execute(
-                                f"UPDATE {TAB_SCAN} SET COMPLETED = %s WHERE RUN_ID = %s",
-                                (comp, _sid),
-                            )
-                        finally:
-                            cur.close()
-
-                    db.run_with_retry(_sync_scan_counts, operation_name="sync_scan_run_counts")
-
             if interrupted or processed < app_cfg.ops.max_files_per_run:
                 break
         return now
@@ -758,7 +726,7 @@ def _has_eligible_queued_files(
                 return True
 
             cur.execute(
-                f"SELECT 1 FROM {TAB_FTO_FILES} "
+                f"SELECT 1 FROM {TAB_FTP_FILES} "
                 "WHERE STATUS = 'RUNNING' "
                 "AND COALESCE(HEARTBEAT_AT, STARTED_AT) < "
                 "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND) LIMIT 1",
@@ -770,7 +738,7 @@ def _has_eligible_queued_files(
             if ordering_mode == "strict":
                 cur.execute(
                     "SELECT STATUS, RETRY_AT, RETRIES, MAX_RETRIES, NETWORK_RETRIES "
-                    f"FROM {TAB_FTO_FILES} "
+                    f"FROM {TAB_FTP_FILES} "
                     "WHERE STATUS NOT IN ('COMPLETED', 'SKIPPED') "
                     "AND NOT ("
                     "  STATUS = 'HOLD' "
@@ -793,7 +761,7 @@ def _has_eligible_queued_files(
                 return False
 
             cur.execute(
-                f"SELECT 1 FROM {TAB_FTO_FILES} "
+                f"SELECT 1 FROM {TAB_FTP_FILES} "
                 "WHERE STATUS = 'SCHEDULED' "
                 "   OR (STATUS = 'FAILED' "
                 "       AND (RETRIES <= MAX_RETRIES OR NETWORK_RETRIES > 0) "
@@ -817,7 +785,7 @@ def _compute_daemon_wait_seconds(db: DatabaseManager, base_wait_seconds: int) ->
             try:
                 cur.execute(
                     "SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), MIN(RETRY_AT)) "
-                    f"FROM {TAB_FTO_FILES} "
+                    f"FROM {TAB_FTP_FILES} "
                     "WHERE STATUS = 'FAILED' "
                     "AND (RETRIES <= MAX_RETRIES OR NETWORK_RETRIES > 0) "
                     "AND (RETRIES - NETWORK_RETRIES) <= MAX_RETRIES "

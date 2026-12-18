@@ -166,7 +166,7 @@ def test_mysql_e2e_post_download_filter_eligible_and_excluded(
             cur.execute(
                 "SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1) AS FILE_NAME, "
                 "FILE_STATUS, STATUS, ERROR_MSG "
-                "FROM tab_fto_files ORDER BY SUBSTRING_INDEX(FILE_PATH, '/', -1) ASC"
+                "FROM tab_ftp_files ORDER BY SUBSTRING_INDEX(FILE_PATH, '/', -1) ASC"
             )
             rows = cur.fetchall()
             by_name = {r[1]: r for r in rows}
@@ -257,11 +257,11 @@ def test_mysql_excluded_file_archive_failure_retries_and_releases_lock(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS, RETRIES FROM tab_fto_files")
+            cur.execute("SELECT STATUS, RETRIES FROM tab_ftp_files")
             assert cur.fetchone() == ("FAILED", 1)
             cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
-            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
+            cur.execute("UPDATE tab_ftp_files SET RETRY_AT = UTC_TIMESTAMP()")
             conn.commit()
             cur.close()
 
@@ -276,7 +276,7 @@ def test_mysql_excluded_file_archive_failure_retries_and_releases_lock(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS, ERROR_MSG FROM tab_fto_files")
+            cur.execute("SELECT STATUS, ERROR_MSG FROM tab_ftp_files")
             assert cur.fetchone() == ("SKIPPED", UNSUPPORTED_FILE_TYPE_REASON)
             cur.execute(
                 "SELECT NAME, STATUS FROM tab_file_history "
@@ -372,7 +372,7 @@ def test_mysql_excluded_remote_action_none_move_delete(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS, ERROR_MSG FROM tab_fto_files")
+            cur.execute("SELECT STATUS, ERROR_MSG FROM tab_ftp_files")
             assert cur.fetchone() == ("SKIPPED", UNSUPPORTED_FILE_TYPE_REASON)
             cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
@@ -452,11 +452,11 @@ def test_mysql_excluded_remote_action_failure_and_retry(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS, RETRIES FROM tab_fto_files")
+            cur.execute("SELECT STATUS, RETRIES FROM tab_ftp_files")
             assert cur.fetchone() == ("FAILED", 1)
             cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
-            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
+            cur.execute("UPDATE tab_ftp_files SET RETRY_AT = UTC_TIMESTAMP()")
             conn.commit()
             cur.close()
 
@@ -471,7 +471,7 @@ def test_mysql_excluded_remote_action_failure_and_retry(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS, ERROR_MSG FROM tab_fto_files")
+            cur.execute("SELECT STATUS, ERROR_MSG FROM tab_ftp_files")
             assert cur.fetchone() == ("SKIPPED", UNSUPPORTED_FILE_TYPE_REASON)
             cur.execute(
                 "SELECT NAME, STATUS FROM tab_file_history "
@@ -562,7 +562,7 @@ def test_mysql_excluded_crash_recovery_after_local_archive_and_remote_action(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE tab_fto_files SET STATUS = 'FAILED', RETRY_AT = UTC_TIMESTAMP(), "
+                "UPDATE tab_ftp_files SET STATUS = 'FAILED', RETRY_AT = UTC_TIMESTAMP(), "
                 "heartbeat_at = NULL"
             )
             cur.execute(
@@ -582,7 +582,7 @@ def test_mysql_excluded_crash_recovery_after_local_archive_and_remote_action(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS FROM tab_fto_files")
+            cur.execute("SELECT STATUS FROM tab_ftp_files")
             assert cur.fetchone() == ("SKIPPED",)
             cur.execute(
                 "SELECT NAME, STATUS FROM tab_file_history "
@@ -667,7 +667,7 @@ def test_mysql_excluded_fencing_loss_prevents_skip_and_lock_release(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS FROM tab_fto_files")
+            cur.execute("SELECT STATUS FROM tab_ftp_files")
             assert cur.fetchone() != ("SKIPPED",)
             cur.close()
     finally:

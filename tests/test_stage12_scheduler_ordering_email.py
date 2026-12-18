@@ -66,11 +66,11 @@ class _FakeCursor:
         self.rowcount = 0
         self._rows = []
 
-        if norm.startswith("SELECT DEDUPE_KEY FROM tab_fto_files WHERE DEDUPE_KEY IN"):
+        if norm.startswith("SELECT DEDUPE_KEY FROM tab_ftp_files WHERE DEDUPE_KEY IN"):
             self._rows = [(k,) for k in params if k in self._state.dedupe_keys]
             return
 
-        if norm.startswith(("INSERT INTO tab_fto_files", "INSERT IGNORE INTO tab_fto_files")):
+        if norm.startswith(("INSERT INTO tab_ftp_files", "INSERT IGNORE INTO tab_ftp_files")):
             import posixpath
 
             run_id, fpath, fsize, seq, fmtime, max_retries, dedupe_key = params
@@ -775,7 +775,7 @@ def _cleanup_mysql_tables(db: Any) -> None:
             cur.execute("DELETE FROM tab_update_logs")
             cur.execute("DELETE FROM tab_file_items")
             cur.execute("DELETE FROM tab_file_history")
-            cur.execute("DELETE FROM tab_fto_files")
+            cur.execute("DELETE FROM tab_ftp_files")
             cur.execute("DELETE FROM tab_scan")
             conn.commit()
         finally:
@@ -801,7 +801,7 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
             try:
                 cur.execute(
                     "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tab_fto_files' "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tab_ftp_files' "
                     "AND COLUMN_NAME = 'FILE_SEQ'"
                 )
                 assert cur.fetchone() is not None
@@ -837,11 +837,11 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
                 file_ids: dict[str, int] = {}
                 for idx, (fname, mtime, seq) in enumerate(rows, start=1):
                     cur.execute(
-                        "INSERT INTO tab_fto_files "
+                        "INSERT INTO tab_ftp_files "
                         "(RUN_ID, FILE_PATH, FILE_SIZE, "
                         "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, "
                         "DEDUPE_KEY, FILE_SEQ) "
-                        "VALUES (%s, %s, 100, %s, UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', "
+                        "VALUES (%s, %s, 100, %s, UTC_TIMESTAMP(), 'SCHEDULED', 'SCHEDULED', "
                         "0, 3, %s, %s)",
                         (run_id, f"/incoming/{fname}", mtime, f"{idx:064d}", seq),
                     )
@@ -856,7 +856,7 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
                 # 1. Even if a lower-sequence file (ONIX_000.zip, seq=0) arrives later,
                 #    LockManager.acquire_and_pick() returns None because ONIX_GLOBAL_LOCK is held.
                 cur.execute(
-                    "UPDATE tab_fto_files SET STATUS = 'RUNNING' WHERE FILE_ID = %s",
+                    "UPDATE tab_ftp_files SET STATUS = 'RUNNING' WHERE FILE_ID = %s",
                     (file_ids["BOOK_001.zip"],),
                 )
                 cur.execute(
@@ -866,12 +866,13 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
                 )
                 # Later scan discovers ONIX_003.zip (seq=3) and ONIX_000.zip (seq=0)
                 cur.execute(
-                    "INSERT INTO tab_fto_files "
+                    "INSERT INTO tab_ftp_files "
                     "(RUN_ID, FILE_PATH, FILE_SIZE, "
                     "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, "
                     "DEDUPE_KEY, FILE_SEQ) "
                     "VALUES (%s, '/incoming/ONIX_003.zip', 100, "
-                    "'2026-12-08 15:00:00', UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 3, %s, 3)",
+                    "'2026-12-08 15:00:00', UTC_TIMESTAMP(), 'SCHEDULED', "
+                    "'SCHEDULED', 0, 3, %s, 3)",
                     (run_id, f"{98:064d}"),
                 )
                 conn.commit()
@@ -895,7 +896,7 @@ def test_mysql_v008_schema_backfill_and_sequence_ordering(tmp_path: Any) -> None
                     "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
                 )
                 cur.execute(
-                    "UPDATE tab_fto_files SET STATUS = 'COMPLETED' WHERE FILE_ID IN (%s, %s)",
+                    "UPDATE tab_ftp_files SET STATUS = 'COMPLETED' WHERE FILE_ID IN (%s, %s)",
                     (file_ids["BOOK_001.zip"], file_ids["ONIX_001.zip"]),
                 )
                 conn.commit()
@@ -1027,7 +1028,7 @@ def test_mysql_scheduler_with_real_ftp_concurrency_and_restart(tmp_path: Any) ->
             try:
                 cur.execute(
                     "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), FILE_SEQ "
-                    "FROM tab_fto_files ORDER BY FILE_ID ASC"
+                    "FROM tab_ftp_files ORDER BY FILE_ID ASC"
                 )
                 assert cur.fetchall() == [
                     ("ONIX_Daily_001.zip", 1),

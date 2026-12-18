@@ -18,7 +18,7 @@ from onix_automation.errors import RetryableError
 from onix_automation.events import record_event
 from onix_automation.ftp_client import FtpClient, RemoteFileInfo
 from onix_automation.ordering import extract_filename_sequence, file_ordering_key
-from onix_automation.tables import TAB_FTO_FILES, TAB_SCAN
+from onix_automation.tables import TAB_FTP_FILES, TAB_SCAN
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +170,7 @@ def _lookup_known_dedupe_keys(
             cur = conn.cursor()  # type: ignore[attr-defined]
             try:
                 cur.execute(
-                    f"SELECT DEDUPE_KEY FROM {TAB_FTO_FILES} WHERE DEDUPE_KEY IN ({_ph})",
+                    f"SELECT DEDUPE_KEY FROM {TAB_FTP_FILES} WHERE DEDUPE_KEY IN ({_ph})",
                     tuple(_chunk),
                 )
                 return [str(r[0]) for r in cur.fetchall()]
@@ -374,12 +374,12 @@ def scan_and_register(
             try:
                 try:
                     cur.execute(
-                        f"INSERT INTO {TAB_FTO_FILES} "
+                        f"INSERT INTO {TAB_FTP_FILES} "
                         "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, "
                         "REMOTE_MTIME, FOUND_AT, FILE_STATUS, STATUS, RETRIES, "
                         "MAX_RETRIES, DEDUPE_KEY) "
                         "VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(), "
-                        "'QUEUED', 'SCHEDULED', 0, %s, %s)",
+                        "'SCHEDULED', 'SCHEDULED', 0, %s, %s)",
                         (
                             run_id,
                             _info.remote_path,

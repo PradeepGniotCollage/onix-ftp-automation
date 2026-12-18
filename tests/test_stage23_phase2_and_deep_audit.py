@@ -724,7 +724,7 @@ def test_b14_rollback_identical_file_after_other_completed_not_skipped(
             cur = conn.cursor()
             cur.execute(
                 "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS "
-                "FROM tab_fto_files ORDER BY FILE_ID ASC"
+                "FROM tab_ftp_files ORDER BY FILE_ID ASC"
             )
             assert cur.fetchall() == [
                 ("001_a.upd.zip", "COMPLETED"),
@@ -790,11 +790,11 @@ def test_b28_network_retry_budget_12_attempts_then_hold(
                 Worker(cfg, db).run_once(run_id=rid, run_reference=ref)
                 with db.connection() as conn:
                     cur = conn.cursor()
-                    cur.execute("SELECT STATUS, NETWORK_RETRIES FROM tab_fto_files")
+                    cur.execute("SELECT STATUS, NETWORK_RETRIES FROM tab_ftp_files")
                     st, nr = cur.fetchone()
                     assert st == "FAILED", f"expected FAILED on attempt {attempt}, got {st}"
                     assert nr == attempt
-                    cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
+                    cur.execute("UPDATE tab_ftp_files SET RETRY_AT = UTC_TIMESTAMP()")
                     conn.commit()
                     cur.close()
 
@@ -803,7 +803,7 @@ def test_b28_network_retry_budget_12_attempts_then_hold(
             Worker(cfg, db).run_once(run_id=rid13, run_reference=ref13)
             with db.connection() as conn:
                 cur = conn.cursor()
-                cur.execute("SELECT STATUS, NETWORK_RETRIES FROM tab_fto_files")
+                cur.execute("SELECT STATUS, NETWORK_RETRIES FROM tab_ftp_files")
                 assert cur.fetchone() == ("HOLD", 12)
                 cur.close()
     finally:
@@ -868,11 +868,11 @@ def test_b29_missing_remote_file_retries_then_skipped_not_hold_strict_unblocked(
                 with db.connection() as conn:
                     cur = conn.cursor()
                     cur.execute(
-                        "SELECT STATUS FROM tab_fto_files "
+                        "SELECT STATUS FROM tab_ftp_files "
                         "WHERE SUBSTRING_INDEX(FILE_PATH, '/', -1) = '001_vanish.upd.zip'"
                     )
                     assert cur.fetchone()[0] == "FAILED"
-                    cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
+                    cur.execute("UPDATE tab_ftp_files SET RETRY_AT = UTC_TIMESTAMP()")
                     conn.commit()
                     cur.close()
 
@@ -886,7 +886,7 @@ def test_b29_missing_remote_file_retries_then_skipped_not_hold_strict_unblocked(
             cur = conn.cursor()
             cur.execute(
                 "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS "
-                "FROM tab_fto_files ORDER BY FILE_ID ASC"
+                "FROM tab_ftp_files ORDER BY FILE_ID ASC"
             )
             assert cur.fetchall() == [
                 ("001_vanish.upd.zip", "SKIPPED"),
@@ -959,7 +959,7 @@ def test_b35_b36_empty_binary_html_onix_items_hold_and_valid_tsv_skipped(
             cur = conn.cursor()
             cur.execute(
                 "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS "
-                "FROM tab_fto_files ORDER BY SUBSTRING_INDEX(FILE_PATH, '/', -1) ASC"
+                "FROM tab_ftp_files ORDER BY SUBSTRING_INDEX(FILE_PATH, '/', -1) ASC"
             )
             statuses = dict(cur.fetchall())
             cur.close()

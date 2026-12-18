@@ -322,10 +322,10 @@ def test_item5_manager_report_query_b1_null_run_id(
             )
             run_id = int(cur.lastrowid)
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, FOUND_AT, FILE_STATUS, STATUS, "
                 "RETRIES, MAX_RETRIES, DEDUPE_KEY) "
-                "VALUES (%s, %s, %s, UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 2, %s)",
+                "VALUES (%s, %s, %s, UTC_TIMESTAMP(), 'SCHEDULED', 'SCHEDULED', 0, 2, %s)",
                 (run_id, "/incoming/null_run.add.zip", 100, "dk-null-run"),
             )
             file_id = int(cur.lastrowid)

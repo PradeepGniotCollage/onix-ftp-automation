@@ -29,7 +29,7 @@ SELECT
     COALESCE(SUM(CASE WHEN STATUS = 'COMPLETED' THEN 1 ELSE 0 END), 0) AS successfully_processed_files,
     COALESCE(SUM(CASE WHEN STATUS IN ('FAILED', 'HOLD') THEN 1 ELSE 0 END), 0) AS failed_or_hold_files,
     COALESCE(SUM(CASE WHEN FILE_STATUS = 'DUPLICATE' OR STATUS = 'SKIPPED' THEN 1 ELSE 0 END), 0) AS duplicate_or_skipped_files
-FROM tab_fto_files;
+FROM tab_ftp_files;
 
 -- A2. Currently active file and lock holder
 SELECT
@@ -44,7 +44,7 @@ SELECT
     ff.STEP,
     ff.STARTED_AT
 FROM tab_app_locks al
-LEFT JOIN tab_fto_files ff ON ff.FILE_ID = al.FILE_ID
+LEFT JOIN tab_ftp_files ff ON ff.FILE_ID = al.FILE_ID
 WHERE al.LOCK_NAME = 'ONIX_GLOBAL_LOCK';
 
 -- A3. Files discovered today (UTC) with current status
@@ -60,7 +60,7 @@ SELECT
     RETRY_AT,
     ERROR_MSG,
     FOUND_AT
-FROM tab_fto_files
+FROM tab_ftp_files
 WHERE FOUND_AT >= DATE(UTC_TIMESTAMP())
 ORDER BY FOUND_AT DESC, FILE_ID DESC;
 
@@ -86,7 +86,7 @@ JOIN (
     ON latest.FILE_ID = fh.FILE_ID
     AND latest.NAME = fh.NAME
     AND latest.max_attempt = fh.ATTEMPT_NO
-JOIN tab_fto_files ff ON ff.FILE_ID = fh.FILE_ID
+JOIN tab_ftp_files ff ON ff.FILE_ID = fh.FILE_ID
 WHERE fh.KIND = 'STEP'
 ORDER BY fh.FILE_ID DESC, fh.HISTORY_ID DESC;
 
@@ -102,7 +102,7 @@ SELECT
     fi.ERROR_MSG,
     fi.CREATED_AT
 FROM tab_file_items fi
-JOIN tab_fto_files ff ON ff.FILE_ID = fi.FILE_ID
+JOIN tab_ftp_files ff ON ff.FILE_ID = fi.FILE_ID
 WHERE fi.KIND IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER')
 ORDER BY fi.FILE_ID DESC, fi.ITEM_ID ASC;
 
@@ -117,7 +117,7 @@ SELECT
     fi.SIZE,
     fi.CREATED_AT
 FROM tab_file_items fi
-JOIN tab_fto_files ff ON ff.FILE_ID = fi.FILE_ID
+JOIN tab_ftp_files ff ON ff.FILE_ID = fi.FILE_ID
 WHERE fi.KIND IN ('SOURCE_ZIP', 'EXTRACTED_XML', 'LOG', 'REPORT')
 ORDER BY fi.ITEM_ID DESC;
 
@@ -144,7 +144,7 @@ SELECT
     fh.MESSAGE
 FROM tab_file_history fh
 LEFT JOIN tab_scan sr ON sr.RUN_ID = fh.RUN_ID
-JOIN tab_fto_files ff ON ff.FILE_ID = fh.FILE_ID
+JOIN tab_ftp_files ff ON ff.FILE_ID = fh.FILE_ID
 WHERE fh.KIND = 'STEP'
 ORDER BY fh.HISTORY_ID DESC;
 
@@ -161,7 +161,7 @@ SELECT
     fh.NAME AS event_type,
     fh.MESSAGE
 FROM tab_file_history fh
-JOIN tab_fto_files ff ON ff.FILE_ID = fh.FILE_ID
+JOIN tab_ftp_files ff ON ff.FILE_ID = fh.FILE_ID
 LEFT JOIN tab_scan sr ON sr.RUN_ID = fh.RUN_ID
 WHERE fh.KIND = 'EVENT'
   AND fh.NAME IN (

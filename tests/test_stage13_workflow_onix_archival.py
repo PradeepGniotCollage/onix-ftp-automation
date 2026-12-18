@@ -148,7 +148,7 @@ def _cleanup_db(db: DatabaseManager) -> None:
             cur.execute("DELETE FROM tab_update_logs")
             cur.execute("DELETE FROM tab_file_items")
             cur.execute("DELETE FROM tab_file_history")
-            cur.execute("DELETE FROM tab_fto_files")
+            cur.execute("DELETE FROM tab_ftp_files")
             cur.execute("DELETE FROM tab_scan")
             conn.commit()
         finally:
@@ -431,7 +431,7 @@ def test_mysql_e2e_sequential_onix_validation_cli_adapter_and_archival(
             cur = conn.cursor()
             cur.execute(
                 "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS "
-                "FROM tab_fto_files ORDER BY FILE_ID ASC"
+                "FROM tab_ftp_files ORDER BY FILE_ID ASC"
             )
             assert cur.fetchall() == [
                 ("ONIX_001.zip", "COMPLETED"),
@@ -628,7 +628,7 @@ def test_mysql_crash_after_archive_before_completed_no_reextraction(
         # Make retry immediately eligible and recover on restart
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
+            cur.execute("UPDATE tab_ftp_files SET RETRY_AT = UTC_TIMESTAMP()")
             conn.commit()
             cur.close()
 
@@ -642,7 +642,7 @@ def test_mysql_crash_after_archive_before_completed_no_reextraction(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS FROM tab_fto_files")
+            cur.execute("SELECT STATUS FROM tab_ftp_files")
             assert cur.fetchall() == [("COMPLETED",)]
             cur.execute("SELECT PATH FROM tab_file_items WHERE KIND = 'SOURCE_ZIP'")
             assert str(archived_paths[0]) == str(cur.fetchone()[0])

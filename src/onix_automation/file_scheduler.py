@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from onix_automation.tables import TAB_FTO_FILES
+from onix_automation.tables import TAB_FTP_FILES
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ def build_pick_query(ordering_mode: str, key_mode: str = "date_seq") -> str:
                 ff.FILE_SIZE,
                 ff.CHECKSUM,
                 1 AS is_eligible
-            FROM {TAB_FTO_FILES} ff
+            FROM {TAB_FTP_FILES} ff
             WHERE ff.STATUS = 'SCHEDULED'
                OR (
                    ff.STATUS = 'FAILED'
@@ -115,7 +115,7 @@ def build_pick_query(ordering_mode: str, key_mode: str = "date_seq") -> str:
                          AND ff.RETRY_AT <= UTC_TIMESTAMP() THEN 1
                     ELSE 0
                 END AS is_eligible
-            FROM {TAB_FTO_FILES} ff
+            FROM {TAB_FTP_FILES} ff
             WHERE ff.STATUS NOT IN ('COMPLETED', 'SKIPPED')
               AND NOT (
                   ff.STATUS = 'HOLD'

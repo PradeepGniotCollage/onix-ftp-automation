@@ -1,4 +1,4 @@
--- ONIX FTP Automation - Rollback Upgrade (75-Column Schema -> Original Legacy V001..V003 Schema)
+-- ONIX FTP Automation - Rollback Upgrade (74-Column Schema -> Original Legacy V001..V003 Schema)
 -- Prerequisite: maintenance mode enabled, daemon stopped, explicit rollback confirmation.
 -- NOTE: Does NOT recreate schema_migrations with invented data.
 -- WARNING: Restores structural columns removed by V004; non-derivable historical metadata
@@ -7,7 +7,7 @@
 
 -- 1. Atomic multi-table rename back to legacy table names
 RENAME TABLE
-    tab_fto_files TO ftp_files,
+    tab_ftp_files TO ftp_files,
     tab_file_items TO file_items,
     tab_file_history TO file_history,
     tab_update_logs TO update_logs,
@@ -19,10 +19,10 @@ ALTER TABLE `app_locks` DROP FOREIGN KEY `fk_tab_app_locks_file`;
 ALTER TABLE `update_logs` DROP FOREIGN KEY `fk_tab_update_logs_history`, DROP FOREIGN KEY `fk_tab_update_logs_item`;
 ALTER TABLE `file_items` DROP FOREIGN KEY `fk_tab_file_items_file`;
 ALTER TABLE `file_history` DROP FOREIGN KEY `fk_tab_file_history_file`, DROP FOREIGN KEY `fk_tab_file_history_run`;
-ALTER TABLE `ftp_files` DROP FOREIGN KEY `fk_tab_fto_files_run`;
+ALTER TABLE `ftp_files` DROP FOREIGN KEY `fk_tab_ftp_files_run`;
 
 -- 3. Drop new CHECK constraints prior to column renames
-ALTER TABLE `ftp_files` DROP CHECK `chk_tab_fto_files_file_status`, DROP CHECK `chk_tab_fto_files_retry_bounds`, DROP CHECK `chk_tab_fto_files_status`, DROP CHECK `chk_tab_fto_files_step`;
+ALTER TABLE `ftp_files` DROP CHECK `chk_tab_ftp_files_file_status`, DROP CHECK `chk_tab_ftp_files_retry_bounds`, DROP CHECK `chk_tab_ftp_files_status`, DROP CHECK `chk_tab_ftp_files_step`;
 ALTER TABLE `file_items` DROP CHECK `chk_tab_file_items_kind`, DROP CHECK `chk_tab_file_items_status`;
 ALTER TABLE `file_history` DROP CHECK `chk_tab_file_history_attempt_positive`, DROP CHECK `chk_tab_file_history_duration_nonneg`, DROP CHECK `chk_tab_file_history_kind`, DROP CHECK `chk_tab_file_history_name`, DROP CHECK `chk_tab_file_history_step_status`;
 ALTER TABLE `update_logs` DROP CHECK `chk_tab_update_logs_component`, DROP CHECK `chk_tab_update_logs_status`;
@@ -106,8 +106,7 @@ ALTER TABLE `scan_runs`
     RENAME COLUMN `STARTED_AT` TO `started_at`,
     RENAME COLUMN `COMPLETED_AT` TO `completed_at`,
     RENAME COLUMN `DISCOVERED` TO `discovered`,
-    RENAME COLUMN `QUEUED` TO `queued`,
-    RENAME COLUMN `COMPLETED` TO `completed`,
+    RENAME COLUMN `SCHEDULED_COUNT` TO `queued`,
     RENAME COLUMN `CLOCK_SKEW` TO `clock_skew`,
     RENAME COLUMN `SLOT_DATE` TO `slot_date`,
     RENAME COLUMN `SLOT_TIME` TO `slot_time`,
@@ -116,12 +115,14 @@ ALTER TABLE `scan_runs`
     RENAME COLUMN `NOTIF_HASH` TO `notif_hash`,
     RENAME COLUMN `ERROR_MSG` TO `error_msg`,
     ADD COLUMN `run_ref` VARCHAR(80) NULL AFTER `run_id`,
+    ADD COLUMN `completed` INT NOT NULL DEFAULT 0 AFTER `queued`,
     ADD COLUMN `failed` INT NOT NULL DEFAULT 0 AFTER `completed`,
     ADD COLUMN `ftp_entries` INT NULL AFTER `failed`,
     ADD COLUMN `timezone` VARCHAR(64) NULL AFTER `slot_time`,
     ADD COLUMN `notif_at` DATETIME NULL AFTER `notif_type`;
 UPDATE `scan_runs`
-SET `run_ref` = CONCAT(CASE WHEN `slot_date` IS NOT NULL THEN 'SCAN-' ELSE 'RUN-' END, `run_id`);
+SET `run_ref` = CONCAT(CASE WHEN `slot_date` IS NOT NULL THEN 'SCAN-' ELSE 'RUN-' END, `run_id`),
+    `completed` = (SELECT COUNT(*) FROM `ftp_files` ff WHERE ff.`run_id` = `scan_runs`.`run_id` AND ff.`status` = 'COMPLETED');
 ALTER TABLE `scan_runs` MODIFY COLUMN `run_ref` VARCHAR(80) NOT NULL;
 
 ALTER TABLE `app_locks`
@@ -140,7 +141,7 @@ ALTER TABLE `app_locks`
     ADD UNIQUE KEY `uq_app_locks_name` (`lock_name`);
 
 -- 5. Restore original index names
-ALTER TABLE `ftp_files` RENAME INDEX `fk_tab_fto_files_run` TO `fk_ftp_files_run`, RENAME INDEX `idx_tab_fto_files_file_status` TO `idx_ftp_files_file_status`, RENAME INDEX `idx_tab_fto_files_ordering` TO `idx_ftp_files_ordering`, RENAME INDEX `idx_tab_fto_files_status_retry` TO `idx_ftp_files_status_retry`, RENAME INDEX `uq_tab_fto_files_dedupe` TO `uq_ftp_files_dedupe`;
+ALTER TABLE `ftp_files` RENAME INDEX `fk_tab_ftp_files_run` TO `fk_ftp_files_run`, RENAME INDEX `idx_tab_ftp_files_file_status` TO `idx_ftp_files_file_status`, RENAME INDEX `idx_tab_ftp_files_ordering` TO `idx_ftp_files_ordering`, RENAME INDEX `idx_tab_ftp_files_status_retry` TO `idx_ftp_files_status_retry`, RENAME INDEX `uq_tab_ftp_files_dedupe` TO `uq_ftp_files_dedupe`;
 ALTER TABLE `file_items` RENAME INDEX `idx_tab_file_items_file_kind` TO `idx_file_items_file_kind`, RENAME INDEX `uq_tab_file_items_path_hash` TO `uq_file_items_path_hash`;
 ALTER TABLE `file_history` RENAME INDEX `idx_tab_file_history_file_time` TO `idx_file_history_file_time`, RENAME INDEX `idx_tab_file_history_run_kind` TO `idx_file_history_run_kind`, RENAME INDEX `uq_tab_file_history_step_attempt` TO `uq_file_history_step_attempt`;
 ALTER TABLE `update_logs` RENAME INDEX `idx_tab_update_logs_attempt` TO `idx_update_logs_attempt`, RENAME INDEX `idx_tab_update_logs_item` TO `idx_update_logs_item`, ADD KEY `idx_update_logs_file` (`file_id`);
@@ -167,13 +168,15 @@ ALTER TABLE `scan_runs`
     ADD CONSTRAINT `chk_scan_runs_status` CHECK (status IN ('RUNNING', 'COMPLETED', 'FAILED', 'PARTIAL')),
     ADD CONSTRAINT `chk_scan_runs_notif_status` CHECK (notif_status IS NULL OR notif_status IN ('SENT', 'FAILED', 'SKIPPED', 'TEST_CAPTURED'));
 ALTER TABLE `ftp_files`
-    ADD CONSTRAINT `chk_ftp_files_file_status` CHECK (file_status IN ('DISCOVERED', 'QUEUED', 'DOWNLOADED', 'DUPLICATE', 'FAILED')),
+    ADD CONSTRAINT `chk_ftp_files_file_status_tmp` CHECK (file_status IN ('DISCOVERED', 'QUEUED', 'SCHEDULED', 'DOWNLOADED', 'DUPLICATE', 'FAILED')),
     ADD CONSTRAINT `chk_ftp_files_status_tmp` CHECK (status IN ('QUEUED', 'SCHEDULED', 'RUNNING', 'COMPLETED', 'FAILED', 'HOLD', 'SKIPPED')),
     ADD CONSTRAINT `chk_ftp_files_step` CHECK (step IS NULL OR step IN ('DOWNLOAD', 'ZIP_VALIDATE', 'EXTRACT', 'CODE_UPDATER', 'ONIX_ENGINE', 'VERIFY')),
     ADD CONSTRAINT `chk_ftp_files_retry_bounds` CHECK (retries >= 0 AND network_retries >= 0 AND retries >= network_retries AND (retries - network_retries) <= max_retries);
 UPDATE `ftp_files` SET `status` = 'QUEUED' WHERE `status` = 'SCHEDULED';
-ALTER TABLE `ftp_files` DROP CHECK `chk_ftp_files_status_tmp`;
+UPDATE `ftp_files` SET `file_status` = 'QUEUED' WHERE `file_status` = 'SCHEDULED';
+ALTER TABLE `ftp_files` DROP CHECK `chk_ftp_files_status_tmp`, DROP CHECK `chk_ftp_files_file_status_tmp`;
 ALTER TABLE `ftp_files`
+    ADD CONSTRAINT `chk_ftp_files_file_status` CHECK (file_status IN ('DISCOVERED', 'QUEUED', 'DOWNLOADED', 'DUPLICATE', 'FAILED')),
     ADD CONSTRAINT `chk_ftp_files_status` CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED', 'HOLD', 'SKIPPED'));
 ALTER TABLE `file_history`
     ADD CONSTRAINT `chk_file_history_kind` CHECK (kind IN ('STEP', 'EVENT')),

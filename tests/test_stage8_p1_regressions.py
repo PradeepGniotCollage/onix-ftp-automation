@@ -88,11 +88,11 @@ def test_p1_5b_lease_timeout_single_source_of_truth_takeover(tmp_path: Path) -> 
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, "
                 "FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                 "VALUES (%s, '/incoming/lease.zip', 100, "
-                "UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 3, %s)",
+                "UTC_TIMESTAMP(), 'SCHEDULED', 'SCHEDULED', 0, 3, %s)",
                 (run_id, "b" * 64),
             )
             conn.commit()
@@ -224,7 +224,7 @@ def test_p1_6_clock_skew_warning_offset_and_healthcheck_states(
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "UPDATE tab_fto_files " "SET FOUND_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 48 HOUR)"
+                "UPDATE tab_ftp_files " "SET FOUND_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 48 HOUR)"
             )
             run3_id, _ = create_automation_run(db)
             cur.execute(

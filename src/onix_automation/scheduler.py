@@ -29,7 +29,7 @@ from onix_automation.email_notifier import (
 from onix_automation.errors import RetryableError
 from onix_automation.ftp_client import FtpClient
 from onix_automation.scanner import ScanResult, scan_and_register
-from onix_automation.tables import TAB_FTO_FILES, TAB_SCAN
+from onix_automation.tables import TAB_FTP_FILES, TAB_SCAN
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +163,7 @@ def finalize_scheduled_scan_run(
             cur.execute(
                 f"UPDATE {TAB_SCAN} "
                 "SET STATUS = %s, COMPLETED_AT = UTC_TIMESTAMP(), "
-                "DISCOVERED = %s, QUEUED = %s, ERROR_MSG = %s, "
+                "DISCOVERED = %s, SCHEDULED_COUNT = %s, ERROR_MSG = %s, "
                 "NOTIF_STATUS = %s, NOTIF_TYPE = %s, "
                 "NOTIF_HASH = %s "
                 "WHERE RUN_ID = %s",
@@ -420,7 +420,7 @@ class ScheduledFtpScanner:
                 try:
                     cur.execute(
                         "SELECT FILE_PATH, FILE_SIZE, REMOTE_MTIME, FILE_SEQ "
-                        f"FROM {TAB_FTO_FILES} WHERE RUN_ID = %s ORDER BY FILE_ID ASC",
+                        f"FROM {TAB_FTP_FILES} WHERE RUN_ID = %s ORDER BY FILE_ID ASC",
                         (run_id,),
                     )
                     items: list[RegisteredFileSummary] = []

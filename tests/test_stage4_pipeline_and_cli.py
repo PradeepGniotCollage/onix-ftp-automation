@@ -167,7 +167,7 @@ def _cleanup_db(db: DatabaseManager) -> None:
             cur.execute("DELETE FROM tab_update_logs")
             cur.execute("DELETE FROM tab_file_items")
             cur.execute("DELETE FROM tab_file_history")
-            cur.execute("DELETE FROM tab_fto_files")
+            cur.execute("DELETE FROM tab_ftp_files")
             cur.execute("DELETE FROM tab_scan")
             conn.commit()
         finally:
@@ -401,7 +401,7 @@ def test_mysql_stage4_happy_path_duplicate_and_corrupt_hold(tmp_path: Path) -> N
             cur = conn.cursor()
             cur.execute(
                 "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), FILE_STATUS, STATUS "
-                "FROM tab_fto_files ORDER BY FILE_ID ASC"
+                "FROM tab_ftp_files ORDER BY FILE_ID ASC"
             )
             rows = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
             assert {rows["ONIX_Daily_001.zip"], rows["content_duplicate_001.zip"]} == {
@@ -463,8 +463,8 @@ def test_mysql_stage4_item_resume_missing_extract_and_verify(tmp_path: Path) -> 
         # Make retry_at due immediately and run again (item-level resume!)
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("UPDATE tab_fto_files SET RETRY_AT = UTC_TIMESTAMP()")
-            cur.execute("SELECT FILE_ID FROM tab_fto_files LIMIT 1")
+            cur.execute("UPDATE tab_ftp_files SET RETRY_AT = UTC_TIMESTAMP()")
+            cur.execute("SELECT FILE_ID FROM tab_ftp_files LIMIT 1")
             fid = int(cur.fetchone()[0])
             cur.execute(
                 "SELECT ITEM_ID FROM tab_file_items "
@@ -490,7 +490,7 @@ def test_mysql_stage4_item_resume_missing_extract_and_verify(tmp_path: Path) -> 
 
             # Now simulate missing extracted dir -> force restart from DOWNLOAD on requeue
             cur.execute(
-                "UPDATE tab_fto_files SET STATUS = 'HOLD' WHERE FILE_ID = %s",
+                "UPDATE tab_ftp_files SET STATUS = 'HOLD' WHERE FILE_ID = %s",
                 (fid,),
             )
             conn.commit()
@@ -531,7 +531,7 @@ def test_mysql_stage4_requeue_skip_cleanup_healthcheck_and_sigterm(tmp_path: Pat
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_STATUS, STATUS, "
                 "RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                 "VALUES (%s, '/incoming/hold_me.zip', 100, 'FAILED', 'HOLD', "
@@ -607,7 +607,7 @@ def test_mysql_stage4_requeue_skip_cleanup_healthcheck_and_sigterm(tmp_path: Pat
             with db.connection() as conn:
                 cur = conn.cursor()
                 cur.execute(
-                    "SELECT STATUS, RETRIES, RETRY_AT " "FROM tab_fto_files WHERE FILE_ID <> %s",
+                    "SELECT STATUS, RETRIES, RETRY_AT " "FROM tab_ftp_files WHERE FILE_ID <> %s",
                     (f_hold,),
                 )
                 pst, rc, nra = cur.fetchone()
@@ -722,10 +722,10 @@ def test_mysql_stage4_healthcheck_null_retry_and_extract_no_dup_xml(tmp_path: Pa
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_STATUS, STATUS, "
                 "RETRIES, MAX_RETRIES, RETRY_AT, DEDUPE_KEY) "
-                "VALUES (%s, '/incoming/null_retry.zip', 100, 'QUEUED', "
+                "VALUES (%s, '/incoming/null_retry.zip', 100, 'SCHEDULED', "
                 "'FAILED', 1, 3, NULL, %s)",
                 (run_id, "z" * 64),
             )

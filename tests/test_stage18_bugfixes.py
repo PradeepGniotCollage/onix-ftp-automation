@@ -48,7 +48,7 @@ def _cleanup_db(db: DatabaseManager) -> None:
                 "tab_update_logs",
                 "tab_file_items",
                 "tab_file_history",
-                "tab_fto_files",
+                "tab_ftp_files",
                 "tab_scan",
             ):
                 cur.execute(f"DELETE FROM {tbl}")
@@ -431,7 +431,7 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
             cur = conn.cursor()
             cur.execute(
                 "SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS "
-                "FROM tab_fto_files ORDER BY FILE_ID ASC"
+                "FROM tab_ftp_files ORDER BY FILE_ID ASC"
             )
             rows = cur.fetchall()
             by_name = {r[1]: (r[0], r[2]) for r in rows}
@@ -443,7 +443,7 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
             assert not (cfg.storage.extracted_dir / str(fid_tsv)).exists()
 
             # Item 1: Requeue --from-download simulation & step resume check
-            cur.execute("UPDATE tab_fto_files SET STATUS = 'HOLD' WHERE FILE_ID = %s", (fid_mix,))
+            cur.execute("UPDATE tab_ftp_files SET STATUS = 'HOLD' WHERE FILE_ID = %s", (fid_mix,))
             conn.commit()
             cur.close()
 
@@ -496,7 +496,7 @@ def test_mysql_items_1_6_8_10_11_12_14(tmp_path: Path, monkeypatch: pytest.Monke
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS, RETRIES FROM tab_fto_files WHERE FILE_ID = %s", (fid_mix,))
+            cur.execute("SELECT STATUS, RETRIES FROM tab_ftp_files WHERE FILE_ID = %s", (fid_mix,))
             assert cur.fetchone() == ("HOLD", 0)
             cur.close()
 

@@ -11,7 +11,7 @@ from typing import Any
 
 from onix_automation.errors import NetworkRetryableError, NonRetryableError, RetryableError
 from onix_automation.steps import SkipProcessOutcome, StepContext, sha256_file
-from onix_automation.tables import TAB_FILE_HISTORY, TAB_FILE_ITEMS, TAB_FTO_FILES
+from onix_automation.tables import TAB_FILE_HISTORY, TAB_FILE_ITEMS, TAB_FTP_FILES
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ def run_download(ctx: StepContext) -> int | None:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             cur.execute(
                 "SELECT FILE_SIZE, REMOTE_MTIME, CHECKSUM, RETRIES, NETWORK_RETRIES, MAX_RETRIES "
-                f"FROM {TAB_FTO_FILES} WHERE FILE_ID = %s",
+                f"FROM {TAB_FTP_FILES} WHERE FILE_ID = %s",
                 (ctx.file_id,),
             )
             row = cur.fetchone()
@@ -180,7 +180,7 @@ def run_download(ctx: StepContext) -> int | None:
             ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
             if ctx.app_cfg.orch.dedupe_by_content:
                 cur.execute(
-                    f"SELECT ff.CHECKSUM FROM {TAB_FTO_FILES} ff "
+                    f"SELECT ff.CHECKSUM FROM {TAB_FTP_FILES} ff "
                     "WHERE ff.FILE_ID <> %s "
                     "AND ff.STATUS = 'COMPLETED' "
                     "ORDER BY ff.COMPLETED_AT DESC, ff.FILE_ID DESC "
@@ -192,7 +192,7 @@ def run_download(ctx: StepContext) -> int | None:
                     return True
 
             cur.execute(
-                f"UPDATE {TAB_FTO_FILES} "
+                f"UPDATE {TAB_FTP_FILES} "
                 "SET CHECKSUM = %s, FILE_STATUS = 'DOWNLOADED' "
                 "WHERE FILE_ID = %s",
                 (digest, ctx.file_id),

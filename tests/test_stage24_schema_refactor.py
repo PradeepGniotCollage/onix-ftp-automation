@@ -40,7 +40,7 @@ from onix_automation.tables import (
     TAB_APP_LOCKS,
     TAB_FILE_HISTORY,
     TAB_FILE_ITEMS,
-    TAB_FTO_FILES,
+    TAB_FTP_FILES,
     TAB_SCAN,
     TAB_UPDATE_LOGS,
 )
@@ -57,14 +57,14 @@ def _free_port() -> int:
 
 
 def test_table_constants_and_default_poll_interval_1800(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert TAB_FTO_FILES == "tab_fto_files"
+    assert TAB_FTP_FILES == "tab_ftp_files"
     assert TAB_FILE_ITEMS == "tab_file_items"
     assert TAB_FILE_HISTORY == "tab_file_history"
     assert TAB_UPDATE_LOGS == "tab_update_logs"
     assert TAB_SCAN == "tab_scan"
     assert TAB_APP_LOCKS == "tab_app_locks"
     assert set(ALL_TABLES) == {
-        "tab_fto_files",
+        "tab_ftp_files",
         "tab_file_items",
         "tab_file_history",
         "tab_update_logs",
@@ -101,13 +101,21 @@ def test_schema_and_identifier_mapping_completeness() -> None:
     assert mapping["removed_tables"] == ["schema_migrations"]
     for t_cols in mapping["columns"].values():
         for old_c, new_c in t_cols.items():
-            assert new_c == old_c.upper()
+            expected_col = "SCHEDULED_COUNT" if old_c == "queued" else old_c.upper()
+            assert new_c == expected_col
             assert new_c.encode("utf-8") == new_c.upper().encode("utf-8")
 
     schema_sql = (PROJECT_ROOT / "db" / "schema" / "schema.sql").read_text(encoding="utf-8")
     for new_t in ALL_TABLES:
         assert f"CREATE TABLE {new_t}" in schema_sql
-    for old_t in ("ftp_files", "file_items", "file_history", "update_logs", "scan_runs"):
+    for old_t in (
+        "ftp_files",
+        "tab_fto_files",
+        "file_items",
+        "file_history",
+        "update_logs",
+        "scan_runs",
+    ):
         assert not re.search(rf"\b{old_t}\b", schema_sql)
     assert not re.search(r"\bapp_locks\b", schema_sql)
     assert "ONIX_GLOBAL_LOCK" in schema_sql
@@ -176,7 +184,7 @@ def test_mysql_schema_parity_and_binary_uppercase_columns() -> None:
             (app_cfg.db.database,),
         )
         cols = cur.fetchall()
-        assert len(cols) == 75
+        assert len(cols) == 74
         by_tbl: dict[str, int] = {}
         for tbl, col, _pos in cols:
             tbl_s = str(tbl)
@@ -184,8 +192,8 @@ def test_mysql_schema_parity_and_binary_uppercase_columns() -> None:
             by_tbl[tbl_s] = by_tbl.get(tbl_s, 0) + 1
             assert col_s.encode("utf-8") == col_s.upper().encode("utf-8"), f"{tbl_s}.{col_s}"
         assert by_tbl == {
-            "tab_scan": 14,
-            "tab_fto_files": 20,
+            "tab_scan": 13,
+            "tab_ftp_files": 20,
             "tab_file_history": 12,
             "tab_file_items": 11,
             "tab_update_logs": 9,
@@ -279,8 +287,8 @@ def test_mysql_three_concurrent_workers_and_daemon_smoke(tmp_path: Path) -> None
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute(f"SELECT DISTINCT STATUS, FILE_STATUS FROM {TAB_FTO_FILES}")
-            assert cur.fetchall() == [("SCHEDULED", "QUEUED")]
+            cur.execute(f"SELECT DISTINCT STATUS, FILE_STATUS FROM {TAB_FTP_FILES}")
+            assert cur.fetchall() == [("SCHEDULED", "SCHEDULED")]
             cur.close()
 
         barrier = threading.Barrier(3)
@@ -299,7 +307,7 @@ def test_mysql_three_concurrent_workers_and_daemon_smoke(tmp_path: Path) -> None
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute(f"SELECT COUNT(*) FROM {TAB_FTO_FILES} WHERE STATUS = 'COMPLETED'")
+            cur.execute(f"SELECT COUNT(*) FROM {TAB_FTP_FILES} WHERE STATUS = 'COMPLETED'")
             assert int(cur.fetchone()[0]) == 3
             cur.close()
 

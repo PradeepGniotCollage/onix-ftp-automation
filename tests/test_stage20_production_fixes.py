@@ -376,7 +376,7 @@ def test_issue4_db_error_classification_and_run_once_isolation(
             cur = MagicMock()
 
             def _exec(sql: str, params=None) -> None:
-                if "INSERT INTO tab_fto_files" in sql and params:
+                if "INSERT INTO tab_ftp_files" in sql and params:
                     import posixpath
 
                     fname = posixpath.basename(str(params[1]))
@@ -598,11 +598,11 @@ def test_issue7_consistent_found_rows_pooled_and_direct(
             )
             run_id = int(pcur.lastrowid)
             pcur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, FOUND_AT, FILE_STATUS, "
                 "STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                 "VALUES (%s, '/incoming/f7.add.zip', 10, "
-                "UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 2, 'dk-f7')",
+                "UTC_TIMESTAMP(), 'SCHEDULED', 'SCHEDULED', 0, 2, 'dk-f7')",
                 (run_id,),
             )
             file_id = int(pcur.lastrowid)

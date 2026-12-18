@@ -126,7 +126,7 @@ Configure `CODE_UPDATER_ADAPTER` and `ONIX_ENGINE_ADAPTER` in `.env`:
 
 ## 7. Least-Privilege Database Users, Schema Initialization & Controlled Upgrade
 
-The tracking schema lives in [`db/schema/schema.sql`](db/schema/schema.sql) (exactly 6 operational InnoDB tables with 75 normalized `UPPER_SNAKE_CASE` columns across `tab_scan`, `tab_fto_files`, `tab_file_history`, `tab_file_items`, `tab_update_logs`, `tab_app_locks`, plus the mandatory `ONIX_GLOBAL_LOCK` seed row; no `schema_migrations` tracking table exists). On an empty database, initialize explicitly via:
+The tracking schema lives in [`db/schema/schema.sql`](db/schema/schema.sql) (exactly 6 operational InnoDB tables with 74 normalized `UPPER_SNAKE_CASE` columns across `tab_scan`, `tab_ftp_files`, `tab_file_history`, `tab_file_items`, `tab_update_logs`, `tab_app_locks`, plus the mandatory `ONIX_GLOBAL_LOCK` seed row; no `schema_migrations` tracking table exists). On an empty database, initialize explicitly via:
 
 ```bash
 python -m onix_automation.main init-db
@@ -149,11 +149,11 @@ python scripts/upgrade_schema.py --mode rollback-reduce --confirm-maintenance --
 
 ```mermaid
 erDiagram
-    tab_scan ||--o{ tab_fto_files : "discovers"
+    tab_scan ||--o{ tab_ftp_files : "discovers"
     tab_scan ||--o{ tab_file_history : "logs"
-    tab_fto_files ||--o{ tab_file_history : "tracks"
-    tab_fto_files ||--o{ tab_file_items : "contains"
-    tab_fto_files ||--o{ tab_app_locks : "locked_by"
+    tab_ftp_files ||--o{ tab_file_history : "tracks"
+    tab_ftp_files ||--o{ tab_file_items : "contains"
+    tab_ftp_files ||--o{ tab_app_locks : "locked_by"
     tab_file_history ||--o{ tab_update_logs : "records"
     tab_file_items ||--o{ tab_update_logs : "updates"
 ```
@@ -194,7 +194,7 @@ Provision least-privilege users using the template [`db/grants.sql`](db/grants.s
 | Symptom | Cause | Resolution |
 |---|---|---|
 | `healthcheck` returns `2` (`stale_lock_beyond_lease`) | Worker crashed or lost network | Next `run-once` / `daemon` cycle automatically takes over the stale lock, increments `FENCE_TOKEN`, marks `RUNNING` attempts `FAILED` (`worker lost`), resets `PROCESSING` items to `EXTRACTED`, and schedules retry or `HOLD`. |
-| File stuck in `HOLD` | Corrupt/malicious ZIP or retries exhausted | Inspect `ERROR_MSG` in `tab_fto_files` / `status`. Fix upstream or run `requeue --file-id N [--from-download]`, or permanently bypass with `skip --file-id N --reason "..."`. |
+| File stuck in `HOLD` | Corrupt/malicious ZIP or retries exhausted | Inspect `ERROR_MSG` in `tab_ftp_files` / `status`. Fix upstream or run `requeue --file-id N [--from-download]`, or permanently bypass with `skip --file-id N --reason "..."`. |
 | `strict` mode not picking new files | Head file is `HOLD` or waiting for retry | Run `status` to identify the blocking `FILE_ID`, then `requeue` or `skip` it. |
 | Leftover `.old-*` or `.staging-*` dirs | Crash during `EXTRACT` publish | Automatically recovered/cleaned on the next `EXTRACT` run or via `cleanup`. |
 | `Insufficient disk space` (`FAILED`) | Volume below `MIN_FREE_DISK_BYTES` | Free disk space or run `cleanup`; file will automatically retry after `RETRY_AT`. |

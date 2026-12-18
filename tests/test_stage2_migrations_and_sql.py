@@ -21,7 +21,7 @@ from onix_automation.tables import (
     TAB_APP_LOCKS,
     TAB_FILE_HISTORY,
     TAB_FILE_ITEMS,
-    TAB_FTO_FILES,
+    TAB_FTP_FILES,
     TAB_SCAN,
     TAB_UPDATE_LOGS,
 )
@@ -34,7 +34,7 @@ ALERTS_FILE = PROJECT_ROOT / "db" / "queries" / "alerts.sql"
 
 APPROVED_SIX_TABLES = {
     TAB_SCAN,
-    TAB_FTO_FILES,
+    TAB_FTP_FILES,
     TAB_FILE_HISTORY,
     TAB_FILE_ITEMS,
     TAB_UPDATE_LOGS,
@@ -102,7 +102,7 @@ def test_init_database_applies_schema_on_empty_and_refuses_non_empty() -> None:
     cur.fetchall.side_effect = [
         [],  # _fetch_existing_tables before init
         [(t,) for t in sorted(APPROVED_SIX_TABLES)],  # _fetch_existing_tables after init
-        [(TAB_SCAN, "RUN_ID"), (TAB_FTO_FILES, "FILE_ID")],  # information_schema.COLUMNS check
+        [(TAB_SCAN, "RUN_ID"), (TAB_FTP_FILES, "FILE_ID")],  # information_schema.COLUMNS check
     ]
     cur.fetchone.return_value = (1,)
 
@@ -391,38 +391,46 @@ def test_mysql_integration_check_constraints_and_foreign_keys() -> None:
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    f"INSERT INTO {TAB_FTO_FILES} "
+                    f"INSERT INTO {TAB_FTP_FILES} "
                     "(RUN_ID, FILE_PATH, FILE_SIZE, "
                     "FILE_STATUS, STATUS, DEDUPE_KEY) "
                     "VALUES (%s, '/a.zip', 10, 'INVALID', 'SCHEDULED', %s)",
                     (run_id, "d" * 64),
                 )
 
-            # QUEUED is no longer accepted for STATUS (only SCHEDULED)
+            # QUEUED is no longer accepted for STATUS or FILE_STATUS (only SCHEDULED)
             with pytest.raises(MySQLError):
                 cur.execute(
-                    f"INSERT INTO {TAB_FTO_FILES} "
+                    f"INSERT INTO {TAB_FTP_FILES} "
                     "(RUN_ID, FILE_PATH, FILE_SIZE, "
                     "FILE_STATUS, STATUS, DEDUPE_KEY) "
-                    "VALUES (%s, '/old_q.zip', 10, 'QUEUED', 'QUEUED', %s)",
+                    "VALUES (%s, '/old_q.zip', 10, 'SCHEDULED', 'QUEUED', %s)",
                     (run_id, "f" * 64),
+                )
+            with pytest.raises(MySQLError):
+                cur.execute(
+                    f"INSERT INTO {TAB_FTP_FILES} "
+                    "(RUN_ID, FILE_PATH, FILE_SIZE, "
+                    "FILE_STATUS, STATUS, DEDUPE_KEY) "
+                    "VALUES (%s, '/old_fs_q.zip', 10, 'QUEUED', 'SCHEDULED', %s)",
+                    (run_id, "g" * 64),
                 )
 
             with pytest.raises(MySQLError):
                 cur.execute(
-                    f"INSERT INTO {TAB_FTO_FILES} "
+                    f"INSERT INTO {TAB_FTP_FILES} "
                     "(RUN_ID, FILE_PATH, FILE_SIZE, "
                     "FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                     "VALUES (%s, '/chk_bad.zip', 100, "
-                    "'QUEUED', 'SCHEDULED', 4, 3, %s)",
+                    "'SCHEDULED', 'SCHEDULED', 4, 3, %s)",
                     (run_id, "e" * 64),
                 )
 
             cur.execute(
-                f"INSERT INTO {TAB_FTO_FILES} "
+                f"INSERT INTO {TAB_FTP_FILES} "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, "
                 "FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
-                "VALUES (%s, '/chk.zip', 100, 'QUEUED', 'SCHEDULED', 0, 3, %s)",
+                "VALUES (%s, '/chk.zip', 100, 'SCHEDULED', 'SCHEDULED', 0, 3, %s)",
                 (run_id, "c" * 64),
             )
             file_id = cur.lastrowid
@@ -546,7 +554,7 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
             run_id = cur.lastrowid
 
             specs = [
-                ("f_queued.zip", "QUEUED", "SCHEDULED", "1" * 64),
+                ("f_queued.zip", "SCHEDULED", "SCHEDULED", "1" * 64),
                 ("f_ok.zip", "DOWNLOADED", "COMPLETED", "2" * 64),
                 ("f_hold.zip", "FAILED", "HOLD", "3" * 64),
                 ("f_dup.zip", "DUPLICATE", "SKIPPED", "4" * 64),
@@ -556,7 +564,7 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
             for fname, fstat, pstat, dkey in specs:
                 if pstat == "RUNNING":
                     cur.execute(
-                        f"INSERT INTO {TAB_FTO_FILES} "
+                        f"INSERT INTO {TAB_FTP_FILES} "
                         "(RUN_ID, FILE_PATH, FILE_SIZE, "
                         "FILE_STATUS, STATUS, DEDUPE_KEY, STARTED_AT, HEARTBEAT_AT) "
                         "VALUES (%s, %s, 500, %s, 'RUNNING', %s, "
@@ -566,7 +574,7 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
                     )
                 elif pstat == "COMPLETED":
                     cur.execute(
-                        f"INSERT INTO {TAB_FTO_FILES} "
+                        f"INSERT INTO {TAB_FTP_FILES} "
                         "(RUN_ID, FILE_PATH, FILE_SIZE, "
                         "FILE_STATUS, STATUS, DEDUPE_KEY, COMPLETED_AT) "
                         "VALUES (%s, %s, 500, %s, 'COMPLETED', %s, UTC_TIMESTAMP())",
@@ -574,7 +582,7 @@ def test_mysql_integration_reports_and_alerts_execution() -> None:
                     )
                 else:
                     cur.execute(
-                        f"INSERT INTO {TAB_FTO_FILES} "
+                        f"INSERT INTO {TAB_FTP_FILES} "
                         "(RUN_ID, FILE_PATH, FILE_SIZE, "
                         "FILE_STATUS, STATUS, DEDUPE_KEY, ERROR_MSG) "
                         "VALUES (%s, %s, 500, %s, %s, %s, 'err')",

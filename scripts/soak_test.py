@@ -308,7 +308,7 @@ def run_soak(
         with db.connection() as conn:
             cur = conn.cursor()
             try:
-                cur.execute("SELECT COUNT(*) FROM tab_fto_files WHERE STATUS = 'RUNNING'")
+                cur.execute("SELECT COUNT(*) FROM tab_ftp_files WHERE STATUS = 'RUNNING'")
                 stuck_files = int(cur.fetchone()[0])
                 cur.execute("SELECT COUNT(*) FROM tab_scan WHERE STATUS = 'RUNNING'")
                 stuck_runs = int(cur.fetchone()[0])

@@ -1,6 +1,6 @@
 {
   "tables": {
-    "ftp_files": "tab_fto_files",
+    "ftp_files": "tab_ftp_files",
     "file_items": "tab_file_items",
     "file_history": "tab_file_history",
     "update_logs": "tab_update_logs",
@@ -11,8 +11,8 @@
     "schema_migrations"
   ],
   "removed_columns": {
-    "tab_scan": ["RUN_REF", "FAILED", "FTP_ENTRIES", "TIMEZONE", "NOTIF_AT"],
-    "tab_fto_files": ["FILE_NAME"],
+    "tab_scan": ["RUN_REF", "COMPLETED", "FAILED", "FTP_ENTRIES", "TIMEZONE", "NOTIF_AT"],
+    "tab_ftp_files": ["FILE_NAME"],
     "tab_update_logs": ["FILE_ID", "CREATED_AT"],
     "tab_app_locks": ["LOCK_ID", "RELEASED_AT"]
   },
@@ -91,8 +91,7 @@
       "started_at": "STARTED_AT",
       "completed_at": "COMPLETED_AT",
       "discovered": "DISCOVERED",
-      "queued": "QUEUED",
-      "completed": "COMPLETED",
+      "queued": "SCHEDULED_COUNT",
       "clock_skew": "CLOCK_SKEW",
       "slot_date": "SLOT_DATE",
       "slot_time": "SLOT_TIME",
@@ -115,11 +114,11 @@
   },
   "indexes": {
     "ftp_files": {
-      "fk_ftp_files_run": "fk_tab_fto_files_run",
-      "idx_ftp_files_file_status": "idx_tab_fto_files_file_status",
-      "idx_ftp_files_ordering": "idx_tab_fto_files_ordering",
-      "idx_ftp_files_status_retry": "idx_tab_fto_files_status_retry",
-      "uq_ftp_files_dedupe": "uq_tab_fto_files_dedupe"
+      "fk_ftp_files_run": "fk_tab_ftp_files_run",
+      "idx_ftp_files_file_status": "idx_tab_ftp_files_file_status",
+      "idx_ftp_files_ordering": "idx_tab_ftp_files_ordering",
+      "idx_ftp_files_status_retry": "idx_tab_ftp_files_status_retry",
+      "uq_ftp_files_dedupe": "uq_tab_ftp_files_dedupe"
     },
     "file_items": {
       "idx_file_items_file_kind": "idx_tab_file_items_file_kind",
@@ -144,7 +143,7 @@
   "foreign_keys": {
     "ftp_files": {
       "fk_ftp_files_run": {
-        "new_name": "fk_tab_fto_files_run",
+        "new_name": "fk_tab_ftp_files_run",
         "old_column": "run_id",
         "new_column": "RUN_ID",
         "old_ref_table": "scan_runs",
@@ -159,7 +158,7 @@
         "old_column": "file_id",
         "new_column": "FILE_ID",
         "old_ref_table": "ftp_files",
-        "new_ref_table": "tab_fto_files",
+        "new_ref_table": "tab_ftp_files",
         "old_ref_column": "file_id",
         "new_ref_column": "FILE_ID"
       }
@@ -170,7 +169,7 @@
         "old_column": "file_id",
         "new_column": "FILE_ID",
         "old_ref_table": "ftp_files",
-        "new_ref_table": "tab_fto_files",
+        "new_ref_table": "tab_ftp_files",
         "old_ref_column": "file_id",
         "new_ref_column": "FILE_ID"
       },
@@ -211,7 +210,7 @@
         "old_column": "file_id",
         "new_column": "FILE_ID",
         "old_ref_table": "ftp_files",
-        "new_ref_table": "tab_fto_files",
+        "new_ref_table": "tab_ftp_files",
         "old_ref_column": "file_id",
         "new_ref_column": "FILE_ID"
       }
@@ -220,19 +219,19 @@
   "check_constraints": {
     "ftp_files": {
       "chk_ftp_files_file_status": {
-        "new_name": "chk_tab_fto_files_file_status",
+        "new_name": "chk_tab_ftp_files_file_status",
         "old_clause": "(`file_status` in (_utf8mb4\\'DISCOVERED\\',_utf8mb4\\'QUEUED\\',_utf8mb4\\'DOWNLOADED\\',_utf8mb4\\'DUPLICATE\\',_utf8mb4\\'FAILED\\'))"
       },
       "chk_ftp_files_retry_bounds": {
-        "new_name": "chk_tab_fto_files_retry_bounds",
+        "new_name": "chk_tab_ftp_files_retry_bounds",
         "old_clause": "((`retries` >= 0) and (`network_retries` >= 0) and (`retries` >= `network_retries`) and ((`retries` - `network_retries`) <= `max_retries`))"
       },
       "chk_ftp_files_status": {
-        "new_name": "chk_tab_fto_files_status",
+        "new_name": "chk_tab_ftp_files_status",
         "old_clause": "(`status` in (_utf8mb4\\'QUEUED\\',_utf8mb4\\'RUNNING\\',_utf8mb4\\'COMPLETED\\',_utf8mb4\\'FAILED\\',_utf8mb4\\'HOLD\\',_utf8mb4\\'SKIPPED\\'))"
       },
       "chk_ftp_files_step": {
-        "new_name": "chk_tab_fto_files_step",
+        "new_name": "chk_tab_ftp_files_step",
         "old_clause": "((`step` is null) or (`step` in (_utf8mb4\\'DOWNLOAD\\',_utf8mb4\\'ZIP_VALIDATE\\',_utf8mb4\\'EXTRACT\\',_utf8mb4\\'CODE_UPDATER\\',_utf8mb4\\'ONIX_ENGINE\\',_utf8mb4\\'VERIFY\\')))"
       }
     },

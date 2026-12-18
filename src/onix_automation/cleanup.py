@@ -13,7 +13,7 @@ from typing import Any
 from onix_automation.config import AppConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.events import record_event
-from onix_automation.tables import TAB_FILE_HISTORY, TAB_FTO_FILES
+from onix_automation.tables import TAB_FILE_HISTORY, TAB_FTP_FILES
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ def run_cleanup(
     def _fetch_file_sets(conn: Any) -> tuple[set[int], set[int]]:
         cur = conn.cursor()
         try:
-            cur.execute(f"SELECT FILE_ID, STATUS FROM {TAB_FTO_FILES}")
+            cur.execute(f"SELECT FILE_ID, STATUS FROM {TAB_FTP_FILES}")
             protected: set[int] = set()
             finished: set[int] = set()
             for fid, status in cur.fetchall():
@@ -158,7 +158,7 @@ def run_cleanup(
                 if dry_run:
                     cur.execute(
                         f"SELECT COUNT(*) FROM {TAB_FILE_HISTORY} fh "
-                        f"JOIN {TAB_FTO_FILES} ff ON ff.FILE_ID = fh.FILE_ID "
+                        f"JOIN {TAB_FTP_FILES} ff ON ff.FILE_ID = fh.FILE_ID "
                         "WHERE fh.KIND = 'EVENT' AND ff.STATUS = 'COMPLETED' "
                         "AND fh.STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
                         (app_cfg.ops.event_retention_days,),
@@ -166,7 +166,7 @@ def run_cleanup(
                     return int(cur.fetchone()[0])
                 cur.execute(
                     f"DELETE fh FROM {TAB_FILE_HISTORY} fh "
-                    f"JOIN {TAB_FTO_FILES} ff ON ff.FILE_ID = fh.FILE_ID "
+                    f"JOIN {TAB_FTP_FILES} ff ON ff.FILE_ID = fh.FILE_ID "
                     "WHERE fh.KIND = 'EVENT' AND ff.STATUS = 'COMPLETED' "
                     "AND fh.STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
                     (app_cfg.ops.event_retention_days,),
@@ -191,7 +191,7 @@ def recover_failed_local_housekeeping(app_cfg: AppConfig, db: DatabaseManager) -
         try:
             cur.execute(
                 "SELECT ff.FILE_ID, SUBSTRING_INDEX(ff.FILE_PATH, '/', -1) AS FILE_NAME "
-                f"FROM {TAB_FTO_FILES} ff "
+                f"FROM {TAB_FTP_FILES} ff "
                 "WHERE ff.STATUS = 'COMPLETED' "
                 "AND EXISTS ("
                 f"  SELECT 1 FROM {TAB_FILE_HISTORY} fh "

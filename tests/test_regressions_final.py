@@ -21,6 +21,8 @@ from scripts.upgrade_schema import (
     find_mysqldump_binary,
     run_rollback,
     run_upgrade,
+    run_v005_rollback,
+    run_v005_upgrade,
 )
 
 from onix_automation.adapters.base import ItemContext
@@ -67,6 +69,7 @@ def _recreate_legacy_v001_v003(conn: mysql.connector.MySQLConnection) -> None:
         "tab_app_locks",
         "tab_file_items",
         "tab_file_history",
+        "tab_ftp_files",
         "tab_fto_files",
         "tab_scan",
         "update_logs",
@@ -338,8 +341,21 @@ def test_f1_rollback_then_reupgrade_idempotent_roundtrip(tmp_path: Path) -> None
 
         res2 = run_upgrade(mig_cfg, backup_dir=bkp_dir, confirm_maintenance=True)
         assert res2.last_completed_step == "completed"
-        assert res2.post_counts["tab_fto_files"] == 1
+        assert res2.post_counts["tab_ftp_files"] == 1
         assert res2.post_status_counts == {"SCHEDULED": 1}
+
+        # F3/F13 V005 roundtrip: 74-col -> rollback-v005 -> v005 (74-col)
+        rb5 = run_v005_rollback(
+            mig_cfg,
+            backup_file=res2.backup_file,
+            confirm_maintenance=True,
+            confirm_rollback=True,
+        )
+        assert rb5.last_completed_step == "rollback_v005_completed"
+        up5 = run_v005_upgrade(mig_cfg, backup_dir=bkp_dir, confirm_maintenance=True)
+        assert up5.last_completed_step == "v005_completed"
+        assert up5.post_counts["tab_ftp_files"] == 1
+        assert up5.converted_rows == 1
     finally:
         # Leave test DB cleanly back on canonical 75-column schema
         conn2 = mysql.connector.connect(
@@ -356,6 +372,7 @@ def test_f1_rollback_then_reupgrade_idempotent_roundtrip(tmp_path: Path) -> None
                 "tab_app_locks",
                 "tab_file_items",
                 "tab_file_history",
+                "tab_ftp_files",
                 "tab_fto_files",
                 "tab_scan",
                 "update_logs",
@@ -470,7 +487,7 @@ def test_f5_persistent_db_alert_dedupe_f8_python_sigterm_f9_null_loop_and_f10_st
             cur.execute("INSERT INTO tab_scan (STATUS) VALUES ('COMPLETED')")
             s_id = int(cur.lastrowid)
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, STARTED_AT, FILE_STATUS, STATUS, "
                 "RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                 "VALUES (%s, '/incoming/001.zip', 100, 1, "
@@ -479,10 +496,10 @@ def test_f5_persistent_db_alert_dedupe_f8_python_sigterm_f9_null_loop_and_f10_st
             )
             f_blk = int(cur.lastrowid)
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, FILE_STATUS, STATUS, "
                 "RETRIES, MAX_RETRIES, DEDUPE_KEY) "
-                "VALUES (%s, '/incoming/002.zip', 100, 2, 'QUEUED', 'SCHEDULED', 0, 3, %s)",
+                "VALUES (%s, '/incoming/002.zip', 100, 2, 'SCHEDULED', 'SCHEDULED', 0, 3, %s)",
                 (s_id, "2" * 64),
             )
             f_next = int(cur.lastrowid)
@@ -494,7 +511,7 @@ def test_f5_persistent_db_alert_dedupe_f8_python_sigterm_f9_null_loop_and_f10_st
         assert acq is not None and acq.file_id == f_next
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT STATUS, ERROR_MSG FROM tab_fto_files WHERE FILE_ID = %s", (f_blk,))
+            cur.execute("SELECT STATUS, ERROR_MSG FROM tab_ftp_files WHERE FILE_ID = %s", (f_blk,))
             row_blk = cur.fetchone()
             assert (
                 row_blk is not None
@@ -552,7 +569,7 @@ def test_f5_persistent_db_alert_dedupe_f8_python_sigterm_f9_null_loop_and_f10_st
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT STATUS, ERROR_MSG, RETRIES FROM tab_fto_files ORDER BY FILE_ID DESC LIMIT 1"
+                "SELECT STATUS, ERROR_MSG, RETRIES FROM tab_ftp_files ORDER BY FILE_ID DESC LIMIT 1"
             )
             st_sig, err_sig, ret_sig = cur.fetchone()
             assert st_sig == "FAILED"

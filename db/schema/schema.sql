@@ -1,5 +1,5 @@
 -- ONIX FTP Automation - Final Production Schema (MySQL 8.0+)
--- Exactly six operational tables with UPPER_SNAKE_CASE columns; 75 columns total.
+-- Exactly six operational tables with UPPER_SNAKE_CASE columns; 74 columns total.
 -- No separate migration tracking table.
 
 CREATE TABLE tab_scan (
@@ -8,8 +8,7 @@ CREATE TABLE tab_scan (
     STARTED_AT DATETIME NOT NULL DEFAULT (UTC_TIMESTAMP()),
     COMPLETED_AT DATETIME NULL,
     DISCOVERED INT NOT NULL DEFAULT 0,
-    QUEUED INT NOT NULL DEFAULT 0,
-    COMPLETED INT NOT NULL DEFAULT 0,
+    SCHEDULED_COUNT INT NOT NULL DEFAULT 0,
     CLOCK_SKEW INT NOT NULL DEFAULT 0,
     SLOT_DATE DATE NULL,
     SLOT_TIME VARCHAR(5) NULL,
@@ -25,7 +24,7 @@ CREATE TABLE tab_scan (
         CHECK (NOTIF_STATUS IS NULL OR NOTIF_STATUS IN ('SENT', 'FAILED', 'SKIPPED', 'TEST_CAPTURED'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE tab_fto_files (
+CREATE TABLE tab_ftp_files (
     FILE_ID BIGINT NOT NULL AUTO_INCREMENT,
     RUN_ID BIGINT NOT NULL,
     FILE_PATH VARCHAR(1000) NOT NULL,
@@ -47,19 +46,19 @@ CREATE TABLE tab_fto_files (
     RETRY_AT DATETIME NULL,
     ERROR_MSG TEXT NULL,
     PRIMARY KEY (FILE_ID),
-    UNIQUE KEY uq_tab_fto_files_dedupe (DEDUPE_KEY),
-    KEY idx_tab_fto_files_file_status (FILE_STATUS),
-    KEY idx_tab_fto_files_status_retry (STATUS, RETRY_AT),
-    KEY idx_tab_fto_files_ordering (FILE_SEQ, REMOTE_MTIME, FOUND_AT, FILE_ID),
-    KEY fk_tab_fto_files_run (RUN_ID),
-    CONSTRAINT fk_tab_fto_files_run
+    UNIQUE KEY uq_tab_ftp_files_dedupe (DEDUPE_KEY),
+    KEY idx_tab_ftp_files_file_status (FILE_STATUS),
+    KEY idx_tab_ftp_files_status_retry (STATUS, RETRY_AT),
+    KEY idx_tab_ftp_files_ordering (FILE_SEQ, REMOTE_MTIME, FOUND_AT, FILE_ID),
+    KEY fk_tab_ftp_files_run (RUN_ID),
+    CONSTRAINT fk_tab_ftp_files_run
         FOREIGN KEY (RUN_ID) REFERENCES tab_scan (RUN_ID)
         ON DELETE RESTRICT,
-    CONSTRAINT chk_tab_fto_files_file_status
-        CHECK (FILE_STATUS IN ('DISCOVERED', 'QUEUED', 'DOWNLOADED', 'DUPLICATE', 'FAILED')),
-    CONSTRAINT chk_tab_fto_files_status
+    CONSTRAINT chk_tab_ftp_files_file_status
+        CHECK (FILE_STATUS IN ('DISCOVERED', 'SCHEDULED', 'DOWNLOADED', 'DUPLICATE', 'FAILED')),
+    CONSTRAINT chk_tab_ftp_files_status
         CHECK (STATUS IN ('SCHEDULED', 'RUNNING', 'COMPLETED', 'FAILED', 'HOLD', 'SKIPPED')),
-    CONSTRAINT chk_tab_fto_files_step
+    CONSTRAINT chk_tab_ftp_files_step
         CHECK (
             STEP IS NULL OR STEP IN (
                 'DOWNLOAD',
@@ -70,7 +69,7 @@ CREATE TABLE tab_fto_files (
                 'VERIFY'
             )
         ),
-    CONSTRAINT chk_tab_fto_files_retry_bounds
+    CONSTRAINT chk_tab_ftp_files_retry_bounds
         CHECK (
             RETRIES >= 0
             AND NETWORK_RETRIES >= 0
@@ -97,7 +96,7 @@ CREATE TABLE tab_file_history (
     KEY idx_tab_file_history_file_time (FILE_ID, STARTED_AT),
     KEY idx_tab_file_history_run_kind (RUN_ID, KIND, NAME),
     CONSTRAINT fk_tab_file_history_file
-        FOREIGN KEY (FILE_ID) REFERENCES tab_fto_files (FILE_ID)
+        FOREIGN KEY (FILE_ID) REFERENCES tab_ftp_files (FILE_ID)
         ON DELETE RESTRICT,
     CONSTRAINT fk_tab_file_history_run
         FOREIGN KEY (RUN_ID) REFERENCES tab_scan (RUN_ID)
@@ -169,7 +168,7 @@ CREATE TABLE tab_file_items (
     UNIQUE KEY uq_tab_file_items_path_hash (FILE_ID, PATH_HASH),
     KEY idx_tab_file_items_file_kind (FILE_ID, KIND),
     CONSTRAINT fk_tab_file_items_file
-        FOREIGN KEY (FILE_ID) REFERENCES tab_fto_files (FILE_ID)
+        FOREIGN KEY (FILE_ID) REFERENCES tab_ftp_files (FILE_ID)
         ON DELETE RESTRICT,
     CONSTRAINT chk_tab_file_items_kind
         CHECK (KIND IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER', 'SOURCE_ZIP', 'EXTRACTED_XML', 'LOG', 'REPORT')),
@@ -215,7 +214,7 @@ CREATE TABLE tab_app_locks (
     PRIMARY KEY (LOCK_NAME),
     KEY fk_tab_app_locks_file (FILE_ID),
     CONSTRAINT fk_tab_app_locks_file
-        FOREIGN KEY (FILE_ID) REFERENCES tab_fto_files (FILE_ID)
+        FOREIGN KEY (FILE_ID) REFERENCES tab_ftp_files (FILE_ID)
         ON DELETE SET NULL,
     CONSTRAINT chk_tab_app_locks_status
         CHECK (STATUS IN ('LOCKED', 'RELEASED')),

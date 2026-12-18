@@ -31,7 +31,7 @@ from onix_automation.db import create_direct_connection  # noqa: E402
 from onix_automation.sql_utils import split_sql_statements  # noqa: E402
 
 TABLE_MAP: dict[str, str] = {
-    "ftp_files": "tab_fto_files",
+    "ftp_files": "tab_ftp_files",
     "file_items": "tab_file_items",
     "file_history": "tab_file_history",
     "update_logs": "tab_update_logs",
@@ -40,15 +40,35 @@ TABLE_MAP: dict[str, str] = {
 }
 LEGACY_TABLES = tuple(TABLE_MAP.keys())
 NEW_TABLES = tuple(TABLE_MAP.values())
+V004_NEW_TABLES = (
+    "tab_fto_files",
+    "tab_file_items",
+    "tab_file_history",
+    "tab_update_logs",
+    "tab_scan",
+    "tab_app_locks",
+)
 UPGRADE_SQL_PATH = PROJECT_ROOT / "db" / "upgrade" / "one_time_rename.sql"
 ROLLBACK_SQL_PATH = PROJECT_ROOT / "db" / "upgrade" / "rollback_rename.sql"
 REDUCE_SQL_PATH = PROJECT_ROOT / "db" / "upgrade" / "V004__column_reduction.sql"
 REDUCE_ROLLBACK_SQL_PATH = PROJECT_ROOT / "db" / "upgrade" / "V004__column_reduction_rollback.sql"
+V005_SQL_PATH = PROJECT_ROOT / "db" / "upgrade" / "V005__naming_and_scan_counters.sql"
+V005_ROLLBACK_SQL_PATH = (
+    PROJECT_ROOT / "db" / "upgrade" / "V005__naming_and_scan_counters_rollback.sql"
+)
 BASELINE_PATH = PROJECT_ROOT / "db" / "schema" / "baseline_v001_v003.json"
 MAPPING_PATH = PROJECT_ROOT / "db" / "schema" / "identifier_mapping.json"
 MIGRATIONS_DIR = PROJECT_ROOT / "db" / "migrations"
 
 FINAL_EXPECTED_COLUMN_COUNTS: dict[str, int] = {
+    "tab_scan": 13,
+    "tab_ftp_files": 20,
+    "tab_file_history": 12,
+    "tab_file_items": 11,
+    "tab_update_logs": 9,
+    "tab_app_locks": 9,
+}
+PRE_V005_EXPECTED_COLUMN_COUNTS: dict[str, int] = {
     "tab_scan": 14,
     "tab_fto_files": 20,
     "tab_file_history": 12,
@@ -337,19 +357,28 @@ def _verify_post_upgrade(
     pre_counts: dict[str, int],
     pre_status_counts: dict[str, int],
     pre_file_status_counts: dict[str, int],
+    *,
+    expect_v004_only: bool = False,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    post_counts = _capture_row_counts(cur, NEW_TABLES)
-    for old_t, new_t in TABLE_MAP.items():
+    target_tables = V004_NEW_TABLES if expect_v004_only else NEW_TABLES
+    target_ftp_table = "tab_fto_files" if expect_v004_only else "tab_ftp_files"
+    expected_col_counts = (
+        PRE_V005_EXPECTED_COLUMN_COUNTS if expect_v004_only else FINAL_EXPECTED_COLUMN_COUNTS
+    )
+    table_map = {**TABLE_MAP, "ftp_files": target_ftp_table}
+
+    post_counts = _capture_row_counts(cur, target_tables)
+    for old_t, new_t in table_map.items():
         if post_counts[new_t] != pre_counts[old_t]:
             raise UpgradeExecutionError(
                 f"Row count mismatch on {old_t} -> {new_t}: "
                 f"pre={pre_counts[old_t]}, post={post_counts[new_t]}"
             )
 
-    post_status_counts = _capture_column_counts(cur, "tab_fto_files", "STATUS")
+    post_status_counts = _capture_column_counts(cur, target_ftp_table, "STATUS")
     if post_status_counts.get("QUEUED", 0) != 0:
         raise UpgradeExecutionError(
-            f"QUEUED rows still remain in tab_fto_files.STATUS: {post_status_counts}"
+            f"QUEUED rows still remain in {target_ftp_table}.STATUS: {post_status_counts}"
         )
     expected_scheduled = pre_status_counts.get("QUEUED", 0)
     if post_status_counts.get("SCHEDULED", 0) != expected_scheduled:
@@ -363,12 +392,34 @@ def _verify_post_upgrade(
                 f"Unexpected change in STATUS={st!r}: "
                 f"pre={pre_status_counts.get(st, 0)}, post={post_status_counts.get(st, 0)}"
             )
-    post_file_status_counts = _capture_column_counts(cur, "tab_fto_files", "FILE_STATUS")
-    if post_file_status_counts != pre_file_status_counts:
-        raise UpgradeExecutionError(
-            f"FILE_STATUS counts changed unexpectedly: "
-            f"pre={pre_file_status_counts}, post={post_file_status_counts}"
+    post_file_status_counts = _capture_column_counts(cur, target_ftp_table, "FILE_STATUS")
+    if expect_v004_only:
+        if post_file_status_counts != pre_file_status_counts:
+            raise UpgradeExecutionError(
+                f"FILE_STATUS counts changed unexpectedly: "
+                f"pre={pre_file_status_counts}, post={post_file_status_counts}"
+            )
+    else:
+        if post_file_status_counts.get("QUEUED", 0) != 0:
+            raise UpgradeExecutionError(
+                f"QUEUED rows still remain in {target_ftp_table}.FILE_STATUS: "
+                f"{post_file_status_counts}"
+            )
+        expected_fs_sched = pre_file_status_counts.get("QUEUED", 0) + pre_file_status_counts.get(
+            "SCHEDULED", 0
         )
+        if post_file_status_counts.get("SCHEDULED", 0) != expected_fs_sched:
+            raise UpgradeExecutionError(
+                f"FILE_STATUS SCHEDULED count mismatch: expected={expected_fs_sched}, "
+                f"actual={post_file_status_counts.get('SCHEDULED', 0)}"
+            )
+        for fst in ("DISCOVERED", "DOWNLOADED", "DUPLICATE", "FAILED"):
+            if post_file_status_counts.get(fst, 0) != pre_file_status_counts.get(fst, 0):
+                raise UpgradeExecutionError(
+                    f"Unexpected change in FILE_STATUS={fst!r}: "
+                    f"pre={pre_file_status_counts.get(fst, 0)}, "
+                    f"post={post_file_status_counts.get(fst, 0)}"
+                )
 
     # Binary uppercase column check
     cur.execute(
@@ -376,7 +427,7 @@ def _verify_post_upgrade(
         "FROM information_schema.COLUMNS "
         "WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s) "
         "AND BINARY COLUMN_NAME <> BINARY UPPER(COLUMN_NAME)",
-        (db_name, *NEW_TABLES),
+        (db_name, *target_tables),
     )
     bad_cols = cur.fetchall()
     if bad_cols:
@@ -390,78 +441,92 @@ def _verify_post_upgrade(
     mapping = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))
 
     # Verify foreign keys, indexes, and CHECK constraints
-    expected_fks = {
-        info["new_name"] for t_fks in mapping["foreign_keys"].values() for info in t_fks.values()
-    }
-    cur.execute(
-        "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
-        "WHERE CONSTRAINT_SCHEMA = %s AND CONSTRAINT_TYPE = 'FOREIGN KEY' "
-        "AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s)",
-        (db_name, *NEW_TABLES),
-    )
-    actual_fks = {str(r[0]) for r in cur.fetchall()}
-    if actual_fks != expected_fks:
-        raise UpgradeExecutionError(
-            f"FK constraint mismatch: expected={sorted(expected_fks)}, actual={sorted(actual_fks)}"
+    if not expect_v004_only:
+        expected_fks = {
+            info["new_name"]
+            for t_fks in mapping["foreign_keys"].values()
+            for info in t_fks.values()
+        }
+        cur.execute(
+            "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+            "WHERE CONSTRAINT_SCHEMA = %s AND CONSTRAINT_TYPE = 'FOREIGN KEY' "
+            "AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s)",
+            (db_name, *target_tables),
         )
+        actual_fks = {str(r[0]) for r in cur.fetchall()}
+        if actual_fks != expected_fks:
+            raise UpgradeExecutionError(
+                f"FK mismatch: expected={sorted(expected_fks)}, actual={sorted(actual_fks)}"
+            )
 
-    expected_chks = {
-        info["new_name"]
-        for t_chks in mapping["check_constraints"].values()
-        for info in t_chks.values()
-    }
-    cur.execute(
-        "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
-        "WHERE CONSTRAINT_SCHEMA = %s AND CONSTRAINT_TYPE = 'CHECK' "
-        "AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s)",
-        (db_name, *NEW_TABLES),
-    )
-    actual_chks = {str(r[0]) for r in cur.fetchall()}
-    if actual_chks != expected_chks:
-        raise UpgradeExecutionError(
-            f"CHECK constraint mismatch: expected={sorted(expected_chks)}, "
-            f"actual={sorted(actual_chks)}"
+        expected_chks = {
+            info["new_name"]
+            for t_chks in mapping["check_constraints"].values()
+            for info in t_chks.values()
+        }
+        cur.execute(
+            "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+            "WHERE CONSTRAINT_SCHEMA = %s AND CONSTRAINT_TYPE = 'CHECK' "
+            "AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s)",
+            (db_name, *target_tables),
         )
+        actual_chks = {str(r[0]) for r in cur.fetchall()}
+        if actual_chks != expected_chks:
+            raise UpgradeExecutionError(
+                f"CHECK mismatch: expected={sorted(expected_chks)}, actual={sorted(actual_chks)}"
+            )
 
-    expected_idxs = {
-        new_idx for t_idxs in mapping["indexes"].values() for new_idx in t_idxs.values()
-    }
-    cur.execute(
-        "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
-        "WHERE TABLE_SCHEMA = %s AND INDEX_NAME <> 'PRIMARY' "
-        "AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s)",
-        (db_name, *NEW_TABLES),
-    )
-    actual_idxs = {str(r[0]) for r in cur.fetchall()}
-    if actual_idxs != expected_idxs:
-        raise UpgradeExecutionError(
-            f"Index mismatch: expected={sorted(expected_idxs)}, actual={sorted(actual_idxs)}"
+        expected_idxs = {
+            new_idx for t_idxs in mapping["indexes"].values() for new_idx in t_idxs.values()
+        }
+        cur.execute(
+            "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+            "WHERE TABLE_SCHEMA = %s AND INDEX_NAME <> 'PRIMARY' "
+            "AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s)",
+            (db_name, *target_tables),
         )
+        actual_idxs = {str(r[0]) for r in cur.fetchall()}
+        if actual_idxs != expected_idxs:
+            raise UpgradeExecutionError(
+                f"Index mismatch: expected={sorted(expected_idxs)}, actual={sorted(actual_idxs)}"
+            )
 
+    status_chk = "chk_tab_fto_files_status" if expect_v004_only else "chk_tab_ftp_files_status"
     cur.execute(
         "SELECT CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS "
-        "WHERE CONSTRAINT_SCHEMA = %s AND CONSTRAINT_NAME = 'chk_tab_fto_files_status'",
-        (db_name,),
+        "WHERE CONSTRAINT_SCHEMA = %s AND CONSTRAINT_NAME = %s",
+        (db_name, status_chk),
     )
     chk_row = cur.fetchone()
     chk_clause = str(chk_row[0]) if chk_row else ""
     if "SCHEDULED" not in chk_clause or "QUEUED" in chk_clause:
         raise UpgradeExecutionError(
-            f"chk_tab_fto_files_status must allow SCHEDULED and exclude QUEUED; got {chk_clause!r}"
+            f"{status_chk} must allow SCHEDULED and exclude QUEUED; got {chk_clause!r}"
         )
 
-    # Verify exact reduced column counts (75 total) and LOCK_NAME PK
+    if not expect_v004_only:
+        cur.execute(
+            "SELECT CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS "
+            "WHERE CONSTRAINT_SCHEMA = %s AND CONSTRAINT_NAME = 'chk_tab_ftp_files_file_status'",
+            (db_name,),
+        )
+        fs_row = cur.fetchone()
+        fs_clause = str(fs_row[0]) if fs_row else ""
+        if "SCHEDULED" not in fs_clause or "QUEUED" in fs_clause:
+            raise UpgradeExecutionError(
+                f"chk_tab_ftp_files_file_status must use SCHEDULED; got {fs_clause!r}"
+            )
+
     cur.execute(
         "SELECT TABLE_NAME, COUNT(*) FROM information_schema.COLUMNS "
         "WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s) "
         "GROUP BY TABLE_NAME",
-        (db_name, *NEW_TABLES),
+        (db_name, *target_tables),
     )
     col_counts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
-    if col_counts != FINAL_EXPECTED_COLUMN_COUNTS:
+    if col_counts != expected_col_counts:
         raise UpgradeExecutionError(
-            f"Final column count mismatch: expected={FINAL_EXPECTED_COLUMN_COUNTS}, "
-            f"actual={col_counts}"
+            f"Final column count mismatch: expected={expected_col_counts}, actual={col_counts}"
         )
 
     cur.execute(
@@ -614,20 +679,20 @@ def run_rollback(
             if lock_row is None or str(lock_row[0]) != "RELEASED":
                 raise UpgradePreconditionError("Daemon/worker still holds lock; stop daemon first")
 
-            cur.execute("SELECT COUNT(*) FROM tab_fto_files WHERE STATUS = 'RUNNING'")
+            cur.execute("SELECT COUNT(*) FROM tab_ftp_files WHERE STATUS = 'RUNNING'")
             if int(cur.fetchone()[0]) > 0:
                 raise UpgradePreconditionError(
-                    "tab_fto_files has RUNNING row(s); aborting rollback"
+                    "tab_ftp_files has RUNNING row(s); aborting rollback"
                 )
 
             pre_counts = _capture_row_counts(cur, NEW_TABLES)
-            pre_status_counts = _capture_column_counts(cur, "tab_fto_files", "STATUS")
+            pre_status_counts = _capture_column_counts(cur, "tab_ftp_files", "STATUS")
             unexpected_st = set(pre_status_counts) - _EXPECTED_NEW_STATUSES
             if unexpected_st:
                 raise UpgradePreconditionError(
-                    f"Unexpected tab_fto_files.STATUS value(s) found: {sorted(unexpected_st)}"
+                    f"Unexpected tab_ftp_files.STATUS value(s) found: {sorted(unexpected_st)}"
                 )
-            pre_file_status_counts = _capture_column_counts(cur, "tab_fto_files", "FILE_STATUS")
+            pre_file_status_counts = _capture_column_counts(cur, "tab_ftp_files", "FILE_STATUS")
             step = "rollback_prechecks_passed"
 
             statements = split_sql_statements(rollback_sql_path.read_text(encoding="utf-8"))
@@ -662,11 +727,20 @@ def run_rollback(
                         f"pre={pre_status_counts.get(st, 0)}, post={post_status_counts.get(st, 0)}"
                     )
             post_file_status_counts = _capture_column_counts(cur, "ftp_files", "file_status")
-            if post_file_status_counts != pre_file_status_counts:
+            expected_fs_queued = pre_file_status_counts.get(
+                "SCHEDULED", 0
+            ) + pre_file_status_counts.get("QUEUED", 0)
+            if post_file_status_counts.get("QUEUED", 0) != expected_fs_queued:
                 raise UpgradeExecutionError(
-                    f"Rollback altered file_status counts: "
-                    f"pre={pre_file_status_counts}, post={post_file_status_counts}"
+                    f"Rollback file_status QUEUED mismatch: expected={expected_fs_queued}, "
+                    f"post={post_file_status_counts}"
                 )
+            for fst in ("DISCOVERED", "DOWNLOADED", "DUPLICATE", "FAILED"):
+                if post_file_status_counts.get(fst, 0) != pre_file_status_counts.get(fst, 0):
+                    raise UpgradeExecutionError(
+                        f"Rollback altered file_status={fst!r}: "
+                        f"pre={pre_file_status_counts}, post={post_file_status_counts}"
+                    )
 
             final_tables = _fetch_table_names(cur, db_cfg.database)
             if final_tables != set(LEGACY_TABLES):
@@ -745,7 +819,7 @@ def run_column_reduction(
         cur = conn.cursor()
         try:
             tables = _fetch_table_names(cur, db_cfg.database)
-            if tables != set(NEW_TABLES):
+            if tables != set(V004_NEW_TABLES):
                 raise UpgradePreconditionError(
                     f"V004 column reduction requires exact 6 tab_* tables; found {sorted(tables)}"
                 )
@@ -766,7 +840,7 @@ def run_column_reduction(
                 "SELECT TABLE_NAME, COUNT(*) FROM information_schema.COLUMNS "
                 "WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s) "
                 "GROUP BY TABLE_NAME",
-                (db_cfg.database, *NEW_TABLES),
+                (db_cfg.database, *V004_NEW_TABLES),
             )
             pre_col_counts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
             if pre_col_counts != PRE_V004_EXPECTED_COLUMN_COUNTS:
@@ -775,7 +849,7 @@ def run_column_reduction(
                     f"{PRE_V004_EXPECTED_COLUMN_COUNTS}, got {pre_col_counts}"
                 )
 
-            pre_counts = _capture_row_counts(cur, NEW_TABLES)
+            pre_counts = _capture_row_counts(cur, V004_NEW_TABLES)
             pre_status_counts = _capture_column_counts(cur, "tab_fto_files", "STATUS")
             pre_file_status_counts = _capture_column_counts(cur, "tab_fto_files", "FILE_STATUS")
             step = "reduce_prechecks_passed"
@@ -797,7 +871,7 @@ def run_column_reduction(
                 step = f"reduce_sql_stmt_{idx}_of_{len(statements)}"
             conn.commit()
 
-            post_counts = _capture_row_counts(cur, NEW_TABLES)
+            post_counts = _capture_row_counts(cur, V004_NEW_TABLES)
             if post_counts != pre_counts:
                 raise UpgradeExecutionError(
                     f"Row count mismatch after V004: pre={pre_counts}, post={post_counts}"
@@ -811,12 +885,16 @@ def run_column_reduction(
             _verify_post_upgrade(
                 cur,
                 db_cfg.database,
-                {old_t: pre_counts[new_t] for old_t, new_t in TABLE_MAP.items()},
+                {
+                    old_t: pre_counts[new_t]
+                    for old_t, new_t in {**TABLE_MAP, "ftp_files": "tab_fto_files"}.items()
+                },
                 {
                     "QUEUED": pre_status_counts.get("SCHEDULED", 0),
                     **{k: v for k, v in pre_status_counts.items() if k != "SCHEDULED"},
                 },
                 pre_file_status_counts,
+                expect_v004_only=True,
             )
             step = "reduce_completed"
             return UpgradeResult(
@@ -865,7 +943,7 @@ def run_column_reduction_rollback(
         cur = conn.cursor()
         try:
             tables = _fetch_table_names(cur, db_cfg.database)
-            if tables != set(NEW_TABLES):
+            if tables != set(V004_NEW_TABLES):
                 raise UpgradePreconditionError(
                     f"V004 rollback requires exact 6 tab_* tables; found {sorted(tables)}"
                 )
@@ -881,16 +959,16 @@ def run_column_reduction_rollback(
                 "SELECT TABLE_NAME, COUNT(*) FROM information_schema.COLUMNS "
                 "WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s) "
                 "GROUP BY TABLE_NAME",
-                (db_cfg.database, *NEW_TABLES),
+                (db_cfg.database, *V004_NEW_TABLES),
             )
             pre_col_counts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
-            if pre_col_counts != FINAL_EXPECTED_COLUMN_COUNTS:
+            if pre_col_counts != PRE_V005_EXPECTED_COLUMN_COUNTS:
                 raise UpgradePreconditionError(
                     f"V004 rollback requires 75-column schema "
-                    f"{FINAL_EXPECTED_COLUMN_COUNTS}, got {pre_col_counts}"
+                    f"{PRE_V005_EXPECTED_COLUMN_COUNTS}, got {pre_col_counts}"
                 )
 
-            pre_counts = _capture_row_counts(cur, NEW_TABLES)
+            pre_counts = _capture_row_counts(cur, V004_NEW_TABLES)
             pre_status_counts = _capture_column_counts(cur, "tab_fto_files", "STATUS")
 
             statements = split_sql_statements(rollback_sql_path.read_text(encoding="utf-8"))
@@ -903,7 +981,7 @@ def run_column_reduction_rollback(
                 "SELECT TABLE_NAME, COUNT(*) FROM information_schema.COLUMNS "
                 "WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s) "
                 "GROUP BY TABLE_NAME",
-                (db_cfg.database, *NEW_TABLES),
+                (db_cfg.database, *V004_NEW_TABLES),
             )
             post_col_counts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
             if post_col_counts != PRE_V004_EXPECTED_COLUMN_COUNTS:
@@ -912,7 +990,7 @@ def run_column_reduction_rollback(
                     f"expected={PRE_V004_EXPECTED_COLUMN_COUNTS}, actual={post_col_counts}"
                 )
 
-            post_counts = _capture_row_counts(cur, NEW_TABLES)
+            post_counts = _capture_row_counts(cur, V004_NEW_TABLES)
             if post_counts != pre_counts:
                 raise UpgradeExecutionError(
                     f"Row count mismatch after V004 rollback: pre={pre_counts}, post={post_counts}"
@@ -943,16 +1021,185 @@ def run_column_reduction_rollback(
         conn.close()
 
 
+def run_v005_upgrade(
+    db_cfg: DbConfig,
+    *,
+    backup_dir: Path,
+    confirm_maintenance: bool,
+    sql_path: Path = V005_SQL_PATH,
+) -> UpgradeResult:
+    """Apply V005 (tab_fto_files -> tab_ftp_files, FILE_STATUS SCHEDULED, scan counters)."""
+    if not confirm_maintenance:
+        raise UpgradePreconditionError(
+            "Explicit maintenance-mode confirmation required (--confirm-maintenance)"
+        )
+    step = "v005_init"
+    conn = create_direct_connection(db_cfg)
+    try:
+        cur = conn.cursor()
+        try:
+            tables = _fetch_table_names(cur, db_cfg.database)
+            if tables != set(V004_NEW_TABLES):
+                raise UpgradePreconditionError(
+                    f"V005 upgrade requires exact 6 V004 tables; found {sorted(tables)}"
+                )
+            cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
+            lock_row = cur.fetchone()
+            if lock_row is None or str(lock_row[0]) != "RELEASED":
+                raise UpgradePreconditionError("Daemon/worker still holds ONIX_GLOBAL_LOCK")
+            cur.execute("SELECT COUNT(*) FROM tab_scan WHERE STATUS = 'RUNNING'")
+            if int(cur.fetchone()[0]) > 0:
+                raise UpgradePreconditionError("tab_scan has RUNNING row(s)")
+            cur.execute("SELECT COUNT(*) FROM tab_fto_files WHERE STATUS = 'RUNNING'")
+            if int(cur.fetchone()[0]) > 0:
+                raise UpgradePreconditionError("tab_fto_files has RUNNING row(s)")
+            cur.execute(
+                "SELECT TABLE_NAME, COUNT(*) FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN (%s, %s, %s, %s, %s, %s) "
+                "GROUP BY TABLE_NAME",
+                (db_cfg.database, *V004_NEW_TABLES),
+            )
+            pre_col_counts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+            if pre_col_counts != PRE_V005_EXPECTED_COLUMN_COUNTS:
+                raise UpgradePreconditionError(
+                    f"V005 requires 75-col V004 schema {PRE_V005_EXPECTED_COLUMN_COUNTS}, "
+                    f"got {pre_col_counts}"
+                )
+            pre_counts = _capture_row_counts(cur, V004_NEW_TABLES)
+            pre_status_counts = _capture_column_counts(cur, "tab_fto_files", "STATUS")
+            pre_file_status_counts = _capture_column_counts(cur, "tab_fto_files", "FILE_STATUS")
+            step = "v005_prechecks_passed"
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+
+    backup_file = run_verified_backup(db_cfg, backup_dir)
+    step = f"backup_verified:{backup_file}"
+    statements = split_sql_statements(sql_path.read_text(encoding="utf-8"))
+    conn = create_direct_connection(db_cfg)
+    try:
+        cur = conn.cursor()
+        try:
+            for idx, stmt in enumerate(statements, start=1):
+                cur.execute(stmt)
+                step = f"v005_sql_stmt_{idx}_of_{len(statements)}"
+            conn.commit()
+            v005_pre_map = {**TABLE_MAP}
+            post_counts, post_status_counts = _verify_post_upgrade(
+                cur,
+                db_cfg.database,
+                {
+                    old_t: pre_counts["tab_fto_files" if new_t == "tab_ftp_files" else new_t]
+                    for old_t, new_t in v005_pre_map.items()
+                },
+                {
+                    "QUEUED": pre_status_counts.get("SCHEDULED", 0),
+                    **{k: v for k, v in pre_status_counts.items() if k != "SCHEDULED"},
+                },
+                pre_file_status_counts,
+                expect_v004_only=False,
+            )
+            step = "v005_completed"
+            return UpgradeResult(
+                mode="v005",
+                database=db_cfg.database,
+                backup_file=backup_file,
+                pre_counts=pre_counts,
+                post_counts=post_counts,
+                last_completed_step=step,
+                pre_status_counts=pre_status_counts,
+                post_status_counts=post_status_counts,
+                converted_rows=pre_file_status_counts.get("QUEUED", 0),
+            )
+        except Exception as exc:
+            raise UpgradeExecutionError(
+                f"V005 failed after step={step!r}: {exc}. Backup preserved at {backup_file}."
+            ) from exc
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+
+
+def run_v005_rollback(
+    db_cfg: DbConfig,
+    *,
+    backup_file: Path,
+    confirm_maintenance: bool,
+    confirm_rollback: bool,
+    rollback_sql_path: Path = V005_ROLLBACK_SQL_PATH,
+) -> UpgradeResult:
+    """Roll back V005 (74-col tab_ftp_files -> 75-col tab_fto_files)."""
+    if not confirm_maintenance or not confirm_rollback:
+        raise UpgradePreconditionError(
+            "Both --confirm-maintenance and --confirm-rollback are required for rollback"
+        )
+    if not backup_file.is_file() or backup_file.stat().st_size == 0:
+        raise UpgradePreconditionError(f"Verified backup required at {backup_file}")
+    step = "rollback_v005_init"
+    conn = create_direct_connection(db_cfg)
+    try:
+        cur = conn.cursor()
+        try:
+            tables = _fetch_table_names(cur, db_cfg.database)
+            if tables != set(NEW_TABLES):
+                raise UpgradePreconditionError(
+                    f"V005 rollback requires exact 6 V005 tables; found {sorted(tables)}"
+                )
+            cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
+            lock_row = cur.fetchone()
+            if lock_row is None or str(lock_row[0]) != "RELEASED":
+                raise UpgradePreconditionError("Daemon/worker still holds ONIX_GLOBAL_LOCK")
+            cur.execute("SELECT COUNT(*) FROM tab_ftp_files WHERE STATUS = 'RUNNING'")
+            if int(cur.fetchone()[0]) > 0:
+                raise UpgradePreconditionError("tab_ftp_files has RUNNING row(s)")
+            pre_counts = _capture_row_counts(cur, NEW_TABLES)
+            pre_status_counts = _capture_column_counts(cur, "tab_ftp_files", "STATUS")
+            pre_fs_counts = _capture_column_counts(cur, "tab_ftp_files", "FILE_STATUS")
+            for idx, stmt in enumerate(
+                split_sql_statements(rollback_sql_path.read_text(encoding="utf-8")), start=1
+            ):
+                cur.execute(stmt)
+                step = f"rollback_v005_stmt_{idx}"
+            conn.commit()
+            post_counts = _capture_row_counts(cur, V004_NEW_TABLES)
+            post_status_counts = _capture_column_counts(cur, "tab_fto_files", "STATUS")
+            step = "rollback_v005_completed"
+            return UpgradeResult(
+                mode="rollback-v005",
+                database=db_cfg.database,
+                backup_file=backup_file,
+                pre_counts=pre_counts,
+                post_counts=post_counts,
+                last_completed_step=step,
+                pre_status_counts=pre_status_counts,
+                post_status_counts=post_status_counts,
+                converted_rows=pre_fs_counts.get("SCHEDULED", 0),
+            )
+        except UpgradePreconditionError:
+            raise
+        except Exception as exc:
+            raise UpgradeExecutionError(
+                f"V005 rollback failed after step={step!r}: {exc}. "
+                f"Backup preserved at {backup_file}."
+            ) from exc
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     load_env()
     parser = argparse.ArgumentParser(
-        description="Controlled schema upgrade, V004 column reduction, and rollback."
+        description="Controlled schema upgrade, V004/V005 migrations, and rollback."
     )
     parser.add_argument("--confirm-maintenance", action="store_true")
     parser.add_argument("--backup-dir", type=Path, default=PROJECT_ROOT / "backups")
     parser.add_argument(
         "--mode",
-        choices=("upgrade", "rollback", "reduce", "rollback-reduce"),
+        choices=("upgrade", "rollback", "reduce", "rollback-reduce", "v005", "rollback-v005"),
         default=None,
     )
     parser.add_argument("--rollback", action="store_true")
@@ -987,6 +1234,23 @@ def main(argv: list[str] | None = None) -> int:
                     "--backup-file pointing to verified pre-upgrade dump is required for rollback"
                 )
             res = run_column_reduction_rollback(
+                db_cfg,
+                backup_file=args.backup_file,
+                confirm_maintenance=args.confirm_maintenance,
+                confirm_rollback=args.confirm_rollback,
+            )
+        elif mode == "v005":
+            res = run_v005_upgrade(
+                db_cfg,
+                backup_dir=args.backup_dir,
+                confirm_maintenance=args.confirm_maintenance,
+            )
+        elif mode == "rollback-v005":
+            if args.backup_file is None:
+                raise UpgradePreconditionError(
+                    "--backup-file pointing to verified pre-upgrade dump is required for rollback"
+                )
+            res = run_v005_rollback(
                 db_cfg,
                 backup_file=args.backup_file,
                 confirm_maintenance=args.confirm_maintenance,

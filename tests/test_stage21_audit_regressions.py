@@ -145,7 +145,7 @@ def test_b1_b2_b3_data_correctness_scenarios(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS FROM tab_fto_files")
+            cur.execute("SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS FROM tab_ftp_files")
             status_map = {r[0]: r[1] for r in cur.fetchall()}
             assert status_map["001_mixed_corrupt.upd.zip"] == "HOLD"
             assert status_map["002_truncated.add.zip"] == "HOLD"
@@ -159,7 +159,7 @@ def test_b1_b2_b3_data_correctness_scenarios(
             # Verify x_dd.txt was classified as DD and completed
             cur.execute(
                 "SELECT fi.KIND, fi.STATUS FROM tab_file_items fi "
-                "JOIN tab_fto_files ff ON ff.FILE_ID = fi.FILE_ID "
+                "JOIN tab_ftp_files ff ON ff.FILE_ID = fi.FILE_ID "
                 "WHERE SUBSTRING_INDEX(ff.FILE_PATH, '/', -1) = '006_with_dd.upd.zip' "
                 "AND fi.NAME = 'x_dd.txt'"
             )

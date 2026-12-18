@@ -214,10 +214,10 @@ def test_stage22_6_b6_queue_date_seq_daily_reset_mysql(
             ]
             for fname, seq in entries:
                 cur.execute(
-                    "INSERT INTO tab_fto_files "
+                    "INSERT INTO tab_ftp_files "
                     "(RUN_ID, FILE_PATH, FILE_SIZE, FILE_SEQ, FOUND_AT, "
                     "FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
-                    "VALUES (%s, %s, 10, %s, UTC_TIMESTAMP(), 'QUEUED', 'SCHEDULED', 0, 2, %s)",
+                    "VALUES (%s, %s, 10, %s, UTC_TIMESTAMP(), 'SCHEDULED', 'SCHEDULED', 0, 2, %s)",
                     (run_id, f"/incoming/{fname}", seq, f"dk-{fname}"),
                 )
             conn.commit()
@@ -228,7 +228,7 @@ def test_stage22_6_b6_queue_date_seq_daily_reset_mysql(
                 assert cand is not None
                 picked_order.append(cand.remote_file_name)
                 cur.execute(
-                    "UPDATE tab_fto_files SET STATUS = 'COMPLETED' WHERE FILE_ID = %s",
+                    "UPDATE tab_ftp_files SET STATUS = 'COMPLETED' WHERE FILE_ID = %s",
                     (cand.file_id,),
                 )
             conn.commit()

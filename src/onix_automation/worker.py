@@ -64,7 +64,7 @@ from onix_automation.tables import (
     TAB_APP_LOCKS,
     TAB_FILE_HISTORY,
     TAB_FILE_ITEMS,
-    TAB_FTO_FILES,
+    TAB_FTP_FILES,
     TAB_SCAN,
 )
 
@@ -172,13 +172,12 @@ def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
             cur.execute(
                 f"UPDATE {TAB_SCAN} "
                 "SET STATUS = %s, COMPLETED_AT = UTC_TIMESTAMP(), "
-                "DISCOVERED = %s, QUEUED = %s, COMPLETED = %s "
+                "DISCOVERED = %s, SCHEDULED_COUNT = %s "
                 "WHERE RUN_ID = %s",
                 (
                     run_status,
                     files_discovered,
                     files_queued,
-                    files_completed,
                     run_id,
                 ),
             )
@@ -276,7 +275,7 @@ def _create_serialized_attempt(
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        f"SELECT STATUS FROM {TAB_FTO_FILES} WHERE FILE_ID = %s FOR UPDATE",
+                        f"SELECT STATUS FROM {TAB_FTP_FILES} WHERE FILE_ID = %s FOR UPDATE",
                         (ctx.process_id,),
                     )
                     cur.fetchone()
@@ -304,7 +303,7 @@ def _create_serialized_attempt(
                     )
                     attempt_id = int(cur.lastrowid)
                     cur.execute(
-                        f"UPDATE {TAB_FTO_FILES} SET STEP = %s WHERE FILE_ID = %s",
+                        f"UPDATE {TAB_FTP_FILES} SET STEP = %s WHERE FILE_ID = %s",
                         (step_name, ctx.file_id),
                     )
                     event_type = "STEP_SKIPPED" if initial_status == "SKIPPED" else "STEP_STARTED"
@@ -923,7 +922,7 @@ class Worker:
                                 ),
                             )
                     cur.execute(
-                        f"UPDATE {TAB_FTO_FILES} "
+                        f"UPDATE {TAB_FTP_FILES} "
                         "SET STATUS = 'COMPLETED', COMPLETED_AT = UTC_TIMESTAMP(), "
                         "HEARTBEAT_AT = NULL, ERROR_MSG = NULL "
                         "WHERE FILE_ID = %s",
@@ -966,7 +965,7 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        f"UPDATE {TAB_FTO_FILES} "
+                        f"UPDATE {TAB_FTP_FILES} "
                         "SET STATUS = 'SKIPPED', COMPLETED_AT = UTC_TIMESTAMP(), "
                         "HEARTBEAT_AT = NULL, ERROR_MSG = %s, FILE_STATUS = %s "
                         "WHERE FILE_ID = %s",
@@ -1065,7 +1064,7 @@ class Worker:
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                     cur.execute(
-                        f"UPDATE {TAB_FTO_FILES} "
+                        f"UPDATE {TAB_FTP_FILES} "
                         "SET STATUS = 'HOLD', RETRY_AT = NULL, "
                         "ERROR_MSG = %s, HEARTBEAT_AT = NULL, FILE_STATUS = 'FAILED' "
                         "WHERE FILE_ID = %s",
@@ -1592,7 +1591,7 @@ class Worker:
             cur = conn.cursor()
             try:
                 cur.execute(
-                    f"SELECT FILE_SIZE, REMOTE_MTIME FROM {TAB_FTO_FILES} WHERE FILE_ID = %s",
+                    f"SELECT FILE_SIZE, REMOTE_MTIME FROM {TAB_FTP_FILES} WHERE FILE_ID = %s",
                     (ctx.file_id,),
                 )
                 row = cur.fetchone()

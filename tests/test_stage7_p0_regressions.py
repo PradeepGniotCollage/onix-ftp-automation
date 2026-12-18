@@ -187,7 +187,7 @@ def test_p0_1_real_onix_sizes_and_single_component_routing(
             cur = conn.cursor()
             cur.execute(
                 "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS, RETRIES "
-                "FROM tab_fto_files ORDER BY FILE_ID ASC"
+                "FROM tab_ftp_files ORDER BY FILE_ID ASC"
             )
             rows = cur.fetchall()
             assert len(rows) == 2
@@ -677,11 +677,11 @@ def test_p0_3_two_concurrent_daemons_live_lock_not_marked_failed(tmp_path: Path)
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, "
                 "FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                 "VALUES (%s, '/incoming/long.zip', 100, UTC_TIMESTAMP(), "
-                "'QUEUED', 'SCHEDULED', 0, 3, %s)",
+                "'SCHEDULED', 'SCHEDULED', 0, 3, %s)",
                 (run1_id, "a" * 64),
             )
             fid = int(cur.lastrowid)
@@ -785,7 +785,7 @@ def test_p0_4_housekeeping_failure_does_not_crash_run_or_block_next_file(
 
         with db.connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM tab_fto_files WHERE STATUS = 'COMPLETED'")
+            cur.execute("SELECT COUNT(*) FROM tab_ftp_files WHERE STATUS = 'COMPLETED'")
             assert int(cur.fetchone()[0]) == 5
 
             cur.execute(

@@ -23,7 +23,7 @@ from onix_automation.tables import (
     TAB_APP_LOCKS,
     TAB_FILE_HISTORY,
     TAB_FILE_ITEMS,
-    TAB_FTO_FILES,
+    TAB_FTP_FILES,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,7 +79,7 @@ def apply_process_failure_in_tx(
     Returns the resulting process_status ('FAILED' or 'HOLD').
     """
     cur.execute(
-        f"SELECT RETRIES, MAX_RETRIES, NETWORK_RETRIES FROM {TAB_FTO_FILES} "
+        f"SELECT RETRIES, MAX_RETRIES, NETWORK_RETRIES FROM {TAB_FTP_FILES} "
         "WHERE FILE_ID = %s FOR UPDATE",
         (file_id,),
     )
@@ -92,7 +92,7 @@ def apply_process_failure_in_tx(
     net_retries = int(row[2]) if len(row) > 2 and row[2] is not None else 0
     if not increment_retry:
         cur.execute(
-            f"UPDATE {TAB_FTO_FILES} "
+            f"UPDATE {TAB_FTP_FILES} "
             "SET STATUS = 'FAILED', RETRY_AT = UTC_TIMESTAMP(), "
             "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
             "WHERE FILE_ID = %s",
@@ -116,7 +116,7 @@ def apply_process_failure_in_tx(
                 new_net_retry, network_backoff_base, network_backoff_cap
             )
             cur.execute(
-                f"UPDATE {TAB_FTO_FILES} "
+                f"UPDATE {TAB_FTP_FILES} "
                 "SET STATUS = 'FAILED', RETRIES = %s, NETWORK_RETRIES = %s, "
                 "RETRY_AT = DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND), "
                 "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
@@ -143,7 +143,7 @@ def apply_process_failure_in_tx(
             new_total_retry = retry_count + 1
             delay = compute_backoff_seconds(new_proc_retry, backoff_base, backoff_cap)
             cur.execute(
-                f"UPDATE {TAB_FTO_FILES} "
+                f"UPDATE {TAB_FTP_FILES} "
                 "SET STATUS = 'FAILED', RETRIES = %s, "
                 "RETRY_AT = DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND), "
                 "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
@@ -172,7 +172,7 @@ def apply_process_failure_in_tx(
         )
 
     cur.execute(
-        f"UPDATE {TAB_FTO_FILES} "
+        f"UPDATE {TAB_FTP_FILES} "
         "SET STATUS = 'HOLD', FILE_STATUS = 'FAILED', RETRY_AT = NULL, "
         "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
         "WHERE FILE_ID = %s",
@@ -200,7 +200,7 @@ def _recover_lost_process(
     backoff_cap: int,
 ) -> tuple[str, str]:
     cur.execute(
-        f"SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1) FROM {TAB_FTO_FILES} WHERE FILE_ID = %s",
+        f"SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1) FROM {TAB_FTP_FILES} WHERE FILE_ID = %s",
         (file_id,),
     )
     name_row = cur.fetchone()
@@ -302,7 +302,7 @@ class LockManager:
                 # Recover any orphan RUNNING processes not holding the lock
                 effective_lease = self.orch_cfg.lease_timeout_seconds
                 cur.execute(
-                    f"SELECT FILE_ID FROM {TAB_FTO_FILES} "
+                    f"SELECT FILE_ID FROM {TAB_FTP_FILES} "
                     "WHERE STATUS = 'RUNNING' "
                     "AND (%s IS NULL OR FILE_ID <> %s) "
                     "AND COALESCE(HEARTBEAT_AT, STARTED_AT) < "
@@ -330,7 +330,7 @@ class LockManager:
                         "SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS, ERROR_MSG, "
                         "(COALESCE(STARTED_AT, FOUND_AT) <= "
                         "DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s MINUTE)) AS exceeded "
-                        f"FROM {TAB_FTO_FILES} "
+                        f"FROM {TAB_FTP_FILES} "
                         "WHERE STATUS NOT IN ('COMPLETED', 'SKIPPED') "
                         "AND NOT ("
                         "  STATUS = 'HOLD' "
@@ -349,7 +349,7 @@ class LockManager:
                         blk_fid = int(head_blk[0])
                         blk_name = str(head_blk[1])
                         cur.execute(
-                            f"SELECT 1 FROM {TAB_FTO_FILES} "
+                            f"SELECT 1 FROM {TAB_FTP_FILES} "
                             "WHERE FILE_ID <> %s AND STATUS IN ('SCHEDULED', 'FAILED') LIMIT 1",
                             (blk_fid,),
                         )
@@ -361,7 +361,7 @@ class LockManager:
                                 f"{head_blk[3] or 'retrying'}"
                             )[:4000]
                             cur.execute(
-                                f"UPDATE {TAB_FTO_FILES} "
+                                f"UPDATE {TAB_FTP_FILES} "
                                 "SET STATUS = 'HOLD', FILE_STATUS = 'FAILED', RETRY_AT = NULL, "
                                 "ERROR_MSG = %s, HEARTBEAT_AT = NULL "
                                 "WHERE FILE_ID = %s",
@@ -402,7 +402,7 @@ class LockManager:
                     (candidate.file_id, self.worker_id, new_token, GLOBAL_LOCK_NAME),
                 )
                 cur.execute(
-                    f"UPDATE {TAB_FTO_FILES} "
+                    f"UPDATE {TAB_FTP_FILES} "
                     "SET STATUS = 'RUNNING', "
                     "STARTED_AT = COALESCE(STARTED_AT, UTC_TIMESTAMP()), "
                     "HEARTBEAT_AT = UTC_TIMESTAMP(), RETRY_AT = NULL "
@@ -617,7 +617,7 @@ class HeartbeatThread:
                             return
 
                         cur.execute(
-                            f"UPDATE {TAB_FTO_FILES} "
+                            f"UPDATE {TAB_FTP_FILES} "
                             "SET HEARTBEAT_AT = UTC_TIMESTAMP() "
                             "WHERE FILE_ID = %s AND STATUS = 'RUNNING'",
                             (self.process_id,),

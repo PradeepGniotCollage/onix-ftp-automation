@@ -237,11 +237,11 @@ def test_h7_status_snapshot_and_alerts_sql_monitoring(tmp_path: Path) -> None:
                 (run_id,),
             )
             cur.execute(
-                "INSERT INTO tab_fto_files "
+                "INSERT INTO tab_ftp_files "
                 "(RUN_ID, FILE_PATH, FILE_SIZE, "
                 "FOUND_AT, FILE_STATUS, STATUS, RETRIES, MAX_RETRIES, DEDUPE_KEY) "
                 "VALUES (%s, '/incoming/old.zip', 100, "
-                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 26 HOUR), 'QUEUED', 'SCHEDULED', 0, 3, %s)",
+                "DATE_SUB(UTC_TIMESTAMP(), INTERVAL 26 HOUR), 'SCHEDULED', 'SCHEDULED', 0, 3, %s)",
                 (run_id, "c" * 64),
             )
             conn.commit()
