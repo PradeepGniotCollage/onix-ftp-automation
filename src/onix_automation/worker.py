@@ -1467,7 +1467,7 @@ class Worker:
                 action=action,
                 archive_dir=self.app_cfg.ops.remote_archive_dir,
             )
-        except ftplib.error_perm as exc:
+        except (ftplib.error_perm, FileNotFoundError) as exc:
             if not self._is_excluded_remote_action_already_applied(ctx, action):
                 raise RetryableError(
                     f"Remote action {action!r} failed for {ctx.remote_file_path!r}: {exc}"

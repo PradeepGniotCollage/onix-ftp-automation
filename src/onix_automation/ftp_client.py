@@ -2,23 +2,36 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import errno
 import ftplib
 import functools
+import hashlib
+import hmac
 import io
 import logging
 import posixpath
 import re
+import socket
 import ssl
+import stat
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import paramiko
+
 from onix_automation.alerts import send_alert_webhook, send_event_alert_email
 from onix_automation.config import EmailConfig, FtpConfig
-from onix_automation.errors import ConfigError, NetworkRetryableError, RetryableError
+from onix_automation.errors import (
+    ConfigError,
+    NetworkRetryableError,
+    NonRetryableError,
+    RetryableError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -195,8 +208,92 @@ class _SessionReuseFTP_TLS(ftplib.FTP_TLS):
         return conn, size
 
 
+def verify_ssh_host_key(
+    server_key: paramiko.PKey,
+    *,
+    host: str,
+    port: int,
+    expected_fingerprint: str | None = None,
+    known_hosts_file: str | None = None,
+    allow_unknown: bool = False,
+) -> None:
+    """Verify remote SFTP server host key against fingerprint or OpenSSH known_hosts."""
+    actual_bytes = server_key.asbytes()
+    actual_algo = server_key.get_name()
+    actual_bits = server_key.get_bits()
+    actual_sha256_b64 = (
+        base64.b64encode(hashlib.sha256(actual_bytes).digest()).decode("ascii").rstrip("=")
+    )
+    actual_md5_colon = ":".join(f"{b:02x}" for b in hashlib.md5(actual_bytes).digest())  # noqa: S324
+
+    if expected_fingerprint:
+        parts = expected_fingerprint.strip().split()
+        hash_token = parts[-1]
+        if len(parts) >= 2 and parts[0].lower().startswith(("ssh-", "ecdsa-")):
+            expected_algo = parts[0].lower()
+            if actual_algo.lower() != expected_algo:
+                raise NonRetryableError(
+                    f"SFTP host key algorithm mismatch for {host}:{port} "
+                    f"(expected={expected_algo}, got={actual_algo})"
+                )
+        if len(parts) >= 3 and parts[1].isdigit() and actual_bits != int(parts[1]):
+            raise NonRetryableError(
+                f"SFTP host key bit length mismatch for {host}:{port} "
+                f"(expected={parts[1]}, got={actual_bits})"
+            )
+
+        tok_low = hash_token.lower()
+        if hash_token.upper().startswith("SHA256:"):
+            norm_expected = hash_token.split(":", 1)[1].rstrip("=")
+            matched = hmac.compare_digest(actual_sha256_b64, norm_expected)
+        elif ":" in hash_token or tok_low.startswith("md5:"):
+            hex_clean = tok_low.removeprefix("md5:").replace(":", "").replace("-", "")
+            matched = hmac.compare_digest(actual_md5_colon.replace(":", ""), hex_clean)
+        else:
+            norm_expected = hash_token.rstrip("=")
+            matched = hmac.compare_digest(actual_sha256_b64, norm_expected)
+
+        if not matched:
+            raise NonRetryableError(
+                f"SFTP host key fingerprint verification failed for {host}:{port} "
+                f"(server presented {actual_algo} {actual_bits} SHA256:{actual_sha256_b64})"
+            )
+        return
+
+    if known_hosts_file:
+        host_keys = paramiko.HostKeys(filename=known_hosts_file)
+        candidates = [host, f"[{host}]:{port}"] if port != 22 else [host, f"[{host}]:22"]
+        for host_cand in candidates:
+            entry = host_keys.lookup(host_cand)
+            if entry and actual_algo in entry:
+                if hmac.compare_digest(entry[actual_algo].asbytes(), actual_bytes):
+                    return
+                raise NonRetryableError(
+                    f"SFTP host key mismatch against known_hosts for {host_cand}"
+                )
+        raise NonRetryableError(
+            f"SFTP host key for {host}:{port} ({actual_algo}) not found in {known_hosts_file}"
+        )
+
+    if not allow_unknown:
+        raise NonRetryableError(
+            f"SFTP host key verification required for {host}:{port}: configure "
+            "SFTP_HOST_KEY_FINGERPRINT or SFTP_KNOWN_HOSTS_FILE "
+            f"(server presented {actual_algo} {actual_bits} SHA256:{actual_sha256_b64})"
+        )
+    logger.warning(
+        "SFTP host key verification bypassed via SFTP_ALLOW_UNKNOWN_HOST_KEY=true for %s:%s "
+        "(%s %s SHA256:%s)",
+        host,
+        port,
+        actual_algo,
+        actual_bits,
+        actual_sha256_b64,
+    )
+
+
 class FtpClient:
-    """Managed FTP / explicit FTPS client."""
+    """Managed FTP / explicit FTPS / SFTP client."""
 
     # Initialize the object with its configuration and state.
     def __init__(
@@ -212,10 +309,15 @@ class FtpClient:
         self.email_cfg = email_cfg
         self.db = db
         self._ftp: ftplib.FTP | None = None
+        self._ssh_transport: paramiko.Transport | None = None
+        self._sftp: paramiko.SFTPClient | None = None
         self._cwd_dir: str | None = None
         self.last_ignored_dirs: list[str] = []
         self.last_invalid_entries: list[str] = []
         self._detected_clock_offset_seconds: int | None = None
+
+    def _is_sftp(self) -> bool:
+        return getattr(self.cfg, "protocol", "ftp") == "sftp"
 
     # Enter context manager and open the resource.
     def __enter__(self) -> FtpClient:
@@ -226,9 +328,78 @@ class FtpClient:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    def _connect_sftp(self) -> None:
+        sock: socket.socket | None = None
+        transport: paramiko.Transport | None = None
+        sftp: paramiko.SFTPClient | None = None
+        try:
+            sock = socket.create_connection(
+                (self.cfg.host, self.cfg.port), timeout=self.cfg.timeout
+            )
+            transport = paramiko.Transport(sock)
+            transport.banner_timeout = float(self.cfg.timeout)
+            transport.auth_timeout = float(self.cfg.timeout)
+            transport.start_client(timeout=float(self.cfg.timeout))
+
+            server_key = transport.get_remote_server_key()
+            verify_ssh_host_key(
+                server_key,
+                host=self.cfg.host,
+                port=self.cfg.port,
+                expected_fingerprint=getattr(self.cfg, "sftp_host_key_fingerprint", None),
+                known_hosts_file=getattr(self.cfg, "sftp_known_hosts_file", None),
+                allow_unknown=getattr(self.cfg, "sftp_allow_unknown_host_key", False),
+            )
+
+            try:
+                transport.auth_password(self.cfg.user, self.cfg.password)
+            except paramiko.BadAuthenticationType as bad_auth:
+                if "keyboard-interactive" in bad_auth.allowed_types:
+                    transport.auth_interactive(
+                        self.cfg.user,
+                        lambda _title, _inst, prompts: [self.cfg.password for _ in prompts],
+                    )
+                else:
+                    raise
+
+            sftp = paramiko.SFTPClient.from_transport(transport)
+            if sftp is None:
+                raise NetworkRetryableError("SFTP subsystem failed to open on remote SSH server")
+            chan = sftp.get_channel()
+            if chan is not None:
+                chan.settimeout(float(self.cfg.timeout))
+            self._ssh_transport = transport
+            self._sftp = sftp
+            self._cwd_dir = None
+        except NonRetryableError:
+            self._close_sftp_handles(sftp, transport, sock)
+            raise
+        except (paramiko.SSHException, OSError, EOFError) as exc:
+            self._close_sftp_handles(sftp, transport, sock)
+            raise NetworkRetryableError(f"SFTP connection failed: {exc}") from exc
+
+    @staticmethod
+    def _close_sftp_handles(
+        sftp: paramiko.SFTPClient | None,
+        transport: paramiko.Transport | None,
+        sock: socket.socket | None,
+    ) -> None:
+        if sftp is not None:
+            with contextlib.suppress(Exception):
+                sftp.close()
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                sock.close()
+
     # Open a connection and authenticate with the server.
     def connect(self) -> None:
-        """Connect, authenticate, enable TLS protection if FTPS, and set passive mode."""
+        """Connect and authenticate using FTP, explicit FTPS, or SFTP."""
+        if self._is_sftp():
+            self._connect_sftp()
+            return
         ftp: ftplib.FTP | None = None
         try:
             if self.cfg.use_ftps:
@@ -257,9 +428,25 @@ class FtpClient:
             self.close()
             raise NetworkRetryableError(f"FTP connection failed: {exc}") from exc
 
-    # Verify the FTP control connection is alive via NOOP, reconnecting if closed.
+    # Verify the FTP/SFTP connection is alive, reconnecting if closed.
     def ensure_connected(self) -> None:
-        """Verify the FTP control connection is alive via NOOP, reconnecting if closed."""
+        """Verify the remote connection is alive, reconnecting if closed."""
+        if self._is_sftp():
+            if (
+                self._sftp is not None
+                and self._ssh_transport is not None
+                and self._ssh_transport.is_active()
+            ):
+                try:
+                    self._sftp.stat(".")
+                    return
+                except (paramiko.SSHException, OSError, EOFError, AttributeError) as exc:
+                    logger.info("SFTP connection lost (%s); reconnecting", exc)
+            if self._sftp is not None or self._ssh_transport is not None:
+                self.close()
+            self.connect()
+            return
+
         if self._ftp is not None and getattr(self._ftp, "sock", None) is not None:
             try:
                 self._ftp.voidcmd("NOOP")
@@ -272,8 +459,12 @@ class FtpClient:
 
     # Close the connection cleanly.
     def close(self) -> None:
-        """Close the FTP connection cleanly."""
+        """Close the remote FTP/SFTP connection cleanly."""
         self._cwd_dir = None
+        if self._sftp is not None or self._ssh_transport is not None:
+            self._close_sftp_handles(self._sftp, self._ssh_transport, None)
+            self._sftp = None
+            self._ssh_transport = None
         if self._ftp is not None:
             try:
                 self._ftp.quit()
@@ -288,10 +479,19 @@ class FtpClient:
             raise NetworkRetryableError("FTP client is not connected")
         return self._ftp
 
+    def _require_sftp(self) -> paramiko.SFTPClient:
+        if self._sftp is None:
+            raise NetworkRetryableError("SFTP client is not connected")
+        return self._sftp
+
     def detect_clock_offset_seconds(self) -> int:
-        """Best-effort FTP server clock offset vs UTC (in seconds) using TIME or warmup MDTM."""
+        """Best-effort server clock offset vs UTC (in seconds). Never writes on SFTP."""
         if self._detected_clock_offset_seconds is not None:
             return self._detected_clock_offset_seconds
+        if self._is_sftp():
+            self._require_sftp()
+            self._detected_clock_offset_seconds = 0
+            return 0
         ftp = self._require_conn()
         now_utc = datetime.now(UTC)
         # 1. Try TIME command if supported
@@ -424,13 +624,100 @@ class FtpClient:
         except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
             raise NetworkRetryableError(f"FTP listing failed in {target_dir!r}: {exc}") from exc
 
-    # List files in remote_dir using FTP_TIME_SOURCE policy (mlsd -> mdtm -> list).
+    def _list_single_sftp_dir(
+        self,
+        sftp: paramiko.SFTPClient,
+        target_dir: str,
+        *,
+        ignored_dirs: list[str],
+        invalid_entries: list[str],
+    ) -> list[RemoteFileInfo]:
+        try:
+            attrs = sftp.listdir_attr(target_dir)
+        except FileNotFoundError as exc:
+            raise NetworkRetryableError(f"SFTP directory {target_dir!r} not found: {exc}") from exc
+        except (paramiko.SSHException, OSError, EOFError) as exc:
+            raise NetworkRetryableError(f"SFTP listing failed in {target_dir!r}: {exc}") from exc
+
+        results: list[RemoteFileInfo] = []
+        for attr in attrs:
+            name = attr.filename
+            if name in {".", ".."}:
+                continue
+            mode = attr.st_mode
+            if mode is not None and stat.S_ISDIR(mode):
+                if is_safe_remote_filename(name):
+                    ignored_dirs.append(posixpath.join(target_dir, name))
+                continue
+            if mode is not None and stat.S_ISLNK(mode):
+                continue
+            if not is_safe_remote_filename(name):
+                invalid_entries.append(f"unsafe_name:{name!r}")
+                continue
+            if attr.st_size is None or attr.st_size < 0:
+                invalid_entries.append(f"{name}: invalid size {attr.st_size!r}")
+                continue
+            mtime = (
+                datetime.fromtimestamp(int(attr.st_mtime), tz=UTC)
+                if attr.st_mtime is not None
+                else None
+            )
+            results.append(
+                RemoteFileInfo(
+                    name=name,
+                    remote_path=posixpath.join(target_dir, name),
+                    size=int(attr.st_size),
+                    modified_at=mtime,
+                    time_source="sftp",
+                )
+            )
+        return results
+
+    # List files in remote_dir using configured protocol (FTP/FTPS or SFTP).
     def list_files(self, remote_dir: str | None = None) -> list[RemoteFileInfo]:
-        """List files in remote_dir using FTP_TIME_SOURCE policy (mlsd -> mdtm -> list)."""
-        ftp = self._require_conn()
+        """List files in remote_dir using configured protocol (FTP/FTPS or SFTP)."""
         target_dir = remote_dir or self.cfg.remote_dir
         ignored_dirs: list[str] = []
         invalid_entries: list[str] = []
+        if self._is_sftp():
+            sftp = self._require_sftp()
+            results = self._list_single_sftp_dir(
+                sftp, target_dir, ignored_dirs=ignored_dirs, invalid_entries=invalid_entries
+            )
+            if remote_dir is None and self.cfg.recursive_dirs:
+                for sub in self.cfg.recursive_dirs:
+                    sub_clean = sub.strip()
+                    if not sub_clean:
+                        continue
+                    sub_dir = (
+                        sub_clean
+                        if sub_clean.startswith("/")
+                        else posixpath.join(target_dir, sub_clean.lstrip("/"))
+                    )
+                    ignored_dirs = [
+                        d
+                        for d in ignored_dirs
+                        if d != sub_dir and posixpath.basename(d) != sub_clean
+                    ]
+                    try:
+                        results.extend(
+                            self._list_single_sftp_dir(
+                                sftp,
+                                sub_dir,
+                                ignored_dirs=ignored_dirs,
+                                invalid_entries=invalid_entries,
+                            )
+                        )
+                    except NetworkRetryableError as exc:
+                        logger.warning(
+                            "Configured FTP_RECURSIVE_DIRS entry %r failed: %s", sub_dir, exc
+                        )
+            self.last_ignored_dirs = list(dict.fromkeys(ignored_dirs))
+            self.last_invalid_entries = list(invalid_entries)
+            self._alert_invalid_entries(target_dir, invalid_entries)
+            return results
+
+        ftp = self._require_conn()
         results = self._list_single_dir(
             ftp, target_dir, ignored_dirs=ignored_dirs, invalid_entries=invalid_entries
         )
@@ -724,9 +1011,40 @@ class FtpClient:
             )
         return None
 
-    # Re-stat a single remote file using MLST or SIZE+MDTM (or LIST fallback).
+    # Re-stat a single remote file using SFTP stat or FTP MLST/SIZE+MDTM/LIST.
     def stat_file(self, remote_path: str) -> RemoteFileInfo | None:
-        """Re-stat a single remote file using MLST or SIZE+MDTM (or LIST fallback)."""
+        """Re-stat a single remote file using SFTP stat or FTP MLST/SIZE+MDTM/LIST."""
+        if self._is_sftp():
+            sftp = self._require_sftp()
+            try:
+                attr = sftp.stat(remote_path)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ENOENT:
+                    return None
+                raise NetworkRetryableError(
+                    f"SFTP stat_file failed for {remote_path!r}: {exc}"
+                ) from exc
+            except paramiko.SSHException as exc:
+                raise NetworkRetryableError(
+                    f"SFTP stat_file failed for {remote_path!r}: {exc}"
+                ) from exc
+            if attr.st_mode is not None and stat.S_ISDIR(attr.st_mode):
+                return None
+            mtime = (
+                datetime.fromtimestamp(int(attr.st_mtime), tz=UTC)
+                if attr.st_mtime is not None
+                else None
+            )
+            return RemoteFileInfo(
+                name=posixpath.basename(remote_path),
+                remote_path=remote_path,
+                size=int(attr.st_size or 0),
+                modified_at=mtime,
+                time_source="sftp",
+            )
+
         ftp = self._require_conn()
         remote_dir = posixpath.dirname(remote_path) or "/"
         target_name = posixpath.basename(remote_path)
@@ -795,6 +1113,23 @@ class FtpClient:
     # Download remote_path into dest_path in binary mode.
     def download_file(self, remote_path: str, dest_path: Path) -> None:
         """Download remote_path into dest_path in binary mode."""
+        if self._is_sftp():
+            sftp = self._require_sftp()
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with sftp.open(remote_path, "rb") as rf, dest_path.open("wb") as lf:
+                    rf.set_pipelined(True)
+                    while True:
+                        chunk = rf.read(65536)
+                        if not chunk:
+                            break
+                        lf.write(chunk)
+            except (paramiko.SSHException, OSError, EOFError) as exc:
+                raise NetworkRetryableError(
+                    f"SFTP download failed for {remote_path!r}: {exc}"
+                ) from exc
+            return
+
         ftp = self._require_conn()
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -803,7 +1138,7 @@ class FtpClient:
         except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
             raise NetworkRetryableError(f"FTP download failed for {remote_path!r}: {exc}") from exc
 
-    # Optionally delete or move the remote FTP file after COMPLETED.
+    # Optionally delete or move the remote FTP/SFTP file after COMPLETED.
     def apply_remote_action(
         self,
         remote_path: str,
@@ -811,9 +1146,33 @@ class FtpClient:
         action: str,
         archive_dir: str,
     ) -> None:
-        """Optionally delete or move the remote FTP file after COMPLETED."""
+        """Optionally delete or move the remote file after COMPLETED (no-op when action='none')."""
         if action == "none":
             return
+        if self._is_sftp():
+            sftp = self._require_sftp()
+            if action == "delete":
+                sftp.remove(remote_path)
+                return
+            if action == "move":
+                with contextlib.suppress(Exception):
+                    sftp.mkdir(archive_dir)
+                base_name = posixpath.basename(remote_path)
+                dest = posixpath.join(archive_dir, base_name)
+                try:
+                    if self.stat_file(dest) is not None:
+                        stem, dot, ext = base_name.rpartition(".")
+                        unique_name = (
+                            f"{stem}__{uuid.uuid4().hex[:8]}.{ext}"
+                            if dot
+                            else f"{base_name}__{uuid.uuid4().hex[:8]}"
+                        )
+                        dest = posixpath.join(archive_dir, unique_name)
+                except Exception as exc:
+                    logger.debug("Could not pre-stat move destination %s (%s)", dest, exc)
+                sftp.posix_rename(remote_path, dest)
+            return
+
         ftp = self._require_conn()
         if action == "delete":
             ftp.delete(remote_path)

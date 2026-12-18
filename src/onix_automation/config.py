@@ -152,7 +152,7 @@ class DbConfig:
 
 @dataclass(frozen=True)
 class FtpConfig:
-    """FTP/FTPS client settings loaded from environment."""
+    """FTP/FTPS/SFTP client settings loaded from environment."""
 
     host: str
     port: int
@@ -173,6 +173,10 @@ class FtpConfig:
     clock_probe_allow_upload: bool = False
     allowed_extensions: tuple[str, ...] = (".zip",)
     recursive_dirs: tuple[str, ...] = ()
+    protocol: str = "ftp"
+    sftp_host_key_fingerprint: str | None = None
+    sftp_known_hosts_file: str | None = None
+    sftp_allow_unknown_host_key: bool = False
 
     # Load and validate FTP configuration from environment variables.
     @classmethod
@@ -223,14 +227,43 @@ class FtpConfig:
         )
         recursive_dirs = _parse_csv(os.getenv("FTP_RECURSIVE_DIRS", ""))
 
+        raw_protocol = os.getenv("FTP_PROTOCOL", "").strip().lower()
+        use_ftps = _parse_bool(os.getenv("FTP_USE_FTPS", "false"), "FTP_USE_FTPS")
+        if raw_protocol:
+            if raw_protocol not in {"ftp", "ftps", "sftp"}:
+                raise ConfigError(
+                    f"FTP_PROTOCOL must be one of ftp|ftps|sftp, got {raw_protocol!r}"
+                )
+            if raw_protocol == "ftp" and use_ftps:
+                raise ConfigError("FTP_PROTOCOL=ftp conflicts with FTP_USE_FTPS=true")
+            protocol = raw_protocol
+            if protocol == "ftps":
+                use_ftps = True
+            elif protocol == "sftp":
+                use_ftps = False
+        else:
+            protocol = "ftps" if use_ftps else "ftp"
+
+        default_port = "22" if protocol == "sftp" else "21"
+        sftp_fp = os.getenv("SFTP_HOST_KEY_FINGERPRINT", "").strip() or None
+        sftp_kh = os.getenv("SFTP_KNOWN_HOSTS_FILE", "").strip() or None
+        if sftp_kh is not None and not Path(sftp_kh).is_file():
+            raise ConfigError(f"SFTP_KNOWN_HOSTS_FILE does not exist or is not a file: {sftp_kh!r}")
+        sftp_allow_unknown = _parse_bool(
+            os.getenv("SFTP_ALLOW_UNKNOWN_HOST_KEY", "false"),
+            "SFTP_ALLOW_UNKNOWN_HOST_KEY",
+        )
+
         return cls(
             host=host,
-            port=_parse_int(os.getenv("FTP_PORT", "21"), "FTP_PORT", minimum=1, maximum=65535),
+            port=_parse_int(
+                os.getenv("FTP_PORT", default_port), "FTP_PORT", minimum=1, maximum=65535
+            ),
             user=user,
             password=password,
             remote_dir=remote_dir,
             passive=_parse_bool(os.getenv("FTP_PASSIVE", "true"), "FTP_PASSIVE"),
-            use_ftps=_parse_bool(os.getenv("FTP_USE_FTPS", "false"), "FTP_USE_FTPS"),
+            use_ftps=use_ftps,
             tls_verify=_parse_bool(os.getenv("FTP_TLS_VERIFY", "true"), "FTP_TLS_VERIFY"),
             tls_ca_file=ca_file,
             timeout=_parse_int(os.getenv("FTP_TIMEOUT", "30"), "FTP_TIMEOUT", minimum=1),
@@ -260,6 +293,10 @@ class FtpConfig:
             ),
             allowed_extensions=allowed_extensions,
             recursive_dirs=recursive_dirs,
+            protocol=protocol,
+            sftp_host_key_fingerprint=sftp_fp,
+            sftp_known_hosts_file=sftp_kh,
+            sftp_allow_unknown_host_key=sftp_allow_unknown,
         )
 
 
@@ -897,6 +934,7 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "DB_ALLOWED_HOST",
     "DB_SSL_CA",
     "DB_SSL_VERIFY_IDENTITY",
+    "FTP_PROTOCOL",
     "FTP_HOST",
     "FTP_PORT",
     "FTP_USER",
@@ -906,6 +944,9 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "FTP_USE_FTPS",
     "FTP_TLS_VERIFY",
     "FTP_TLS_CA_FILE",
+    "SFTP_HOST_KEY_FINGERPRINT",
+    "SFTP_KNOWN_HOSTS_FILE",
+    "SFTP_ALLOW_UNKNOWN_HOST_KEY",
     "FTP_TIMEOUT",
     "FTP_TIME_SOURCE",
     "FTP_LIST_TIMEZONE",
@@ -1159,10 +1200,19 @@ def validate_production_config(cfg: AppConfig) -> None:
             raise ConfigError(
                 f"{label}={adapter_path!r} is a stub adapter and cannot be used in production"
             )
-    if not cfg.ftp.use_ftps:
-        raise ConfigError("FTP_USE_FTPS must be true when APP_ENV=production")
-    if not cfg.ftp.tls_verify:
-        raise ConfigError("FTP_TLS_VERIFY must be true when APP_ENV=production")
+    if cfg.ftp.protocol == "sftp":
+        if cfg.ftp.sftp_allow_unknown_host_key:
+            raise ConfigError("SFTP_ALLOW_UNKNOWN_HOST_KEY must be false in production")
+        if not cfg.ftp.sftp_host_key_fingerprint and not cfg.ftp.sftp_known_hosts_file:
+            raise ConfigError(
+                "SFTP_HOST_KEY_FINGERPRINT or SFTP_KNOWN_HOSTS_FILE is required when "
+                "FTP_PROTOCOL=sftp and APP_ENV=production"
+            )
+    else:
+        if not cfg.ftp.use_ftps:
+            raise ConfigError("FTP_USE_FTPS must be true when APP_ENV=production")
+        if not cfg.ftp.tls_verify:
+            raise ConfigError("FTP_TLS_VERIFY must be true when APP_ENV=production")
     if cfg.ops.remote_action == "move" and not cfg.ops.remote_archive_dir:
         raise ConfigError("REMOTE_ARCHIVE_DIR is required when REMOTE_ACTION=move")
     if cfg.ops.remote_action == "delete":

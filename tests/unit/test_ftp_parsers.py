@@ -2,26 +2,32 @@
 
 from __future__ import annotations
 
+import base64
 import ftplib
+import hashlib
+import io
 import socket
 import ssl
+import stat as _stat
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import paramiko
 import pytest
 
 from onix_automation.config import (
     AppConfig,
     FtpConfig,
 )
-from onix_automation.errors import ConfigError, RetryableError
+from onix_automation.errors import ConfigError, NonRetryableError, RetryableError
 from onix_automation.ftp_client import (
     FtpClient,
     is_safe_remote_filename,
     parse_list_line,
     parse_mdtm_response,
     parse_mlsd_modify,
+    verify_ssh_host_key,
 )
 from onix_automation.scanner import compute_dedupe_key
 from tests.helpers import free_port as _free_port
@@ -534,3 +540,177 @@ def test_unsupported_ftp_list_format_raises_retryable() -> None:
     mock_ftp.retrlines.side_effect = lambda _cmd, cb: cb("UNSUPPORTED_FORMAT_LINE 123 abc.zip")
     with pytest.raises(RetryableError, match="unparseable"):
         client._list_via_list(mock_ftp, "/incoming")
+
+
+def test_sftp_verify_host_key_winscp_openssh_md5_and_known_hosts(tmp_path: Path) -> None:
+    key = paramiko.RSAKey.generate(2048)
+    raw = key.asbytes()
+    sha256_b64 = base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii").rstrip("=")
+    md5_colon = ":".join(f"{b:02x}" for b in hashlib.md5(raw).digest())
+
+    # 1. WinSCP format ("ssh-rsa 2048 <base64>") and OpenSSH SHA256
+    verify_ssh_host_key(
+        key,
+        host="sftp.example.com",
+        port=21222,
+        expected_fingerprint=f"ssh-rsa 2048 {sha256_b64}",
+    )
+    verify_ssh_host_key(
+        key,
+        host="sftp.example.com",
+        port=21222,
+        expected_fingerprint=f"SHA256:{sha256_b64}",
+    )
+    verify_ssh_host_key(
+        key,
+        host="sftp.example.com",
+        port=21222,
+        expected_fingerprint=f"ssh-rsa 2048 {md5_colon}",
+    )
+
+    # 2. Mismatch / wrong bit length / wrong algo rejected cleanly
+    with pytest.raises(NonRetryableError, match="verification failed"):
+        verify_ssh_host_key(
+            key,
+            host="sftp.example.com",
+            port=21222,
+            expected_fingerprint="ssh-rsa 2048 WRONGFINGERPRINT",
+        )
+    with pytest.raises(NonRetryableError, match="bit length mismatch"):
+        verify_ssh_host_key(
+            key,
+            host="sftp.example.com",
+            port=21222,
+            expected_fingerprint=f"ssh-rsa 4096 {sha256_b64}",
+        )
+    with pytest.raises(NonRetryableError, match="algorithm mismatch"):
+        verify_ssh_host_key(
+            key,
+            host="sftp.example.com",
+            port=21222,
+            expected_fingerprint=f"ssh-ed25519 256 {sha256_b64}",
+        )
+
+    # 3. Missing fingerprint/known_hosts rejected unless allow_unknown=True
+    with pytest.raises(NonRetryableError, match="verification required"):
+        verify_ssh_host_key(key, host="sftp.example.com", port=21222)
+    verify_ssh_host_key(key, host="sftp.example.com", port=21222, allow_unknown=True)
+
+    # 4. known_hosts file verification
+    kh_file = tmp_path / "known_hosts"
+    kh_file.write_text(
+        f"[sftp.example.com]:21222 {key.get_name()} {key.get_base64()}\n",
+        encoding="utf-8",
+    )
+    verify_ssh_host_key(
+        key,
+        host="sftp.example.com",
+        port=21222,
+        known_hosts_file=str(kh_file),
+    )
+
+
+def test_sftp_client_readonly_connect_list_stat_download_and_no_writes(tmp_path: Path) -> None:
+    key = paramiko.RSAKey.generate(2048)
+    sha256_b64 = (
+        base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode("ascii").rstrip("=")
+    )
+    cfg = FtpConfig(
+        host="sftp.example.com",
+        port=21222,
+        user="onix",
+        password="onix_secret",
+        remote_dir="/outgoing",
+        passive=True,
+        use_ftps=False,
+        tls_verify=True,
+        tls_ca_file=None,
+        timeout=5,
+        time_source="auto",
+        list_timezone="UTC",
+        clock_offset_auto=True,
+        clock_probe_allow_upload=True,
+        recursive_dirs=("sub",),
+        protocol="sftp",
+        sftp_host_key_fingerprint=f"ssh-rsa 2048 {sha256_b64}",
+    )
+
+    attr_file = paramiko.SFTPAttributes()
+    attr_file.filename = "ONIX_001.zip"
+    attr_file.st_mode = _stat.S_IFREG | 0o644
+    attr_file.st_size = 11
+    attr_file.st_mtime = 1766000000
+
+    attr_dir = paramiko.SFTPAttributes()
+    attr_dir.filename = "other_dir"
+    attr_dir.st_mode = _stat.S_IFDIR | 0o755
+
+    attr_sub = paramiko.SFTPAttributes()
+    attr_sub.filename = "ONIX_002.zip"
+    attr_sub.st_mode = _stat.S_IFREG | 0o644
+    attr_sub.st_size = 5
+    attr_sub.st_mtime = 1766000010
+
+    mock_sock = MagicMock()
+    mock_transport = MagicMock()
+    mock_transport.get_remote_server_key.return_value = key
+    mock_transport.is_active.return_value = True
+
+    mock_sftp = MagicMock()
+    mock_sftp.listdir_attr.side_effect = [
+        [attr_file, attr_dir],
+        [attr_sub],
+    ]
+    mock_sftp.stat.return_value = attr_file
+
+    class _FakeRemoteFile(io.BytesIO):
+        def set_pipelined(self, _flag: bool) -> None:
+            return None
+
+    mock_sftp.open.return_value = _FakeRemoteFile(b"HELLO_SFTP!")
+
+    with (
+        patch("onix_automation.ftp_client.socket.create_connection", return_value=mock_sock),
+        patch("onix_automation.ftp_client.paramiko.Transport", return_value=mock_transport),
+        patch(
+            "onix_automation.ftp_client.paramiko.SFTPClient.from_transport", return_value=mock_sftp
+        ),
+    ):
+        client = FtpClient(cfg)
+        with client:
+            # 1. Host key checked and password auth performed; probe upload NEVER occurs on SFTP
+            mock_transport.auth_password.assert_called_once_with("onix", "onix_secret")
+            assert client.detect_clock_offset_seconds() == 0
+
+            # 2. List & recursive dirs + ignored dirs
+            files = client.list_files()
+            assert [f.remote_path for f in files] == [
+                "/outgoing/ONIX_001.zip",
+                "/outgoing/sub/ONIX_002.zip",
+            ]
+            assert all(f.time_source == "sftp" for f in files)
+            assert client.last_ignored_dirs == ["/outgoing/other_dir"]
+
+            # 3. stat_file
+            st = client.stat_file("/outgoing/ONIX_001.zip")
+            assert st is not None and st.size == 11 and st.time_source == "sftp"
+
+            # 4. download_file (read-only binary stream)
+            dest = tmp_path / "dl" / "ONIX_001.zip"
+            client.download_file("/outgoing/ONIX_001.zip", dest)
+            assert dest.read_bytes() == b"HELLO_SFTP!"
+
+            # 5. REMOTE_ACTION=none performs ZERO remote writes/deletes/renames
+            client.apply_remote_action(
+                "/outgoing/ONIX_001.zip",
+                action="none",
+                archive_dir="/archive",
+            )
+            mock_sftp.remove.assert_not_called()
+            mock_sftp.posix_rename.assert_not_called()
+            mock_sftp.rename.assert_not_called()
+            mock_sftp.mkdir.assert_not_called()
+            mock_sftp.open.assert_called_once_with("/outgoing/ONIX_001.zip", "rb")
+
+        mock_sftp.close.assert_called()
+        mock_transport.close.assert_called()

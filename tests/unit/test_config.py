@@ -918,3 +918,62 @@ def test_nan_and_infinity_rejected_in_float_config(
     monkeypatch.setenv("MAX_COMPRESSION_RATIO", bad_val)
     with pytest.raises(ConfigError, match="non-finite"):
         ZipValidationConfig.from_env()
+
+
+def test_sftp_protocol_config_and_production_host_key_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ONIX_SKIP_DOTENV", "0")
+    monkeypatch.setenv("DB_HOST", "mysql")
+    monkeypatch.setenv("DB_NAME", "onix_tracking")
+    monkeypatch.setenv("DB_USER", "onix_app")
+    monkeypatch.setenv("DB_PASSWORD", "StrongProdDbPass#2026")
+    monkeypatch.setenv("FTP_PROTOCOL", "sftp")
+    monkeypatch.setenv("FTP_HOST", "sftp.partner.com")
+    monkeypatch.delenv("FTP_PORT", raising=False)
+    monkeypatch.setenv("FTP_USER", "onix")
+    monkeypatch.setenv("FTP_PASSWORD", "StrongProdFtpPass#2026")
+    monkeypatch.setenv("CODE_UPDATER_ADAPTER", "onix_automation.adapters.cli.CliAdapter")
+    monkeypatch.setenv("ONIX_ENGINE_ADAPTER", "onix_automation.adapters.cli.CliAdapter")
+
+    # Default port becomes 22 for sftp when FTP_PORT is unset
+    monkeypatch.setenv("APP_ENV", "development")
+    cfg_dev = AppConfig.from_env()
+    assert cfg_dev.ftp.protocol == "sftp"
+    assert cfg_dev.ftp.port == 22
+    assert cfg_dev.ftp.use_ftps is False
+
+    # Conflicting FTP_PROTOCOL=ftp + FTP_USE_FTPS=true fails
+    monkeypatch.setenv("FTP_PROTOCOL", "ftp")
+    monkeypatch.setenv("FTP_USE_FTPS", "true")
+    with pytest.raises(ConfigError, match="conflicts with FTP_USE_FTPS"):
+        AppConfig.from_env()
+
+    # Invalid protocol fails
+    monkeypatch.setenv("FTP_PROTOCOL", "scp")
+    monkeypatch.setenv("FTP_USE_FTPS", "false")
+    with pytest.raises(ConfigError, match="FTP_PROTOCOL"):
+        AppConfig.from_env()
+
+    # Missing known_hosts path fails
+    monkeypatch.setenv("FTP_PROTOCOL", "sftp")
+    monkeypatch.setenv("SFTP_KNOWN_HOSTS_FILE", str(tmp_path / "missing_kh"))
+    with pytest.raises(ConfigError, match="SFTP_KNOWN_HOSTS_FILE"):
+        AppConfig.from_env()
+    monkeypatch.delenv("SFTP_KNOWN_HOSTS_FILE", raising=False)
+
+    # Production requires SFTP_HOST_KEY_FINGERPRINT or SFTP_KNOWN_HOSTS_FILE
+    monkeypatch.setenv("APP_ENV", "production")
+    with pytest.raises(ConfigError, match="SFTP_HOST_KEY_FINGERPRINT"):
+        AppConfig.from_env()
+
+    # Production rejects SFTP_ALLOW_UNKNOWN_HOST_KEY=true even if fingerprint missing
+    monkeypatch.setenv("SFTP_ALLOW_UNKNOWN_HOST_KEY", "true")
+    with pytest.raises(ConfigError, match="SFTP_ALLOW_UNKNOWN_HOST_KEY"):
+        AppConfig.from_env()
+
+    monkeypatch.setenv("SFTP_ALLOW_UNKNOWN_HOST_KEY", "false")
+    monkeypatch.setenv("SFTP_HOST_KEY_FINGERPRINT", "SHA256:abc123")
+    cfg_prod = AppConfig.from_env()
+    assert cfg_prod.ftp.protocol == "sftp"
+    assert cfg_prod.ftp.sftp_host_key_fingerprint == "SHA256:abc123"
