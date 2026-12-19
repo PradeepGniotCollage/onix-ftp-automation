@@ -20,7 +20,8 @@ from onix_automation.adapters.base import load_adapter
 from onix_automation.cleanup import run_cleanup
 from onix_automation.config import AppConfig, DbConfig, load_env, validate_storage_writable
 from onix_automation.db import DatabaseManager
-from onix_automation.errors import ConfigError
+from onix_automation.email_notifier import validate_internal_sender_config
+from onix_automation.errors import ConfigError, NetworkRetryableError, RetryableError
 from onix_automation.events import LogContextFilter, record_event
 from onix_automation.ftp_client import FtpClient
 from onix_automation.init_db import SchemaInitError, init_database
@@ -28,6 +29,7 @@ from onix_automation.scanner import create_automation_run
 from onix_automation.scheduler import ScheduledFtpScanner
 from onix_automation.tables import TAB_APP_LOCKS, TAB_FILE_HISTORY, TAB_FTP_FILES, TAB_SCAN
 from onix_automation.worker import (
+    NetworkCircuitBreaker,
     Worker,
     cleanup_orphaned_runs,
     install_signal_handlers,
@@ -219,6 +221,7 @@ def get_status_snapshot(
             cur.execute(
                 f"SELECT COUNT(*) FROM {TAB_SCAN} "
                 "WHERE STATUS = 'RUNNING' "
+                "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
                 "AND STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
                 (stuck_threshold,),
             )
@@ -309,14 +312,64 @@ def get_status_snapshot(
             cur.close()
 
 
+def _daemon_state_path(app_cfg: AppConfig) -> Path | None:
+    storage = getattr(app_cfg, "storage", None)
+    log_dir = getattr(storage, "log_dir", None)
+    if isinstance(log_dir, Path):
+        return log_dir / "daemon_state.json"
+    return None
+
+
+def write_daemon_lifecycle_state(
+    app_cfg: AppConfig,
+    *,
+    state: str,
+    reason: str | None = None,
+) -> Path | None:
+    """Persist atomic daemon lifecycle marker (running | stopped_gracefully) in LOG_DIR."""
+    state_path = _daemon_state_path(app_cfg)
+    if state_path is None:
+        return None
+    payload = {
+        "state": state,
+        "pid": os.getpid(),
+        "reason": reason,
+        "updated_at_utc": datetime.now(UTC).isoformat(),
+    }
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = state_path.with_name(
+            f".{state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        tmp_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_path, state_path)
+        return state_path
+    except Exception:
+        return None
+
+
+def read_daemon_lifecycle_state(app_cfg: AppConfig) -> dict[str, Any] | None:
+    """Read persisted daemon lifecycle state marker if present and valid JSON."""
+    state_path = _daemon_state_path(app_cfg)
+    if state_path is None or not state_path.is_file():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 # Read-only healthcheck returning (exit_code, json_payload).
 def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, dict[str, Any]]:
     """Read-only healthcheck returning (exit_code, json_payload).
 
-    0 = ok, 1 = warning, 2 = critical.
+    0 = ok/stopped, 1 = warning, 2 = critical.
     """
     criticals: list[str] = []
     warnings: list[str] = []
+    stopped_gracefully = False
+    daemon_state = read_daemon_lifecycle_state(app_cfg)
 
     try:
         with db.connection() as conn:
@@ -423,7 +476,19 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                         f"FROM {TAB_APP_LOCKS} WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
                     )
                     hb_row = cur.fetchone()
-                    if hb_row is not None and hb_row[0] is None:
+                    lock_st = (
+                        str(hb_row[1])
+                        if hb_row is not None and len(hb_row) > 1 and hb_row[1]
+                        else ""
+                    )
+                    is_intentionally_stopped = (
+                        daemon_state is not None
+                        and daemon_state.get("state") == "stopped_gracefully"
+                        and lock_st == "RELEASED"
+                    )
+                    if is_intentionally_stopped and hb_row is not None:
+                        stopped_gracefully = True
+                    elif hb_row is not None and hb_row[0] is None:
                         uptime_past_grace = (time.monotonic() - _PROCESS_START_MONO) > 120.0
                         cur.execute(
                             f"SELECT 1 FROM {TAB_SCAN} "
@@ -441,7 +506,6 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
                         if uptime_past_grace or old_scan or old_file:
                             warnings.append("daemon_loop_never_started")
                     elif hb_row is not None and hb_row[0] is not None and int(hb_row[0]) > 600:
-                        lock_st = str(hb_row[1]) if len(hb_row) > 1 and hb_row[1] else ""
                         hb_age = (
                             int(hb_row[2]) if len(hb_row) > 2 and hb_row[2] is not None else None
                         )
@@ -474,6 +538,14 @@ def evaluate_healthcheck(app_cfg: AppConfig, db: DatabaseManager) -> tuple[int, 
 
     if criticals:
         return 2, {"status": "critical", "criticals": criticals, "warnings": warnings}
+    if stopped_gracefully:
+        code = 1 if warnings else 0
+        return code, {
+            "status": "stopped",
+            "stopped_gracefully": True,
+            "criticals": [],
+            "warnings": warnings,
+        }
     if warnings:
         return 1, {"status": "warning", "criticals": [], "warnings": warnings}
     return 0, {"status": "ok", "criticals": [], "warnings": []}
@@ -510,6 +582,8 @@ def format_status_text(snap: dict[str, Any]) -> str:
 
 _CLEANUP_LOCK = threading.Lock()
 _DOWNLOAD_WORKER_LOCK = threading.Lock()
+_DAEMON_HB_THREAD_GUARD = threading.Lock()
+_ACTIVE_DAEMON_HB_THREAD: threading.Thread | None = None
 
 
 def write_metrics_snapshot(app_cfg: AppConfig, db: DatabaseManager) -> Path | None:
@@ -527,17 +601,38 @@ def write_metrics_snapshot(app_cfg: AppConfig, db: DatabaseManager) -> Path | No
             cur.execute(f"SELECT COUNT(*) FROM {TAB_FTP_FILES} WHERE STATUS = 'HOLD'")
             hold_count = int(cur.fetchone()[0])
             cur.execute(
-                f"SELECT MAX(COMPLETED_AT) FROM {TAB_SCAN} "
+                "SELECT MAX(COMPLETED_AT), "
+                "COUNT(*), "
+                "(SELECT TIMESTAMPDIFF(SECOND, STARTED_AT, COMPLETED_AT) "
+                f" FROM {TAB_SCAN} "
+                " WHERE STATUS IN ('COMPLETED', 'PARTIAL') "
+                " AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
+                " AND COMPLETED_AT IS NOT NULL "
+                " ORDER BY RUN_ID DESC LIMIT 1) "
+                f"FROM {TAB_SCAN} "
                 "WHERE STATUS IN ('COMPLETED', 'PARTIAL') "
                 "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE'"
             )
-            last_scan = cur.fetchone()[0]
+            scan_row = cur.fetchone()
+            last_scan = scan_row[0] if scan_row else None
+            total_scans = (
+                int(scan_row[1])
+                if scan_row and len(scan_row) > 1 and scan_row[1] is not None
+                else 0
+            )
+            last_scan_dur = (
+                int(scan_row[2])
+                if scan_row and len(scan_row) > 2 and scan_row[2] is not None
+                else None
+            )
             cur.execute(f"SELECT MAX(COMPLETED_AT) FROM {TAB_FTP_FILES} WHERE STATUS = 'COMPLETED'")
             last_comp = cur.fetchone()[0]
             return {
                 "queue_depth": queue_depth,
                 "hold_count": hold_count,
+                "total_scans": total_scans,
                 "last_scan_at": last_scan.isoformat() if last_scan else None,
+                "last_scan_duration_seconds": last_scan_dur,
                 "last_completed_at": last_comp.isoformat() if last_comp else None,
                 "updated_at_utc": datetime.now(UTC).isoformat(),
             }
@@ -547,7 +642,11 @@ def write_metrics_snapshot(app_cfg: AppConfig, db: DatabaseManager) -> Path | No
     try:
         payload = db.run_with_retry(_query, operation_name="write_metrics_snapshot")
         metrics_path.parent.mkdir(parents=True, exist_ok=True)
-        metrics_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        tmp_path = metrics_path.with_name(
+            f".{metrics_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        tmp_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_path, metrics_path)
         return metrics_path
     except Exception:
         return None
@@ -602,6 +701,74 @@ def record_daemon_heartbeat(db: DatabaseManager) -> None:
         db.run_with_retry(_op, operation_name="record_daemon_heartbeat")
 
 
+class _DaemonStatusRefresher:
+    """Periodically refreshes daemon heartbeat and metrics during long worker execution."""
+
+    def __init__(
+        self,
+        app_cfg: AppConfig,
+        db: DatabaseManager,
+        shutdown_event: Any,
+        *,
+        interval_seconds: float | None = None,
+    ) -> None:
+        raw_hb = getattr(getattr(app_cfg, "orch", None), "heartbeat_seconds", 30)
+        default_interval = (
+            float(min(raw_hb, 30))
+            if isinstance(raw_hb, int | float) and not isinstance(raw_hb, bool) and raw_hb > 0
+            else 30.0
+        )
+        self.app_cfg = app_cfg
+        self.db = db
+        self.shutdown_event = shutdown_event
+        self.interval_seconds = max(0.05, float(interval_seconds or default_interval))
+        self._stop_event = threading.Event()
+        self._refresh_lock = threading.Lock()
+        self._last_refresh_mono: float = time.monotonic()
+        self._thread: threading.Thread | None = None
+
+    def refresh(self, *, force: bool = False) -> None:
+        with self._refresh_lock:
+            now = time.monotonic()
+            if not force and (now - self._last_refresh_mono) < self.interval_seconds:
+                return
+            self._last_refresh_mono = now
+            with contextlib.suppress(Exception):
+                record_daemon_heartbeat(self.db)
+            with contextlib.suppress(Exception):
+                write_metrics_snapshot(self.app_cfg, self.db)
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self.interval_seconds):
+            if self.shutdown_event.is_set():
+                break
+            self.refresh(force=True)
+
+    def start(self) -> None:
+        global _ACTIVE_DAEMON_HB_THREAD
+        with _DAEMON_HB_THREAD_GUARD:
+            if _ACTIVE_DAEMON_HB_THREAD is not None and _ACTIVE_DAEMON_HB_THREAD.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run,
+                name="onix-daemon-heartbeat",
+                daemon=True,
+            )
+            _ACTIVE_DAEMON_HB_THREAD = thread
+            self._thread = thread
+            thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        global _ACTIVE_DAEMON_HB_THREAD
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+        with _DAEMON_HB_THREAD_GUARD:
+            if _ACTIVE_DAEMON_HB_THREAD is thread:
+                _ACTIVE_DAEMON_HB_THREAD = None
+
+
 # Poll and run sequential download/processing worker every DOWNLOAD_POLL_INTERVAL_SECONDS.
 def maybe_run_download_worker(
     app_cfg: AppConfig,
@@ -617,30 +784,61 @@ def maybe_run_download_worker(
     now = time.monotonic() if now_monotonic is None else now_monotonic
     if not force and last_poll_at is not None and (now - last_poll_at) < interval:
         return last_poll_at
+    cb = getattr(worker, "network_circuit_breaker", None)
+    if isinstance(cb, NetworkCircuitBreaker):
+        allowed, remaining = cb.check_ready()
+        if not allowed:
+            logger.debug(
+                "Skipping download worker poll: network circuit breaker OPEN (%.1fs left)",
+                remaining,
+            )
+            return last_poll_at if last_poll_at is not None else now
     if not _DOWNLOAD_WORKER_LOCK.acquire(blocking=False):
         logger.debug("Skipping download worker poll: previous poll still running")
         return last_poll_at if last_poll_at is not None else now
+    refresher = _DaemonStatusRefresher(app_cfg, db, worker.shutdown_event)
+    ran_any_batch = False
     try:
         while not worker.shutdown_event.is_set() and _has_eligible_queued_files(
             db,
             app_cfg.orch.ordering_mode,
             lease_timeout_seconds=app_cfg.orch.lease_timeout_seconds,
         ):
+            if isinstance(cb, NetworkCircuitBreaker):
+                allowed, _remaining = cb.check_ready()
+                if not allowed:
+                    break
+            ran_any_batch = True
+            refresher.start()
             ftp_client = FtpClient(
                 app_cfg.ftp,
                 alert_webhook_url=app_cfg.ops.alert_webhook_url,
                 email_cfg=app_cfg.email,
                 db=db,
             )
-            with ftp_client:
-                processed, interrupted = worker.process_queued_files(
-                    run_id=None, ftp_client=ftp_client
-                )
+            try:
+                with ftp_client:
+                    processed, interrupted = worker.process_queued_files(
+                        run_id=None,
+                        ftp_client=ftp_client,
+                        on_progress=refresher.refresh,
+                    )
+            except (NetworkRetryableError, RetryableError, OSError) as exc:
+                if isinstance(cb, NetworkCircuitBreaker):
+                    cb.record_network_failure()
+                logger.warning("Download worker FTP connect failed: %s", exc)
+                break
 
+            refresher.refresh()
+            if isinstance(cb, NetworkCircuitBreaker) and cb.state == NetworkCircuitBreaker.OPEN:
+                break
             if interrupted or processed < app_cfg.ops.max_files_per_run:
                 break
         return now
     finally:
+        refresher.stop()
+        if ran_any_batch:
+            refresher.refresh(force=True)
         _DOWNLOAD_WORKER_LOCK.release()
 
 
@@ -781,8 +979,92 @@ def _has_eligible_queued_files(
     return db.run_with_retry(_op, operation_name="has_eligible_queued_files")
 
 
-def _compute_daemon_wait_seconds(db: DatabaseManager, base_wait_seconds: int) -> float:
+def _has_due_retry_files(db: DatabaseManager, *, ordering_mode: str) -> bool:
+    """Return True if a FAILED file's RETRY_AT is currently due for retry processing."""
+
+    def _op(conn: Any) -> bool:
+        cur = conn.cursor()
+        try:
+            if ordering_mode == "strict":
+                cur.execute(
+                    "SELECT STATUS, RETRY_AT, RETRIES, MAX_RETRIES, NETWORK_RETRIES "
+                    f"FROM {TAB_FTP_FILES} "
+                    "WHERE STATUS NOT IN ('COMPLETED', 'SKIPPED') "
+                    "AND NOT ("
+                    "  STATUS = 'HOLD' "
+                    "  AND COALESCE(ERROR_MSG, '') LIKE '[STRICT_BLOCK_TIMEOUT]%'"
+                    ") "
+                    "ORDER BY (FILE_SEQ IS NULL) ASC, FILE_SEQ ASC, "
+                    "COALESCE(REMOTE_MTIME, FOUND_AT) ASC, FILE_ID ASC LIMIT 1"
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return False
+                status, next_retry_at, retry_count, max_retries = row[:4]
+                net_retries = int(row[4]) if len(row) > 4 and row[4] is not None else 0
+                proc_retries = max(0, int(retry_count) - net_retries)
+                if status == "FAILED" and proc_retries <= max_retries and next_retry_at is not None:
+                    cur.execute("SELECT %s <= UTC_TIMESTAMP()", (next_retry_at,))
+                    return int(cur.fetchone()[0]) == 1
+                return False
+
+            cur.execute(
+                f"SELECT 1 FROM {TAB_FTP_FILES} "
+                "WHERE STATUS = 'FAILED' "
+                "AND (RETRIES <= MAX_RETRIES OR NETWORK_RETRIES > 0) "
+                "AND (RETRIES - NETWORK_RETRIES) <= MAX_RETRIES "
+                "AND RETRY_AT IS NOT NULL "
+                "AND RETRY_AT <= UTC_TIMESTAMP() "
+                "LIMIT 1"
+            )
+            return cur.fetchone() is not None
+        finally:
+            cur.close()
+
+    try:
+        return bool(db.run_with_retry(_op, operation_name="has_due_retry_files"))
+    except Exception:
+        return False
+
+
+def _should_force_retry_wakeup(
+    app_cfg: AppConfig,
+    db: DatabaseManager,
+    worker: Worker,
+    *,
+    last_poll_at: float | None,
+    now_monotonic: float,
+    woken: bool = False,
+) -> bool:
+    """Return True when the download worker should wake up before the normal poll interval."""
+    if woken:
+        return True
+    if last_poll_at is None:
+        return False
+    interval = app_cfg.ops.download_poll_interval_seconds
+    if (now_monotonic - last_poll_at) >= interval:
+        return False
+    cb = getattr(worker, "network_circuit_breaker", None)
+    if isinstance(cb, NetworkCircuitBreaker) and cb.state == NetworkCircuitBreaker.OPEN:
+        return cb.remaining_cooldown_seconds() <= 0.0
+    return _has_due_retry_files(db, ordering_mode=app_cfg.orch.ordering_mode)
+
+
+def _compute_daemon_wait_seconds(
+    db: DatabaseManager,
+    base_wait_seconds: int,
+    *,
+    circuit_breaker: NetworkCircuitBreaker | None = None,
+) -> float:
     """Shorten daemon sleep when a FAILED file's retry_at is due before base_wait_seconds."""
+    if (
+        isinstance(circuit_breaker, NetworkCircuitBreaker)
+        and circuit_breaker.state == NetworkCircuitBreaker.OPEN
+    ):
+        remaining = circuit_breaker.remaining_cooldown_seconds()
+        if remaining > 0.0:
+            return float(min(base_wait_seconds, max(remaining, 0.5)))
+
     try:
 
         def _query(conn: Any) -> int | None:
@@ -811,6 +1093,51 @@ def _compute_daemon_wait_seconds(db: DatabaseManager, base_wait_seconds: int) ->
         return float(min(base_wait_seconds, delta))
     except Exception:
         return float(base_wait_seconds)
+
+
+def _run_daemon_iteration(
+    app_cfg: AppConfig,
+    db: DatabaseManager,
+    worker: Worker,
+    *,
+    wake_event: threading.Event,
+    last_download_poll_at: float | None,
+    last_cleanup_at: float,
+    daemon_wait_seconds: int,
+    now_monotonic: float | None = None,
+) -> tuple[float | None, float, float]:
+    """Execute one daemon loop cycle and return poll/cleanup timestamps and next wait seconds."""
+    now = time.monotonic() if now_monotonic is None else now_monotonic
+    record_daemon_heartbeat(db)
+    write_metrics_snapshot(app_cfg, db)
+    woken = wake_event.is_set()
+    wake_event.clear()
+    force_poll = _should_force_retry_wakeup(
+        app_cfg,
+        db,
+        worker,
+        last_poll_at=last_download_poll_at,
+        now_monotonic=now,
+        woken=woken,
+    )
+    last_download_poll_at = maybe_run_download_worker(
+        app_cfg,
+        db,
+        worker,
+        last_poll_at=last_download_poll_at,
+        now_monotonic=now_monotonic,
+        force=force_poll,
+    )
+    last_cleanup_at = maybe_run_daemon_cleanup(
+        app_cfg, db, last_cleanup_at=last_cleanup_at, now_monotonic=now_monotonic
+    )
+    cb = getattr(worker, "network_circuit_breaker", None)
+    wait_sec = _compute_daemon_wait_seconds(
+        db,
+        daemon_wait_seconds,
+        circuit_breaker=cb if isinstance(cb, NetworkCircuitBreaker) else None,
+    )
+    return last_download_poll_at, last_cleanup_at, wait_sec
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -997,6 +1324,20 @@ def main(argv: list[str] | None = None) -> int:
             app_cfg.scan_schedule.poll_interval_seconds,
             app_cfg.ops.download_poll_interval_seconds,
         )
+        if not app_cfg.email.enabled:
+            logger.info("Email delivery disabled (EMAIL_ENABLED=false)")
+        elif app_cfg.email.test_mode:
+            logger.warning(
+                "Email delivery inactive: EMAIL_TEST_MODE=true "
+                "(emails captured in memory only, not sent via SMTP)"
+            )
+        else:
+            email_err = validate_internal_sender_config(app_cfg.email)
+            if email_err is not None:
+                logger.warning(
+                    "Email configuration incomplete (%s); SMTP delivery will fail until fixed",
+                    email_err,
+                )
         backoff = 5
         last_cleanup_at = time.monotonic()
         last_download_poll_at: float | None = None
@@ -1031,25 +1372,20 @@ def main(argv: list[str] | None = None) -> int:
             if args.interval is not None
             else min(app_cfg.ops.download_poll_interval_seconds, 60)
         )
+        write_daemon_lifecycle_state(app_cfg, state="running", reason="daemon_started")
         try:
             while not worker.shutdown_event.is_set():
                 try:
-                    record_daemon_heartbeat(db)
-                    write_metrics_snapshot(app_cfg, db)
-                    woken = wake_event.is_set()
-                    wake_event.clear()
-                    last_download_poll_at = maybe_run_download_worker(
+                    last_download_poll_at, last_cleanup_at, wait_sec = _run_daemon_iteration(
                         app_cfg,
                         db,
                         worker,
-                        last_poll_at=last_download_poll_at,
-                        force=woken,
-                    )
-                    last_cleanup_at = maybe_run_daemon_cleanup(
-                        app_cfg, db, last_cleanup_at=last_cleanup_at
+                        wake_event=wake_event,
+                        last_download_poll_at=last_download_poll_at,
+                        last_cleanup_at=last_cleanup_at,
+                        daemon_wait_seconds=daemon_wait_seconds,
                     )
                     backoff = 5
-                    wait_sec = _compute_daemon_wait_seconds(db, daemon_wait_seconds)
                     _wait_for_cycle_or_shutdown(worker.shutdown_event, wake_event, wait_sec)
                 except Exception as exc:
                     logger.error("Daemon loop error (%s); backing off %ss", exc, backoff)
@@ -1059,6 +1395,10 @@ def main(argv: list[str] | None = None) -> int:
             if worker.shutdown_event.is_set():
                 worker.request_shutdown()
             sched_thread.join(timeout=5.0)
+            if worker.shutdown_event.is_set():
+                write_daemon_lifecycle_state(
+                    app_cfg, state="stopped_gracefully", reason="signal_shutdown"
+                )
         return 0
 
     if args.command == "download-worker":
@@ -1080,14 +1420,34 @@ def main(argv: list[str] | None = None) -> int:
                 logger.exception("download-worker --once failed")
                 return 1
         last_poll_at: float | None = None
+        base_wait = min(app_cfg.ops.download_poll_interval_seconds, 60)
         while not worker.shutdown_event.is_set():
             try:
+                now_mono = time.monotonic()
+                force_retry = _should_force_retry_wakeup(
+                    app_cfg,
+                    db,
+                    worker,
+                    last_poll_at=last_poll_at,
+                    now_monotonic=now_mono,
+                )
                 last_poll_at = maybe_run_download_worker(
-                    app_cfg, db, worker, last_poll_at=last_poll_at
+                    app_cfg,
+                    db,
+                    worker,
+                    last_poll_at=last_poll_at,
+                    now_monotonic=now_mono,
+                    force=force_retry,
                 )
             except Exception as exc:
                 logger.error("Download worker error: %s", exc)
-            worker.shutdown_event.wait(min(app_cfg.ops.download_poll_interval_seconds, 60))
+            cb = getattr(worker, "network_circuit_breaker", None)
+            wait_sec = _compute_daemon_wait_seconds(
+                db,
+                base_wait,
+                circuit_breaker=cb if isinstance(cb, NetworkCircuitBreaker) else None,
+            )
+            worker.shutdown_event.wait(wait_sec)
         return 0
 
     return 2

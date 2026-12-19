@@ -1237,3 +1237,189 @@ def test_ftp_silent_zero_guard_fires_alert_webhook(tmp_path: Path) -> None:
     finally:
         server.close_all()  # type: ignore[attr-defined]
         thread.join(timeout=2)
+
+
+@pytest.mark.mysql_integration
+def test_mysql_e2e_1135_startup_healthcheck_stop_and_fast_sftp_abort(tmp_path: Path) -> None:
+    """Issues 1, 2, 3, 6 E2E: 11:35 missed-slot catchup, intentional stop healthcheck,
+
+    and cooperative fast SFTP/FTP transfer cancellation + prefetch pipelining.
+    """
+    if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
+        pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
+
+    from onix_automation.errors import TransferAbortedError
+    from onix_automation.main import evaluate_healthcheck, write_daemon_lifecycle_state
+
+    ftp_root = tmp_path / "ftp_root"
+    incoming = ftp_root / "incoming"
+    incoming.mkdir(parents=True)
+    with zipfile.ZipFile(incoming / "760725_001.upd.zip", "w") as zf:
+        zf.writestr("760725_001.upd", "<ONIXMessage><Header/><Product/></ONIXMessage>")
+    old_ts = time.time() - 120
+    os.utime(incoming / "760725_001.upd.zip", (old_ts, old_ts))
+
+    port = _free_port()
+    server = build_ftp_server(
+        DummyFtpConfig(
+            "127.0.0.1",
+            port,
+            "onix",
+            "onix_secret",
+            ftp_root,
+            "/incoming",
+            (31601, 31620),
+            False,
+            tmp_path / "c.pem",
+            tmp_path / "k.pem",
+        )
+    )
+    thread = threading.Thread(target=server.serve_forever, kwargs={"timeout": 0.2}, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+
+    ist = ZoneInfo("Asia/Kolkata")
+    base_cfg = make_pipeline_cfg(tmp_path, ftp_port=port)
+    sched_tpl = make_scheduler_cfg(
+        tmp_path,
+        scan_times=("10:00", "14:00", "18:00"),
+        missed_grace=60,
+    )
+    cfg = replace(
+        base_cfg,
+        orch=replace(base_cfg.orch, stable_age_seconds=0),
+        scan_schedule=replace(
+            sched_tpl.scan_schedule,
+            scan_on_startup=True,
+            max_scan_interval_seconds=14400,
+        ),
+    )
+    cfg.storage.log_dir.mkdir(parents=True, exist_ok=True)
+    db = _mysql_test_db()
+    _cleanup_mysql_tables(db)
+
+    try:
+        # 1. Start at 11:35 -> catches missed 10:00 slot against real MySQL + Dummy FTP
+        sched1 = ScheduledFtpScanner(
+            cfg,
+            db,
+            now_fn=lambda: datetime(2026, 12, 19, 11, 35, 0, tzinfo=ist),
+            captured_email_sink=[],
+        )
+        out1 = sched1.tick()
+        assert (
+            out1 is not None
+            and out1.slot_time == "10:00"
+            and out1.scan_result is not None
+            and out1.scan_result.newly_registered == 1
+        )
+
+        # Restart 5 min later at 11:40 -> no duplicate scan!
+        sched2 = ScheduledFtpScanner(
+            cfg,
+            db,
+            now_fn=lambda: datetime(2026, 12, 19, 11, 40, 0, tzinfo=ist),
+            captured_email_sink=[],
+        )
+        assert sched2.tick() is None
+
+        # 2. Intentional stop healthcheck vs unexpected stale crash in real MySQL
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE tab_app_locks "
+                "SET STATUS = 'RELEASED', "
+                "LAST_LOOP_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND), "
+                "HEARTBEAT_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 900 SECOND) "
+                "WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'"
+            )
+            cur.execute(
+                "UPDATE tab_ftp_files SET STATUS = 'COMPLETED', COMPLETED_AT = UTC_TIMESTAMP()"
+            )
+            conn.commit()
+            cur.close()
+
+        write_daemon_lifecycle_state(cfg, state="running", reason="e2e_started")
+        crash_code, crash_payload = evaluate_healthcheck(cfg, db)
+        assert crash_code == 2
+        assert any(c.startswith("daemon_loop_stale:") for c in crash_payload["criticals"])
+
+        write_daemon_lifecycle_state(cfg, state="stopped_gracefully", reason="signal_shutdown")
+        stop_code, stop_payload = evaluate_healthcheck(cfg, db)
+        assert stop_code == 0
+        assert stop_payload["status"] == "stopped"
+        assert stop_payload["stopped_gracefully"] is True
+
+        # 3. Real FtpClient SFTP mode: verifies prefetch() + cooperative chunk shutdown
+        sftp_cfg = FtpConfig(
+            host="127.0.0.1",
+            port=22,
+            user="onix",
+            password="onix_secret",
+            remote_dir="/incoming",
+            passive=True,
+            use_ftps=False,
+            tls_verify=True,
+            tls_ca_file=None,
+            timeout=10,
+            time_source="sftp",
+            list_timezone="UTC",
+            protocol="sftp",
+        )
+        client = FtpClient(sftp_cfg)
+        fake_sftp = MagicMock()
+        fake_transport = MagicMock()
+        fake_transport.is_active.return_value = True
+        client._sftp = fake_sftp
+        client._ssh_transport = fake_transport
+        payload = b"SFTP_DATA" * 40000  # ~360 KB
+        read_pos = {"i": 0}
+        prefetch_calls: list[tuple[int | None, int]] = []
+        shutdown_ev = threading.Event()
+
+        class _MockSftpFile:
+            def set_pipelined(self, flag: bool = True) -> None:
+                _ = flag
+
+            def prefetch(
+                self, file_size: int | None = None, max_concurrent_requests: int = 32
+            ) -> None:
+                prefetch_calls.append((file_size, max_concurrent_requests))
+
+            def read(self, n: int) -> bytes:
+                if read_pos["i"] > 0:
+                    shutdown_ev.set()
+                if read_pos["i"] >= len(payload):
+                    return b""
+                chunk = payload[read_pos["i"] : min(read_pos["i"] + min(n, 65536), len(payload))]
+                read_pos["i"] += len(chunk)
+                return chunk
+
+            def close(self) -> None:
+                pass
+
+            def __enter__(self) -> _MockSftpFile:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                pass
+
+        fake_sftp.open.return_value = _MockSftpFile()
+        dest = tmp_path / "dl" / "aborted.upd.zip"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        t0 = time.monotonic()
+        with pytest.raises(TransferAbortedError):
+            client.download_file(
+                "/incoming/760725_001.upd.zip",
+                dest,
+                shutdown_event=shutdown_ev,
+                expected_size=len(payload),
+            )
+        assert (time.monotonic() - t0) < 2.0
+        assert prefetch_calls == [(len(payload), 32)]
+        assert not dest.exists()
+        assert not dest.with_name(dest.name + ".part").exists()
+    finally:
+        server.close_all()  # type: ignore[attr-defined]
+        thread.join(timeout=2)
+        _cleanup_mysql_tables(db)

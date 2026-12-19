@@ -29,6 +29,7 @@ from onix_automation.errors import (
     NetworkRetryableError,
     NonRetryableError,
     RetryableError,
+    TransferAbortedError,
 )
 from onix_automation.events import (
     get_log_context,
@@ -53,10 +54,9 @@ from onix_automation.steps import (
 )
 from onix_automation.steps.code_updater import run_code_updater
 from onix_automation.steps.download import run_download
-from onix_automation.steps.extract import run_extract
+from onix_automation.steps.extract import classify_item_with_content, run_extract
 from onix_automation.steps.onix_engine import run_onix_engine
 from onix_automation.steps.onix_validate import (
-    SKIPPED_MALFORMED_XML,
     SKIPPED_NON_XML_FORMAT,
     SKIPPED_UNEXPECTED_XML_ROOT,
     _detect_bom_encoding,
@@ -84,18 +84,106 @@ _STEP_FUNCTIONS: dict[str, Callable[[StepContext], int | None]] = {
     "VERIFY": run_verify,
 }
 
+DEFAULT_ELIGIBLE_ZIP_EXTENSIONS: tuple[str, ...] = (".add.zip", ".upd.zip", ".del.zip")
 UNSUPPORTED_FILE_TYPE_REASON = (
-    "UNSUPPORTED_FILE_TYPE: Only .add.zip and .upd.zip files are eligible for ONIX processing."
+    "UNSUPPORTED_FILE_TYPE: Only .add.zip, .upd.zip, and .del.zip files are eligible "
+    "for ONIX processing."
 )
 
 
-def is_eligible_onix_archive_filename(filename: str) -> bool:
-    """Return True only if filename ends with .add.zip or .upd.zip (case-insensitive)."""
-    return filename.strip().lower().endswith((".add.zip", ".upd.zip"))
+def _format_unsupported_file_type_reason(eligible_extensions: tuple[str, ...]) -> str:
+    if tuple(ext.strip().lower() for ext in eligible_extensions) == DEFAULT_ELIGIBLE_ZIP_EXTENSIONS:
+        return UNSUPPORTED_FILE_TYPE_REASON
+    exts = ", ".join(eligible_extensions)
+    return f"UNSUPPORTED_FILE_TYPE: Only {exts} files are eligible for ONIX processing."
+
+
+def is_eligible_onix_archive_filename(
+    filename: str,
+    eligible_extensions: tuple[str, ...] = DEFAULT_ELIGIBLE_ZIP_EXTENSIONS,
+) -> bool:
+    """Return True if filename ends with a configured ONIX archive suffix (case-insensitive)."""
+    exts = tuple(ext.strip().lower() for ext in eligible_extensions if ext.strip())
+    if not exts:
+        return False
+    return filename.strip().lower().endswith(exts)
 
 
 class InterruptedBySignalError(Exception):
     """Raised when SIGTERM/SIGINT interrupts active processing."""
+
+
+class NetworkCircuitBreaker:
+    """Consecutive-failure circuit breaker to prevent retry storms during outages."""
+
+    CLOSED = "CLOSED"
+    OPEN = "OPEN"
+    HALF_OPEN = "HALF_OPEN"
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 3,
+        cooldown_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._clock = clock
+        self._state: str = self.CLOSED
+        self._consecutive_failures: int = 0
+        self._opened_until: float = 0.0
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
+    def remaining_cooldown_seconds(self) -> float:
+        if self._state != self.OPEN:
+            return 0.0
+        return max(0.0, self._opened_until - self._clock())
+
+    def check_ready(self) -> tuple[bool, float]:
+        """Return (allowed, remaining_cooldown_seconds) and advance OPEN -> HALF_OPEN when due."""
+        if self._state == self.CLOSED or self._state == self.HALF_OPEN:
+            return True, 0.0
+        remaining = self._opened_until - self._clock()
+        if remaining > 0.0:
+            return False, remaining
+        self._state = self.HALF_OPEN
+        logger.warning("Network circuit breaker transition: OPEN -> HALF_OPEN (probing recovery)")
+        return True, 0.0
+
+    def record_success(self) -> None:
+        """Reset consecutive failures and transition back to CLOSED."""
+        prev = self._state
+        self._consecutive_failures = 0
+        self._opened_until = 0.0
+        self._state = self.CLOSED
+        if prev != self.CLOSED:
+            logger.info("Network circuit breaker transition: %s -> CLOSED", prev)
+
+    def record_network_failure(self) -> bool:
+        """Record a retryable network failure; return True if circuit is now OPEN."""
+        self._consecutive_failures += 1
+        prev = self._state
+        if prev == self.HALF_OPEN or self._consecutive_failures >= self.failure_threshold:
+            self._state = self.OPEN
+            self._opened_until = self._clock() + self.cooldown_seconds
+            if prev != self.OPEN:
+                logger.warning(
+                    "Network circuit breaker transition: %s -> OPEN "
+                    "(consecutive_failures=%d, cooldown=%.1fs)",
+                    prev,
+                    self._consecutive_failures,
+                    self.cooldown_seconds,
+                )
+            return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -110,6 +198,31 @@ class RunSummary:
     files_completed: int
     files_failed: int
     interrupted: bool = False
+
+
+def record_scan_completed(
+    db: DatabaseManager,
+    *,
+    run_id: int,
+    files_discovered: int,
+    files_queued: int,
+) -> None:
+    """Persist actual FTP scan completion time immediately after scan_and_register()."""
+
+    def _op(conn: Any) -> None:
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                f"UPDATE {TAB_SCAN} "
+                "SET COMPLETED_AT = COALESCE(COMPLETED_AT, UTC_TIMESTAMP()), "
+                "DISCOVERED = %s, SCHEDULED_COUNT = %s "
+                "WHERE RUN_ID = %s",
+                (files_discovered, files_queued, run_id),
+            )
+        finally:
+            cur.close()
+
+    db.run_with_retry(_op, operation_name="record_scan_completed")
 
 
 # Idempotently recompute automation_runs counters from file_processing_events.
@@ -164,7 +277,7 @@ def recompute_run_counters(db: DatabaseManager, run_id: int) -> RunSummary:
 
             cur.execute(
                 f"UPDATE {TAB_SCAN} "
-                "SET STATUS = %s, COMPLETED_AT = UTC_TIMESTAMP(), "
+                "SET STATUS = %s, COMPLETED_AT = COALESCE(COMPLETED_AT, UTC_TIMESTAMP()), "
                 "DISCOVERED = %s, SCHEDULED_COUNT = %s "
                 "WHERE RUN_ID = %s",
                 (
@@ -205,7 +318,7 @@ def finalize_failed_run(db: DatabaseManager, run_id: int, error_message: str) ->
         try:
             cur.execute(
                 f"UPDATE {TAB_SCAN} "
-                "SET STATUS = 'FAILED', COMPLETED_AT = UTC_TIMESTAMP(), "
+                "SET STATUS = 'FAILED', COMPLETED_AT = COALESCE(COMPLETED_AT, UTC_TIMESTAMP()), "
                 "ERROR_MSG = %s "
                 "WHERE RUN_ID = %s",
                 (truncated, run_id),
@@ -465,7 +578,10 @@ def _needs_full_restart_from_download(ctx: StepContext, succeeded_steps: set[str
             (ctx.app_cfg.ops.require_archive_before_complete and "VERIFY" in succeeded_steps)
             or (
                 ctx.app_cfg.ops.filter_eligible_zip_extensions
-                and not is_eligible_onix_archive_filename(ctx.remote_file_name)
+                and not is_eligible_onix_archive_filename(
+                    ctx.remote_file_name,
+                    eligible_extensions=ctx.app_cfg.ops.eligible_zip_extensions,
+                )
             )
             or (ctx.app_cfg.ops.content_detect_onix_xml and "EXTRACT" in succeeded_steps)
         ):
@@ -629,6 +745,10 @@ class Worker:
         )
         self.shutdown_event = threading.Event()
         self._active_ctx: StepContext | None = None
+        self.network_circuit_breaker = NetworkCircuitBreaker(
+            failure_threshold=app_cfg.orch.network_circuit_failure_threshold,
+            cooldown_seconds=app_cfg.orch.network_circuit_cooldown_seconds,
+        )
 
     # Signal cooperative shutdown and abort any active child parser.
     def request_shutdown(self) -> None:
@@ -725,13 +845,6 @@ class Worker:
                 ctx.expected_file_size,
             )
 
-            logger.info(
-                "Processing file_id=%s (%s, size=%s bytes)",
-                ctx.file_id,
-                ctx.remote_file_name,
-                ctx.expected_file_size,
-            )
-
             # Query prior SUCCESS steps for resume check:
             # a step is done only if its latest non-SKIPPED attempt is SUCCESS
             # and is not older than the latest successful DOWNLOAD.
@@ -789,8 +902,6 @@ class Worker:
 
                     try:
                         records = _STEP_FUNCTIONS[step_name](ctx)
-                        if self.shutdown_event.is_set():
-                            raise InterruptedBySignalError(f"Interrupted during {step_name}")
                         if ctx.lock_lost_event.is_set():
                             raise LockLostError(f"Lock lost during {step_name}")
 
@@ -803,9 +914,30 @@ class Worker:
                             duration_seconds=dur,
                             records_processed=records,
                         )
+                        if step_name == "DOWNLOAD":
+                            self.network_circuit_breaker.record_success()
                         current_attempt_id = None
+                        if self.shutdown_event.is_set():
+                            raise InterruptedBySignalError(f"Interrupted after {step_name}")
                     except (InterruptedBySignalError, LockLostError):
                         raise
+                    except TransferAbortedError as abort_exc:
+                        dur = max(0, int(time.monotonic() - started_mono))
+                        _finish_attempt(
+                            ctx,
+                            step_name=step_name,
+                            attempt_id=attempt_id,
+                            step_status="FAILED",
+                            duration_seconds=dur,
+                            error_message="interrupted",
+                        )
+                        current_attempt_id = None
+                        if ctx.ftp_client is not None:
+                            with contextlib.suppress(Exception):
+                                ctx.ftp_client.close()
+                        raise InterruptedBySignalError(
+                            f"Transfer aborted on shutdown during {step_name}"
+                        ) from abort_exc
                     except SkipComponentStepOutcome as skip_comp:
                         dur = max(0, int(time.monotonic() - started_mono))
                         _finish_attempt(
@@ -857,12 +989,20 @@ class Worker:
                         current_attempt_id = None
                         raise
 
+                eligible_exts = self.app_cfg.ops.eligible_zip_extensions
                 if (
                     step_name == "DOWNLOAD"
                     and self.app_cfg.ops.filter_eligible_zip_extensions
-                    and not is_eligible_onix_archive_filename(ctx.remote_file_name)
+                    and not is_eligible_onix_archive_filename(
+                        ctx.remote_file_name,
+                        eligible_extensions=eligible_exts,
+                    )
                 ):
-                    self._archive_and_skip_unsupported(ctx)
+                    self._archive_and_skip_unsupported(
+                        ctx,
+                        reason=_format_unsupported_file_type_reason(eligible_exts),
+                        unexpected=False,
+                    )
 
                 if step_name == "EXTRACT" and self.app_cfg.ops.content_detect_onix_xml:
                     self._detect_and_route_extracted_content(ctx)
@@ -997,6 +1137,13 @@ class Worker:
             self.db.run_with_retry(_skip, operation_name="mark_skipped")
             finalized = True
             outcome = "SKIPPED"
+            logger.info(
+                "Skipped file_id=%s (%s): event=%s reason=%s",
+                ctx.file_id,
+                ctx.remote_file_name,
+                skip_event_type,
+                skip_reason,
+            )
             if skip_event_type == "REMOTE_GONE":
                 send_alert_webhook(
                     self.app_cfg.ops.alert_webhook_url,
@@ -1020,7 +1167,19 @@ class Worker:
             if ext_dir.exists():
                 shutil.rmtree(ext_dir, ignore_errors=True)
 
-        except InterruptedBySignalError:
+        except InterruptedBySignalError as int_exc:
+            with contextlib.suppress(Exception):
+                logger.warning(
+                    "Processing interrupted on shutdown: file_id=%s process_id=%s "
+                    "step=%s attempt_id=%s shutdown_interrupted=true reason=%s "
+                    "next_retry_at=immediate",
+                    ctx.file_id,
+                    ctx.process_id,
+                    current_step_name or "PRE_STEP",
+                    current_attempt_id,
+                    int_exc,
+                )
+
             # Interrupt.
             def _interrupt(conn: Any) -> None:
                 cur = conn.cursor()
@@ -1116,6 +1275,9 @@ class Worker:
 
         except Exception as retry_exc:
             err_text = str(retry_exc)[:4000]
+            err_errno = getattr(retry_exc, "errno", None) or getattr(
+                getattr(retry_exc, "__cause__", None), "errno", None
+            )
             is_network_err = isinstance(retry_exc, NetworkRetryableError | DatabaseError) or (
                 current_step_name == "DOWNLOAD"
                 and isinstance(retry_exc, RetryableError)
@@ -1125,7 +1287,7 @@ class Worker:
             error_class = "NETWORK" if is_network_err else "PROCESSING"
 
             # Fail.
-            def _fail(conn: Any) -> str:
+            def _fail(conn: Any) -> tuple[str, int, Any]:
                 cur = conn.cursor()
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
@@ -1145,14 +1307,49 @@ class Worker:
                         network_backoff_base=self.app_cfg.orch.network_backoff_base,
                         network_backoff_cap=self.app_cfg.orch.network_backoff_cap,
                     )
+                    cur.execute(
+                        f"SELECT RETRIES, RETRY_AT FROM {TAB_FTP_FILES} WHERE FILE_ID = %s",
+                        (ctx.file_id,),
+                    )
+                    rinfo = cur.fetchone()
                     ctx.lock_manager.release_lock(conn, ctx.fencing_token)
-                    return res
+                    ret_cnt = (
+                        int(rinfo[0])
+                        if rinfo and len(rinfo) >= 1 and isinstance(rinfo[0], int)
+                        else 0
+                    )
+                    ret_at = rinfo[1] if rinfo and len(rinfo) >= 2 else None
+                    return res, ret_cnt, ret_at
                 finally:
                     cur.close()
 
             hb.request_stop()
-            outcome = self.db.run_with_retry(_fail, operation_name="mark_retry_or_hold")
+            outcome, total_retries, next_retry_at = self.db.run_with_retry(
+                _fail, operation_name="mark_retry_or_hold"
+            )
             finalized = True
+            with contextlib.suppress(Exception):
+                logger.warning(
+                    "File attempt %s: file_id=%s process_id=%s step=%s attempt_id=%s "
+                    "error_class=%s errno=%s retries=%d next_retry_at=%s "
+                    "shutdown_interrupted=%s reason=%s",
+                    outcome,
+                    ctx.file_id,
+                    ctx.process_id,
+                    current_step_name or "UNKNOWN",
+                    current_attempt_id,
+                    error_class,
+                    err_errno,
+                    total_retries,
+                    next_retry_at,
+                    self.shutdown_event.is_set(),
+                    err_text[:500],
+                )
+            if is_network_err and not self.shutdown_event.is_set():
+                if ctx.ftp_client is not None:
+                    with contextlib.suppress(Exception):
+                        ctx.ftp_client.close()
+                self.network_circuit_breaker.record_network_failure()
             if outcome == "HOLD":
                 send_alert_webhook(
                     self.app_cfg.ops.alert_webhook_url,
@@ -1243,17 +1440,21 @@ class Worker:
 
     # Inspect extracted files by actual content and route non-ONIX files to archive+SKIPPED.
     def _detect_and_route_extracted_content(self, ctx: StepContext) -> None:
-        def _load_items(conn: Any) -> list[tuple[int, str, str, str]]:
+        def _load_items(conn: Any) -> list[tuple[int, str, str, str, int, str]]:
             cur = conn.cursor()
             try:
                 ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
                 cur.execute(
-                    f"SELECT ITEM_ID, NAME, KIND, PATH FROM {TAB_FILE_ITEMS} "
+                    f"SELECT ITEM_ID, NAME, KIND, PATH, SIZE, COALESCE(CHECKSUM, '') "
+                    f"FROM {TAB_FILE_ITEMS} "
                     "WHERE FILE_ID = %s AND KIND IN ('ADD', 'XML', 'DD', 'UPD', 'OTHER') "
                     "ORDER BY ITEM_ID ASC",
                     (ctx.file_id,),
                 )
-                return [(int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()]
+                return [
+                    (int(r[0]), str(r[1]), str(r[2]), str(r[3]), int(r[4] or 0), str(r[5]))
+                    for r in cur.fetchall()
+                ]
             finally:
                 cur.close()
 
@@ -1264,10 +1465,15 @@ class Worker:
         extracted_base = self.app_cfg.storage.extracted_dir / str(ctx.file_id)
         valid_items: list[tuple[int, str, str]] = []
         invalid_items: list[tuple[int, str, str, str]] = []
-        onix_extensions = (".add", ".upd", ".xml", ".onix")
+        reclassified_items: list[tuple[str, int]] = []
+        new_xml_items: list[tuple[str, str, int, str]] = []
+        has_tsv_item = False
+        onix_extensions = (".add", ".upd", ".del", ".xml", ".onix")
         dd_format = self.app_cfg.components.dd_file_format
+        dd_patterns = self.app_cfg.components.dd_file_patterns
+        upd_patterns = self.app_cfg.components.upd_file_patterns
 
-        for item_id, item_name, item_kind, rel_path in items:
+        for item_id, item_name, item_kind, rel_path, item_size, item_checksum in items:
             item_path = extracted_base / rel_path
             if item_kind == "DD":
                 if not item_path.is_file() or item_path.stat().st_size == 0:
@@ -1291,36 +1497,76 @@ class Worker:
                     raise NonRetryableError(f"Invalid DD XML {item_name!r}: {dd_res.reason}")
                 continue
 
-            res = detect_onix_xml_file(item_path)
+            target_kind, res = classify_item_with_content(
+                item_path,
+                rel_path=rel_path,
+                dd_patterns=dd_patterns,
+                upd_patterns=upd_patterns,
+                require_onix_header_and_products=True,
+            )
             is_onix_ext = item_name.lower().endswith(onix_extensions)
-            if res.is_valid_onix_xml:
-                if is_onix_ext or item_kind in {"ADD", "XML", "UPD"}:
-                    if not res.has_header:
-                        raise NonRetryableError(
-                            f"ONIX file {item_name!r} is missing required <Header>"
-                        )
-                    if res.product_count == 0:
-                        raise NonRetryableError(
-                            f"ONIX file {item_name!r} contains 0 <Product> records"
-                        )
-                valid_items.append((item_id, item_name, res.reason))
+            if res.content_type == "ONIX_XML":
+                if target_kind != item_kind:
+                    reclassified_items.append((target_kind, item_id))
+                    if target_kind == "XML":
+                        new_xml_items.append((item_name, str(item_path), item_size, item_checksum))
+                valid_items.append((item_id, item_name, f"ONIX_XML -> ONIX_ENGINE ({res.reason})"))
+            elif res.content_type == "CODE_TABLE":
+                has_tsv_item = True
+                tsv_reason = (
+                    f"{SKIPPED_NON_XML_FORMAT}: File {item_name!r} contains TSV data "
+                    "and is not a valid XML file"
+                )
+                invalid_items.append((item_id, item_name, SKIPPED_NON_XML_FORMAT, tsv_reason))
             else:
-                if is_onix_ext:
-                    if res.status_code == SKIPPED_MALFORMED_XML:
-                        raise NonRetryableError(res.reason)
-                    if (
-                        res.status_code == SKIPPED_UNEXPECTED_XML_ROOT
-                        and (res.local_root or "").lower() == "html"
-                    ):
-                        raise NonRetryableError(
-                            f"HTML error page detected in ONIX file {item_name!r}: {res.reason}"
-                        )
-                    if res.status_code == SKIPPED_NON_XML_FORMAT and not res.is_delimited_text:
-                        raise NonRetryableError(
-                            f"Empty, binary, or non-delimited content in ONIX file "
-                            f"{item_name!r}: {res.reason}"
-                        )
+                if res.content_type == "INVALID_XML" and (
+                    is_onix_ext or item_kind in {"ADD", "XML", "UPD"}
+                ):
+                    raise NonRetryableError(res.reason)
+                if (
+                    is_onix_ext
+                    and res.status_code == SKIPPED_UNEXPECTED_XML_ROOT
+                    and (res.local_root or "").lower() == "html"
+                ):
+                    raise NonRetryableError(
+                        f"HTML error page detected in ONIX file {item_name!r}: {res.reason}"
+                    )
+                if (
+                    is_onix_ext
+                    and res.status_code == SKIPPED_NON_XML_FORMAT
+                    and (res.is_empty or res.is_binary)
+                ):
+                    raise NonRetryableError(
+                        f"Empty or binary content in ONIX file {item_name!r}: {res.reason}"
+                    )
                 invalid_items.append((item_id, item_name, res.status_code, res.reason))
+
+        def _apply_reclassifications(cur: Any) -> None:
+            if reclassified_items:
+                cur.executemany(
+                    f"UPDATE {TAB_FILE_ITEMS} SET KIND = %s WHERE ITEM_ID = %s",
+                    reclassified_items,
+                )
+            if new_xml_items:
+                cur.execute(
+                    f"SELECT PATH FROM {TAB_FILE_ITEMS} "
+                    "WHERE FILE_ID = %s AND KIND = 'EXTRACTED_XML'",
+                    (ctx.file_id,),
+                )
+                existing_paths = {str(r[0]) for r in cur.fetchall()}
+                missing_xml = [
+                    (ctx.file_id, nm, path_str, sz, chk)
+                    for nm, path_str, sz, chk in new_xml_items
+                    if path_str not in existing_paths
+                ]
+                if missing_xml:
+                    cur.executemany(
+                        f"INSERT INTO {TAB_FILE_ITEMS} "
+                        "(FILE_ID, KIND, NAME, PATH, PATH_HASH, SIZE, "
+                        "CHECKSUM, STATUS, CREATED_AT) "
+                        "VALUES (%s, 'EXTRACTED_XML', %s, %s, NULL, %s, %s, NULL, UTC_TIMESTAMP())",
+                        missing_xml,
+                    )
 
         if not invalid_items:
             summary_msg = ", ".join(f"{name}({msg})" for _, name, msg in valid_items)
@@ -1329,6 +1575,7 @@ class Worker:
                 cur = conn.cursor()
                 try:
                     ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                    _apply_reclassifications(cur)
                     record_event(
                         cur,
                         file_id=ctx.file_id,
@@ -1348,37 +1595,56 @@ class Worker:
                 if item_name.lower().endswith(onix_extensions) and code != SKIPPED_NON_XML_FORMAT:
                     raise NonRetryableError(reason)
 
-            # Mixed ZIP: keep valid ONIX XML items for processing, exclude truly non-ONIX items
-            def _mark_mixed_non_onix(conn: Any) -> None:
-                cur = conn.cursor()
-                try:
-                    ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
-                    cur.executemany(
-                        f"UPDATE {TAB_FILE_ITEMS} SET KIND = 'OTHER', ERROR_MSG = %s "
-                        "WHERE ITEM_ID = %s",
-                        [(reason[:4000], item_id) for item_id, _, _, reason in invalid_items],
-                    )
-                    cur.executemany(
-                        f"INSERT INTO {TAB_FILE_HISTORY} "
-                        "(FILE_ID, RUN_ID, KIND, NAME, STARTED_AT, MESSAGE) "
-                        "VALUES (%s, %s, 'EVENT', 'STEP_SKIPPED', UTC_TIMESTAMP(), %s)",
-                        [
-                            (ctx.file_id, ctx.run_id, reason[:4000])
-                            for _item_id, _iname, _code, reason in invalid_items
-                        ],
-                    )
-                finally:
-                    cur.close()
+            if not has_tsv_item:
+                # Mixed ZIP without TSV: process valid routed ONIX items, exclude companion noise.
+                def _mark_mixed_non_onix(conn: Any) -> None:
+                    cur = conn.cursor()
+                    try:
+                        ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                        _apply_reclassifications(cur)
+                        cur.executemany(
+                            f"UPDATE {TAB_FILE_ITEMS} SET KIND = 'OTHER', ERROR_MSG = %s "
+                            "WHERE ITEM_ID = %s",
+                            [(reason[:4000], item_id) for item_id, _, _, reason in invalid_items],
+                        )
+                        cur.executemany(
+                            f"INSERT INTO {TAB_FILE_HISTORY} "
+                            "(FILE_ID, RUN_ID, KIND, NAME, STARTED_AT, MESSAGE) "
+                            "VALUES (%s, %s, 'EVENT', 'STEP_SKIPPED', UTC_TIMESTAMP(), %s)",
+                            [
+                                (ctx.file_id, ctx.run_id, reason[:4000])
+                                for _item_id, _iname, _code, reason in invalid_items
+                            ],
+                        )
+                    finally:
+                        cur.close()
 
-            self.db.run_with_retry(_mark_mixed_non_onix, operation_name="mark_mixed_non_onix_items")
-            return
+                self.db.run_with_retry(
+                    _mark_mixed_non_onix, operation_name="mark_mixed_non_onix_items"
+                )
+                return
 
-        # All extracted items are non-ONIX -> archive original ZIP, run REMOTE_ACTION, mark SKIPPED
+        # All items unsupported OR ZIP contains TSV (including mixed TSV+XML) -> skip entire ZIP.
+        def _mark_all_invalid(conn: Any) -> None:
+            cur = conn.cursor()
+            try:
+                ctx.lock_manager.assert_fenced(conn, ctx.fencing_token)
+                _apply_reclassifications(cur)
+                cur.executemany(
+                    f"UPDATE {TAB_FILE_ITEMS} SET KIND = 'OTHER', ERROR_MSG = %s "
+                    "WHERE ITEM_ID = %s",
+                    [(reason[:4000], item_id) for item_id, _, _, reason in invalid_items],
+                )
+            finally:
+                cur.close()
+
+        self.db.run_with_retry(_mark_all_invalid, operation_name="mark_all_invalid_items")
         combined_reason = "; ".join(dict.fromkeys(r for _, _, _, r in invalid_items))[:4000]
         self._archive_and_skip_unsupported(
             ctx,
             reason=combined_reason,
             event_type="STEP_SKIPPED",
+            unexpected=False if has_tsv_item else None,
         )
 
     # Archive an unsupported/non-ONIX downloaded file and skip remaining ONIX pipeline steps.
@@ -1388,6 +1654,7 @@ class Worker:
         *,
         reason: str = UNSUPPORTED_FILE_TYPE_REASON,
         event_type: str = "STEP_SKIPPED",
+        unexpected: bool | None = None,
     ) -> None:
         archived_path = self._archive_local_zip(ctx)
         if archived_path is not None:
@@ -1422,9 +1689,12 @@ class Worker:
             )
         if self.app_cfg.ops.remote_action != "none" and self.app_cfg.ops.remote_action_on_skipped:
             self._apply_excluded_remote_action(ctx)
-        if reason.startswith(
-            ("SKIPPED_MALFORMED_XML", "SKIPPED_UNEXPECTED_XML_ROOT", "UNSUPPORTED_FILE_TYPE")
-        ):
+        is_unexpected = (
+            unexpected
+            if unexpected is not None
+            else reason.startswith(("SKIPPED_MALFORMED_XML", "SKIPPED_UNEXPECTED_XML_ROOT"))
+        )
+        if is_unexpected:
             send_alert_webhook(
                 self.app_cfg.ops.alert_webhook_url,
                 event_type="UNEXPECTED_SKIPPED",
@@ -1662,19 +1932,38 @@ class Worker:
         *,
         run_id: int | None = None,
         ftp_client: FtpClient | None = None,
+        on_progress: Callable[[], None] | None = None,
     ) -> tuple[int, bool]:
         """Process eligible queued files up to MAX_FILES_PER_RUN without scanning FTP."""
+        allowed, remaining = self.network_circuit_breaker.check_ready()
+        if not allowed:
+            logger.debug(
+                "Skipping queued file batch while network circuit breaker is OPEN (%.1fs left)",
+                remaining,
+            )
+            return 0, False
+
         processed = 0
         interrupted = False
         while processed < self.app_cfg.ops.max_files_per_run:
             if self.shutdown_event.is_set():
                 interrupted = True
                 break
+            allowed, remaining = self.network_circuit_breaker.check_ready()
+            if not allowed:
+                logger.warning(
+                    "Pausing queued batch: network circuit breaker OPEN (cooldown %.1fs)",
+                    remaining,
+                )
+                break
             acq = self.lock_manager.acquire_and_pick(run_id=run_id)
             if acq is None:
                 break
             outcome = self.process_acquired_file(acq, run_id=run_id, ftp_client=ftp_client)
             processed += 1
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress()
             if outcome == "INTERRUPTED" or self.shutdown_event.is_set():
                 interrupted = True
                 break
@@ -1692,7 +1981,7 @@ class Worker:
                 db=self.db,
             )
             with ftp_client:
-                scan_and_register(
+                scan_res = scan_and_register(
                     self.db,
                     ftp_client,
                     run_id=run_id,
@@ -1705,6 +1994,19 @@ class Worker:
                     ftp_allowed_extensions=self.app_cfg.ftp.allowed_extensions,
                     email_cfg=self.app_cfg.email,
                 )
+                if isinstance(getattr(scan_res, "newly_registered", None), int) and isinstance(
+                    getattr(scan_res, "already_registered", None), int
+                ):
+                    with contextlib.suppress(Exception):
+                        record_scan_completed(
+                            self.db,
+                            run_id=run_id,
+                            files_discovered=(
+                                scan_res.newly_registered + scan_res.already_registered
+                            ),
+                            files_queued=scan_res.newly_registered,
+                        )
+                self.network_circuit_breaker.record_success()
 
                 _, interrupted = self.process_queued_files(
                     run_id=run_id,

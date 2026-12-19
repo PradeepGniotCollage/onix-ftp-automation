@@ -11,11 +11,15 @@ from onix_automation.adapters.cli import parse_cli_json_output
 from onix_automation.errors import NonRetryableError
 from onix_automation.steps.extract import (
     classify_item,
+    classify_item_with_content,
 )
 from onix_automation.steps.onix_validate import (
     SKIPPED_MALFORMED_XML,
     SKIPPED_NON_XML_FORMAT,
     SKIPPED_UNEXPECTED_XML_ROOT,
+    VALID_CODE_TABLE,
+    VALID_ONIX_XML,
+    classify_extracted_file_content,
     detect_onix_xml_file,
     identify_and_validate_onix_zip,
 )
@@ -236,3 +240,163 @@ def test_onix_validate_encoding_dtd_and_edge_branches(tmp_path: Path) -> None:
         zf.writestr("001.add", "<ONIXMessage release='3.0'/>")
     with pytest.raises(NonRetryableError, match="missing expected"):
         identify_and_validate_onix_zip(no_hdr, max_uncompressed_bytes=10_000_000)
+
+
+def test_content_based_classification_all_issue1_cases(tmp_path: Path) -> None:
+    """Issue 1 regression: classify by actual file content rather than extension alone."""
+    dd_patterns = ("*.dd", "*_dd.xml", "*_dd.txt")
+    upd_patterns = ("*.upd", "*_upd.xml", "*_upd.txt")
+    onix_30 = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ONIXMessage release="3.0"><Header/><Product><RecordReference>1</RecordReference>'
+        "</Product></ONIXMessage>\n"
+    )
+    valid_tsv = "ORGID\tORGN\tORGAL1\n385122\tTest Org\tIN\n"
+
+    # 1. .add containing ONIX XML -> ONIX_ENGINE (XML), NOT CODE_UPDATER (ADD)
+    add_xml = tmp_path / "760725_00001.add"
+    add_xml.write_text(onix_30, encoding="utf-8")
+    kind_add_xml, res_add_xml = classify_item_with_content(
+        add_xml, rel_path=add_xml.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_add_xml.content_type == "ONIX_XML"
+    assert res_add_xml.target_component == "ONIX_ENGINE"
+    assert res_add_xml.status_code == VALID_ONIX_XML
+    assert res_add_xml.onix_version == "3.0"
+    assert kind_add_xml == "XML"
+
+    # 2. .add containing TSV -> detected as CODE_TABLE, safely mapped to OTHER when skipped
+    add_tsv = tmp_path / "385122_00001.add"
+    add_tsv.write_text(valid_tsv, encoding="utf-8")
+    kind_add_tsv, res_add_tsv = classify_item_with_content(
+        add_tsv, rel_path=add_tsv.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_add_tsv.content_type == "CODE_TABLE"
+    assert res_add_tsv.status_code == VALID_CODE_TABLE
+    assert res_add_tsv.tsv_columns == ("ORGID", "ORGN", "ORGAL1")
+    assert kind_add_tsv == "OTHER"
+
+    # 3. .del containing ONIX XML -> ONIX_ENGINE (XML, or DD if dd_patterns match)
+    del_xml = tmp_path / "760725_00001.del"
+    del_xml.write_text(onix_30, encoding="utf-8")
+    kind_del_xml, res_del_xml = classify_item_with_content(
+        del_xml, rel_path=del_xml.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_del_xml.content_type == "ONIX_XML"
+    assert res_del_xml.target_component == "ONIX_ENGINE"
+    assert kind_del_xml == "XML"
+
+    # 4. .upd containing ONIX XML -> ONIX_ENGINE (UPD)
+    upd_xml = tmp_path / "760725_00001.upd"
+    upd_xml.write_text(onix_30, encoding="utf-8")
+    kind_upd_xml, res_upd_xml = classify_item_with_content(
+        upd_xml, rel_path=upd_xml.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_upd_xml.content_type == "ONIX_XML"
+    assert res_upd_xml.target_component == "ONIX_ENGINE"
+    assert kind_upd_xml == "UPD"
+
+    # 5. Invalid XML (malformed, missing Header, 0 products) -> INVALID_XML, no parser target
+    bad_xml = tmp_path / "broken.add"
+    bad_xml.write_text("<ONIXMessage><Product></ONIXMessage>", encoding="utf-8")
+    kind_bad_xml, res_bad_xml = classify_item_with_content(
+        bad_xml, rel_path=bad_xml.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_bad_xml.content_type == "INVALID_XML"
+    assert res_bad_xml.target_component is None
+    assert res_bad_xml.status_code == SKIPPED_MALFORMED_XML
+    assert kind_bad_xml == "OTHER"
+
+    no_hdr_xml = tmp_path / "no_header.upd"
+    no_hdr_xml.write_text('<ONIXMessage release="3.0"><Product/></ONIXMessage>', encoding="utf-8")
+    res_no_hdr = classify_extracted_file_content(no_hdr_xml, require_onix_header_and_products=True)
+    assert res_no_hdr.content_type == "INVALID_XML"
+    assert res_no_hdr.target_component is None
+
+    # 6. Unknown text / CSV / non-ONIX XML root -> UNSUPPORTED, no parser target
+    unknown_txt = tmp_path / "notes.add"
+    unknown_txt.write_text("arbitrary notes line 1\narbitrary notes line 2\n", encoding="utf-8")
+    kind_txt, res_txt = classify_item_with_content(
+        unknown_txt, rel_path=unknown_txt.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_txt.content_type == "UNSUPPORTED"
+    assert res_txt.target_component is None
+    assert res_txt.status_code == SKIPPED_NON_XML_FORMAT
+    assert kind_txt == "OTHER"
+
+    csv_file = tmp_path / "table.csv"
+    csv_file.write_text("id,name\n1,Alpha\n", encoding="utf-8")
+    res_csv = classify_extracted_file_content(csv_file)
+    assert res_csv.content_type == "UNSUPPORTED"
+    assert res_csv.target_component is None
+
+    wrong_root = tmp_path / "catalog.xml"
+    wrong_root.write_text("<Catalog><Book/></Catalog>", encoding="utf-8")
+    res_root = classify_extracted_file_content(wrong_root)
+    assert res_root.content_type == "UNSUPPORTED"
+    assert res_root.status_code == SKIPPED_UNEXPECTED_XML_ROOT
+    assert res_root.target_component is None
+
+    # 7. UTF-8 BOM + whitespace for both ONIX XML and TSV code table
+    bom_xml = tmp_path / "bom_onix.add"
+    bom_xml.write_bytes(b"\xef\xbb\xbf   \n" + onix_30.encode("utf-8"))
+    kind_bom_xml, res_bom_xml = classify_item_with_content(
+        bom_xml, rel_path=bom_xml.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_bom_xml.content_type == "ONIX_XML"
+    assert res_bom_xml.target_component == "ONIX_ENGINE"
+    assert kind_bom_xml == "XML"
+
+    bom_tsv = tmp_path / "bom_codes.add"
+    bom_tsv.write_bytes(b"\xef\xbb\xbf" + valid_tsv.encode("utf-8"))
+    kind_bom_tsv, res_bom_tsv = classify_item_with_content(
+        bom_tsv, rel_path=bom_tsv.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_bom_tsv.content_type == "CODE_TABLE"
+    assert kind_bom_tsv == "OTHER"
+
+    # 8. Large ONIX XML (~10 MB) -> streamed O(1) without error
+    large_xml = tmp_path / "large.add"
+    product = b"<Product><RecordReference>R1</RecordReference></Product>\n"
+    with large_xml.open("wb") as fh:
+        fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<ONIXMessage release="3.0"><Header/>\n')
+        for _ in range(180_000):
+            fh.write(product)
+        fh.write(b"</ONIXMessage>\n")
+    kind_large, res_large = classify_item_with_content(
+        large_xml, rel_path=large_xml.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_large.content_type == "ONIX_XML"
+    assert res_large.target_component == "ONIX_ENGINE"
+    assert res_large.product_count == 180_000
+    assert kind_large == "XML"
+
+    # 9. Empty file (0 bytes and whitespace-only) -> UNSUPPORTED, is_empty=True
+    empty_f = tmp_path / "empty.add"
+    empty_f.write_bytes(b"")
+    kind_empty, res_empty = classify_item_with_content(
+        empty_f, rel_path=empty_f.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+    )
+    assert res_empty.content_type == "UNSUPPORTED"
+    assert res_empty.is_empty is True
+    assert res_empty.target_component is None
+    assert kind_empty == "OTHER"
+
+    # 10. Incorrect TSV headers & malformed TSV rows -> INVALID_TSV, never CODE_UPDATER
+    bad_tsv_cases = [
+        "123\t456\n1\t2\n",  # non-identifier header
+        "ORGID\t\n1\t2\n",  # empty column name
+        "ORGID\torgid\n1\t2\n",  # duplicate column names
+        "ORGID\tORGN\n",  # header-only without data rows
+        "ORGID\tORGN\tORGAL1\n1\tBW\n",  # column count mismatch
+    ]
+    for idx, payload in enumerate(bad_tsv_cases):
+        bad_tsv = tmp_path / f"bad_tsv_{idx}.add"
+        bad_tsv.write_text(payload, encoding="utf-8")
+        kind_bad_tsv, res_bad_tsv = classify_item_with_content(
+            bad_tsv, rel_path=bad_tsv.name, dd_patterns=dd_patterns, upd_patterns=upd_patterns
+        )
+        assert res_bad_tsv.content_type == "INVALID_TSV", f"case {idx} got {res_bad_tsv}"
+        assert res_bad_tsv.target_component is None
+        assert res_bad_tsv.status_code == SKIPPED_NON_XML_FORMAT
+        assert kind_bad_tsv == "OTHER"

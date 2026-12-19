@@ -31,6 +31,7 @@ from onix_automation.errors import (
     NetworkRetryableError,
     NonRetryableError,
     RetryableError,
+    TransferAbortedError,
 )
 
 logger = logging.getLogger(__name__)
@@ -1111,19 +1112,56 @@ class FtpClient:
         return None
 
     # Download remote_path into dest_path in binary mode.
-    def download_file(self, remote_path: str, dest_path: Path) -> None:
-        """Download remote_path into dest_path in binary mode."""
+    def download_file(
+        self,
+        remote_path: str,
+        dest_path: Path,
+        *,
+        shutdown_event: Any = None,
+        expected_size: int | None = None,
+        chunk_size: int = 262144,
+    ) -> None:
+        """Download remote_path into dest_path in binary mode with cooperative cancellation."""
+        if shutdown_event is not None and shutdown_event.is_set():
+            raise TransferAbortedError(f"Download aborted before start for {remote_path!r}")
+
+        effective_chunk = max(8192, int(chunk_size))
         if self._is_sftp():
             sftp = self._require_sftp()
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 with sftp.open(remote_path, "rb") as rf, dest_path.open("wb") as lf:
                     rf.set_pipelined(True)
+                    prefetch_size = expected_size
+                    if prefetch_size is None:
+                        with contextlib.suppress(Exception):
+                            st = rf.stat()
+                            if st is not None and st.st_size:
+                                prefetch_size = int(st.st_size)
+                    if prefetch_size is not None and prefetch_size > 0:
+                        with contextlib.suppress(Exception):
+                            try:
+                                rf.prefetch(prefetch_size, 32)
+                            except TypeError:
+                                rf.prefetch(prefetch_size)
                     while True:
-                        chunk = rf.read(65536)
+                        if shutdown_event is not None and shutdown_event.is_set():
+                            raise TransferAbortedError(
+                                f"SFTP download aborted on shutdown for {remote_path!r}"
+                            )
+                        chunk = rf.read(effective_chunk)
                         if not chunk:
                             break
+                        if shutdown_event is not None and shutdown_event.is_set():
+                            raise TransferAbortedError(
+                                f"SFTP download aborted on shutdown for {remote_path!r}"
+                            )
                         lf.write(chunk)
+            except TransferAbortedError:
+                with contextlib.suppress(OSError):
+                    dest_path.unlink(missing_ok=True)
+                self.close()
+                raise
             except (paramiko.SSHException, OSError, EOFError) as exc:
                 raise NetworkRetryableError(
                     f"SFTP download failed for {remote_path!r}: {exc}"
@@ -1134,7 +1172,26 @@ class FtpClient:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with dest_path.open("wb") as fh:
-                ftp.retrbinary(f"RETR {remote_path}", fh.write)
+
+                def _on_ftp_chunk(data: bytes) -> None:
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        raise TransferAbortedError(
+                            f"FTP download aborted on shutdown for {remote_path!r}"
+                        )
+                    fh.write(data)
+
+                ftp.retrbinary(
+                    f"RETR {remote_path}",
+                    _on_ftp_chunk,
+                    blocksize=effective_chunk,
+                )
+        except TransferAbortedError:
+            with contextlib.suppress(OSError):
+                dest_path.unlink(missing_ok=True)
+            with contextlib.suppress(Exception):
+                ftp.abort()
+            self.close()
+            raise
         except (*ftplib.all_errors, OSError, ssl.SSLError) as exc:
             raise NetworkRetryableError(f"FTP download failed for {remote_path!r}: {exc}") from exc
 

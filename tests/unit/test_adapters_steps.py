@@ -1210,6 +1210,212 @@ def test_download_allows_sftp_virtual_post_mtime_when_size_unchanged(tmp_path: P
     assert ctx.local_zip_path is not None and ctx.local_zip_path.read_bytes() == b"ABCD"
 
 
+def test_download_allows_sftp_virtual_pre_and_post_mtime(tmp_path: Path) -> None:
+    """BookData MFT SFTP gives real mtime in listdir_attr, virtual stat() pre/post."""
+    cfg = make_pipeline_cfg(tmp_path)
+    object.__setattr__(cfg.ftp, "protocol", "sftp")
+    object.__setattr__(cfg.ftp, "post_download_mtime_check", False)
+    reg_mtime = datetime(2026, 10, 21, 8, 16, 41, tzinfo=UTC)
+    virtual_stat_mtime = datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC)
+    pre = RemoteFileInfo(
+        name="a.zip",
+        remote_path="/1736509254_DATA/a.zip",
+        size=4,
+        modified_at=virtual_stat_mtime,
+        time_source="sftp",
+    )
+    post = RemoteFileInfo(
+        name="a.zip",
+        remote_path="/1736509254_DATA/a.zip",
+        size=4,
+        modified_at=virtual_stat_mtime,
+        time_source="sftp",
+    )
+    ftp_mock = MagicMock()
+    ftp_mock.stat_file.side_effect = [pre, post]
+    ftp_mock.download_file.side_effect = lambda _r, dest: dest.write_bytes(b"ABCD")
+
+    db = MagicMock()
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    cur.fetchone.side_effect = [(4, reg_mtime.replace(tzinfo=None), None, 0, 0, 3), None]
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
+
+    ctx = StepContext(
+        app_cfg=cfg,
+        db=db,
+        lock_manager=MagicMock(spec=LockManager),
+        ftp_client=ftp_mock,
+        run_id=1,
+        process_id=1,
+        file_id=1,
+        fencing_token=1,
+        remote_file_name="a.zip",
+        remote_file_path="/1736509254_DATA/a.zip",
+        expected_file_size=4,
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+    )
+    assert run_download(ctx) == 1
+    assert ctx.local_zip_path is not None and ctx.local_zip_path.read_bytes() == b"ABCD"
+
+
+def test_download_still_rejects_sftp_size_mismatch_before_download(tmp_path: Path) -> None:
+    cfg = make_pipeline_cfg(tmp_path)
+    object.__setattr__(cfg.ftp, "protocol", "sftp")
+    object.__setattr__(cfg.ftp, "post_download_mtime_check", False)
+    reg_mtime = datetime(2026, 10, 21, 8, 16, 41, tzinfo=UTC)
+    pre = RemoteFileInfo(
+        name="a.zip",
+        remote_path="/1736509254_DATA/a.zip",
+        size=99,
+        modified_at=datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC),
+        time_source="sftp",
+    )
+    ftp_mock = MagicMock()
+    ftp_mock.stat_file.return_value = pre
+
+    db = MagicMock()
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    cur.fetchone.return_value = (4, reg_mtime.replace(tzinfo=None), None, 0, 0, 3)
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
+
+    ctx = StepContext(
+        app_cfg=cfg,
+        db=db,
+        lock_manager=MagicMock(spec=LockManager),
+        ftp_client=ftp_mock,
+        run_id=1,
+        process_id=1,
+        file_id=1,
+        fencing_token=1,
+        remote_file_name="a.zip",
+        remote_file_path="/1736509254_DATA/a.zip",
+        expected_file_size=4,
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+    )
+    with pytest.raises(SkipProcessOutcome, match="superseded after registration"):
+        run_download(ctx)
+    ftp_mock.download_file.assert_not_called()
+
+
+def test_download_normalizes_timezone_and_microsecond_precision(tmp_path: Path) -> None:
+    """Equivalent UTC instants with tzinfo/microsecond differences do not trigger SUPERSEDED."""
+    from datetime import timedelta, timezone
+
+    cfg = make_pipeline_cfg(tmp_path)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    reg_mtime_ist_with_micro = datetime(2026, 10, 21, 13, 46, 41, 654321, tzinfo=ist)
+    stat_utc = datetime(2026, 10, 21, 8, 16, 41, tzinfo=UTC)
+    pre = RemoteFileInfo(
+        name="a.zip",
+        remote_path="/incoming/a.zip",
+        size=4,
+        modified_at=stat_utc,
+        time_source="mlsd",
+    )
+    post = RemoteFileInfo(
+        name="a.zip",
+        remote_path="/incoming/a.zip",
+        size=4,
+        modified_at=stat_utc,
+        time_source="mlsd",
+    )
+    ftp_mock = MagicMock()
+    ftp_mock.stat_file.side_effect = [pre, post]
+    ftp_mock.download_file.side_effect = lambda _r, dest: dest.write_bytes(b"ABCD")
+
+    db = MagicMock()
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    cur.fetchone.side_effect = [(4, reg_mtime_ist_with_micro, None, 0, 0, 3), None]
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
+
+    ctx = StepContext(
+        app_cfg=cfg,
+        db=db,
+        lock_manager=MagicMock(spec=LockManager),
+        ftp_client=ftp_mock,
+        run_id=1,
+        process_id=1,
+        file_id=1,
+        fencing_token=1,
+        remote_file_name="a.zip",
+        remote_file_path="/incoming/a.zip",
+        expected_file_size=4,
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+    )
+    assert run_download(ctx) == 1
+    assert ftp_mock.stat_file.call_count == 2
+    ftp_mock.ensure_connected.assert_called_once()
+
+
+def test_download_detects_ftp_mtime_change_and_cleans_up_on_network_error(tmp_path: Path) -> None:
+    """Genuine FTP mtime change before download triggers SUPERSEDED; failures clean .part."""
+    from onix_automation.errors import NetworkRetryableError
+
+    cfg = make_pipeline_cfg(tmp_path)
+    t_reg = datetime(2026, 12, 7, 10, 0, 0)
+    t_changed = datetime(2026, 12, 7, 10, 0, 9, tzinfo=UTC)
+
+    ftp_sup = MagicMock()
+    ftp_sup.stat_file.return_value = RemoteFileInfo(
+        name="a.zip",
+        remote_path="/incoming/a.zip",
+        size=4,
+        modified_at=t_changed,
+        time_source="mdtm",
+    )
+    db = MagicMock()
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    cur.fetchone.return_value = (4, t_reg, None, 0, 0, 3)
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
+
+    ctx = StepContext(
+        app_cfg=cfg,
+        db=db,
+        lock_manager=MagicMock(spec=LockManager),
+        ftp_client=ftp_sup,
+        run_id=1,
+        process_id=1,
+        file_id=1,
+        fencing_token=1,
+        remote_file_name="a.zip",
+        remote_file_path="/incoming/a.zip",
+        expected_file_size=4,
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+    )
+    with pytest.raises(SkipProcessOutcome, match="superseded after registration"):
+        run_download(ctx)
+    ftp_sup.download_file.assert_not_called()
+
+    # Download failure cleans up partial file and propagates NetworkRetryableError
+    ftp_err = MagicMock()
+    ftp_err.stat_file.return_value = RemoteFileInfo(
+        name="a.zip",
+        remote_path="/incoming/a.zip",
+        size=4,
+        modified_at=t_reg.replace(tzinfo=UTC),
+        time_source="mdtm",
+    )
+
+    def _fail_halfway(_r: str, dest: Path) -> None:
+        dest.write_bytes(b"AB")
+        raise NetworkRetryableError("connection reset mid-transfer")
+
+    ftp_err.download_file.side_effect = _fail_halfway
+    ctx.ftp_client = ftp_err
+    with pytest.raises(NetworkRetryableError, match="connection reset"):
+        run_download(ctx)
+    ftp_err.ensure_connected.assert_called_once()
+    assert list(cfg.storage.download_dir.glob("*.part")) == []
+
+
 def test_verify_rejects_missing_audit_log(tmp_path: Path) -> None:
     cfg = make_pipeline_cfg(tmp_path)
     db = MagicMock()

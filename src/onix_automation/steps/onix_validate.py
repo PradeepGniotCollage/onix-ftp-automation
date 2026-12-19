@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 SKIPPED_NON_XML_FORMAT = "SKIPPED_NON_XML_FORMAT"
 SKIPPED_MALFORMED_XML = "SKIPPED_MALFORMED_XML"
 SKIPPED_UNEXPECTED_XML_ROOT = "SKIPPED_UNEXPECTED_XML_ROOT"
+VALID_ONIX_XML = "VALID_ONIX_XML"
+VALID_CODE_TABLE = "VALID_CODE_TABLE"
+
+_TSV_HEADER_COL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_ .-]{0,63}$")
 
 _ONIX_ROOT_TAGS = {"ONIXMessage", "ONIXmessage"}
 _ONIX_NS_PREFIXES = (
@@ -106,36 +110,178 @@ class ContentDetectionResult:
     is_binary: bool = False
 
 
-def _inspect_non_xml_text(prefix: bytes, *, total_size: int) -> tuple[bool, bool, bool]:
-    """Return (is_empty, is_binary, is_delimited_text) for non-XML content."""
+@dataclass(frozen=True)
+class TsvValidationResult:
+    """Result of streaming TSV code/organization file structure and header validation."""
+
+    is_valid_tsv: bool
+    # VALID_CODE_TABLE | INVALID_TSV | NOT_TSV
+    status_code: str
+    reason: str
+    columns: tuple[str, ...] = ()
+    sample_row_count: int = 0
+    is_empty: bool = False
+    is_binary: bool = False
+
+
+@dataclass(frozen=True)
+class ContentClassificationResult:
+    """Content-based classification and component routing decision for an extracted file."""
+
+    # ONIX_XML | CODE_TABLE | INVALID_XML | INVALID_TSV | UNSUPPORTED
+    content_type: str
+    # ONIX_ENGINE | CODE_UPDATER | None
+    target_component: str | None
+    status_code: str
+    reason: str
+    onix_version: str | None = None
+    namespace: str | None = None
+    product_count: int = 0
+    has_header: bool = False
+    local_root: str | None = None
+    tsv_columns: tuple[str, ...] = ()
+    is_delimited_text: bool = False
+    is_empty: bool = False
+    is_binary: bool = False
+
+
+def _decode_text_prefix(prefix: bytes, *, total_size: int) -> tuple[str | None, bool, bool]:
+    """Decode prefix using BOM detection; return (text, is_empty, is_binary)."""
     if not prefix:
-        return True, False, False
+        return None, True, False
     enc, bom_len = _detect_bom_encoding(prefix)
     body = prefix[bom_len:]
     if not body:
-        return True, False, False
+        return None, True, False
     try:
         text = body.decode(enc, errors="strict")
     except UnicodeDecodeError:
-        # Allow a partial multibyte sequence only at the tail of a prefix buffer
         if total_size > len(prefix) and len(body) > 4:
             try:
                 text = body[:-4].decode(enc, errors="strict")
             except UnicodeDecodeError:
-                return False, True, False
+                return None, False, True
         else:
-            return False, True, False
+            return None, False, True
 
     if "\x00" in text:
-        return False, True, False
+        return None, False, True
     for ch in text:
         code = ord(ch)
         if code < 32 and ch not in ("\t", "\r", "\n"):
-            return False, True, False
+            return None, False, True
 
-    stripped = text.strip()
-    if not stripped:
-        return True, False, False
+    if not text.strip():
+        return None, True, False
+    return text, False, False
+
+
+def _inspect_tsv_code_table(prefix: bytes, *, total_size: int) -> TsvValidationResult:
+    """Inspect prefix bytes for valid tab-separated code/organization table structure."""
+    text, is_empty, is_binary = _decode_text_prefix(prefix, total_size=total_size)
+    if is_empty:
+        return TsvValidationResult(
+            is_valid_tsv=False,
+            status_code="NOT_TSV",
+            reason="File is empty",
+            is_empty=True,
+        )
+    if is_binary or text is None:
+        return TsvValidationResult(
+            is_valid_tsv=False,
+            status_code="NOT_TSV",
+            reason="File contains binary or non-decodable bytes",
+            is_binary=True,
+        )
+
+    raw_lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not raw_lines:
+        return TsvValidationResult(
+            is_valid_tsv=False,
+            status_code="NOT_TSV",
+            reason="File is empty",
+            is_empty=True,
+        )
+
+    header_line = raw_lines[0]
+    if "\t" not in header_line:
+        return TsvValidationResult(
+            is_valid_tsv=False,
+            status_code="NOT_TSV",
+            reason="Header line is not tab-separated",
+        )
+
+    header_cols = [c.strip() for c in header_line.split("\t")]
+    if len(header_cols) < 2:
+        return TsvValidationResult(
+            is_valid_tsv=False,
+            status_code="INVALID_TSV",
+            reason="TSV header must contain at least 2 columns",
+        )
+    if any(not col for col in header_cols):
+        return TsvValidationResult(
+            is_valid_tsv=False,
+            status_code="INVALID_TSV",
+            reason="TSV header contains empty column name",
+        )
+    for col in header_cols:
+        if not _TSV_HEADER_COL_RE.match(col):
+            return TsvValidationResult(
+                is_valid_tsv=False,
+                status_code="INVALID_TSV",
+                reason=f"TSV header contains invalid column name {col!r}",
+            )
+    lowered = [c.lower() for c in header_cols]
+    if len(set(lowered)) != len(lowered):
+        return TsvValidationResult(
+            is_valid_tsv=False,
+            status_code="INVALID_TSV",
+            reason="TSV header contains duplicate column names",
+        )
+
+    if len(raw_lines) < 2:
+        return TsvValidationResult(
+            is_valid_tsv=False,
+            status_code="INVALID_TSV",
+            reason="TSV code table has header only with no data rows",
+            columns=tuple(header_cols),
+        )
+
+    # Ignore the final line only when prefix truncated mid-file.
+    sample_lines = (
+        raw_lines[:-1] if (total_size > len(prefix) and len(raw_lines) > 2) else raw_lines
+    )
+    data_lines = sample_lines[1:201]
+    expected_cols = len(header_cols)
+    for idx, data_line in enumerate(data_lines, start=2):
+        row_cols = data_line.split("\t")
+        if len(row_cols) != expected_cols:
+            return TsvValidationResult(
+                is_valid_tsv=False,
+                status_code="INVALID_TSV",
+                reason=(
+                    f"TSV column count mismatch on line {idx}: "
+                    f"expected {expected_cols}, got {len(row_cols)}"
+                ),
+                columns=tuple(header_cols),
+            )
+
+    preview_cols = ", ".join(header_cols[:5])
+    suffix = ", ..." if len(header_cols) > 5 else ""
+    return TsvValidationResult(
+        is_valid_tsv=True,
+        status_code=VALID_CODE_TABLE,
+        reason=f"TSV code table ({expected_cols} columns: {preview_cols}{suffix})",
+        columns=tuple(header_cols),
+        sample_row_count=len(data_lines),
+    )
+
+
+def _inspect_non_xml_text(prefix: bytes, *, total_size: int) -> tuple[bool, bool, bool]:
+    """Return (is_empty, is_binary, is_delimited_text) for non-XML content."""
+    text, is_empty, is_binary = _decode_text_prefix(prefix, total_size=total_size)
+    if is_empty or is_binary or text is None:
+        return is_empty, is_binary, False
 
     raw_lines = [ln for ln in text.splitlines() if ln.strip()]
     if not raw_lines:
@@ -158,6 +304,125 @@ def _inspect_non_xml_text(prefix: bytes, *, total_size: int) -> tuple[bool, bool
             return False, False, True
 
     return False, False, False
+
+
+def classify_extracted_file_content(
+    file_path: Path,
+    *,
+    require_onix_header_and_products: bool = True,
+) -> ContentClassificationResult:
+    """Classify extracted file by actual streaming content, not filename extension."""
+    if not file_path.is_file():
+        return ContentClassificationResult(
+            content_type="UNSUPPORTED",
+            target_component=None,
+            status_code=SKIPPED_NON_XML_FORMAT,
+            reason=f"{SKIPPED_NON_XML_FORMAT}: Extracted file missing: {file_path.name}",
+        )
+
+    with file_path.open("rb") as fh:
+        prefix = fh.read(65536)
+        file_size = os.fstat(fh.fileno()).st_size
+
+    enc, bom_len = _detect_bom_encoding(prefix)
+    try:
+        decoded_prefix = prefix[bom_len:].decode(enc, errors="ignore").lstrip()
+    except LookupError:
+        decoded_prefix = ""
+
+    if not decoded_prefix:
+        return ContentClassificationResult(
+            content_type="UNSUPPORTED",
+            target_component=None,
+            status_code=SKIPPED_NON_XML_FORMAT,
+            reason=f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} is empty",
+            is_empty=True,
+        )
+
+    if decoded_prefix.startswith("<"):
+        xml_res = detect_onix_xml_file(file_path)
+        if xml_res.is_valid_onix_xml:
+            if require_onix_header_and_products:
+                if not xml_res.has_header:
+                    return ContentClassificationResult(
+                        content_type="INVALID_XML",
+                        target_component=None,
+                        status_code=SKIPPED_MALFORMED_XML,
+                        reason=f"ONIX file {file_path.name!r} is missing required <Header>",
+                        onix_version=xml_res.onix_version,
+                        namespace=xml_res.namespace,
+                        product_count=xml_res.product_count,
+                        has_header=xml_res.has_header,
+                    )
+                if xml_res.product_count == 0:
+                    return ContentClassificationResult(
+                        content_type="INVALID_XML",
+                        target_component=None,
+                        status_code=SKIPPED_MALFORMED_XML,
+                        reason=f"ONIX file {file_path.name!r} contains 0 <Product> records",
+                        onix_version=xml_res.onix_version,
+                        namespace=xml_res.namespace,
+                        product_count=0,
+                        has_header=xml_res.has_header,
+                    )
+            return ContentClassificationResult(
+                content_type="ONIX_XML",
+                target_component="ONIX_ENGINE",
+                status_code=VALID_ONIX_XML,
+                reason=xml_res.reason,
+                onix_version=xml_res.onix_version,
+                namespace=xml_res.namespace,
+                product_count=xml_res.product_count,
+                has_header=xml_res.has_header,
+            )
+        if xml_res.status_code == SKIPPED_MALFORMED_XML:
+            return ContentClassificationResult(
+                content_type="INVALID_XML",
+                target_component=None,
+                status_code=SKIPPED_MALFORMED_XML,
+                reason=xml_res.reason,
+            )
+        return ContentClassificationResult(
+            content_type="UNSUPPORTED",
+            target_component=None,
+            status_code=SKIPPED_UNEXPECTED_XML_ROOT,
+            reason=xml_res.reason,
+            local_root=xml_res.local_root,
+        )
+
+    tsv_res = _inspect_tsv_code_table(prefix, total_size=file_size)
+    if tsv_res.is_valid_tsv:
+        return ContentClassificationResult(
+            content_type="CODE_TABLE",
+            target_component="CODE_UPDATER",
+            status_code=VALID_CODE_TABLE,
+            reason=tsv_res.reason,
+            tsv_columns=tsv_res.columns,
+            is_delimited_text=True,
+        )
+    if tsv_res.status_code == "INVALID_TSV":
+        return ContentClassificationResult(
+            content_type="INVALID_TSV",
+            target_component=None,
+            status_code=SKIPPED_NON_XML_FORMAT,
+            reason=f"{SKIPPED_NON_XML_FORMAT}: Invalid TSV in {file_path.name!r}: {tsv_res.reason}",
+            tsv_columns=tsv_res.columns,
+            is_delimited_text=True,
+        )
+
+    is_empty, is_binary, is_delimited = _inspect_non_xml_text(prefix, total_size=file_size)
+    return ContentClassificationResult(
+        content_type="UNSUPPORTED",
+        target_component=None,
+        status_code=SKIPPED_NON_XML_FORMAT,
+        reason=(
+            f"{SKIPPED_NON_XML_FORMAT}: File {file_path.name!r} does not contain valid "
+            "ONIX XML or TSV code table"
+        ),
+        is_delimited_text=is_delimited,
+        is_empty=is_empty,
+        is_binary=is_binary,
+    )
 
 
 def detect_onix_xml_file(file_path: Path) -> ContentDetectionResult:

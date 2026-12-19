@@ -310,18 +310,34 @@ def test_validate_production_config_blocks_weak_business_db_password(
     [
         ("file.add.zip", True),
         ("file.upd.zip", True),
-        ("file.del.zip", False),
+        ("file.del.zip", True),
         ("file.xml.zip", False),
         ("file.txt.zip", False),
         ("file.ADD.ZIP", True),
         ("file.UPD.ZIP", True),
-        ("file.DEL.ZIP", False),
+        ("file.DEL.ZIP", True),
         ("file.add.zip.exe", False),
         ("file.upd", False),
     ],
 )
 def test_filename_filter_matrix(filename: str, expected: bool) -> None:
     assert is_eligible_onix_archive_filename(filename) is expected
+
+
+def test_eligible_zip_extensions_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ELIGIBLE_ZIP_EXTENSIONS", raising=False)
+    default_cfg = OperationalConfig.from_env()
+    assert default_cfg.eligible_zip_extensions == (".add.zip", ".upd.zip", ".del.zip")
+    assert is_eligible_onix_archive_filename("book.del.zip", default_cfg.eligible_zip_extensions)
+
+    monkeypatch.setenv("ELIGIBLE_ZIP_EXTENSIONS", ".add.zip,.upd.zip")
+    restricted_cfg = OperationalConfig.from_env()
+    assert restricted_cfg.eligible_zip_extensions == (".add.zip", ".upd.zip")
+    assert is_eligible_onix_archive_filename("book.add.zip", restricted_cfg.eligible_zip_extensions)
+    assert is_eligible_onix_archive_filename("book.upd.zip", restricted_cfg.eligible_zip_extensions)
+    assert not is_eligible_onix_archive_filename(
+        "book.del.zip", restricted_cfg.eligible_zip_extensions
+    )
 
 
 def test_filter_disabled_by_default_in_operational_config(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,6 +14,10 @@ from typing import Any
 
 from onix_automation.errors import NonRetryableError, RetryableError
 from onix_automation.steps import StepContext
+from onix_automation.steps.onix_validate import (
+    ContentClassificationResult,
+    classify_extracted_file_content,
+)
 from onix_automation.steps.zip_validate import validate_zip_archive
 from onix_automation.tables import TAB_FILE_ITEMS
 
@@ -40,6 +44,39 @@ def classify_item(
     if name_lower.endswith((".xml", ".onix")):
         return "XML"
     return "OTHER"
+
+
+def classify_item_with_content(
+    file_path: Path,
+    *,
+    rel_path: str,
+    dd_patterns: tuple[str, ...],
+    upd_patterns: tuple[str, ...],
+    require_onix_header_and_products: bool = True,
+    route_tsv_to_code_updater: bool = False,
+) -> tuple[str, ContentClassificationResult]:
+    """Classify an extracted item by actual file content, using patterns only for ONIX subtypes."""
+    res = classify_extracted_file_content(
+        file_path,
+        require_onix_header_and_products=require_onix_header_and_products,
+    )
+    name_lower = Path(rel_path).name.lower()
+    if res.content_type == "ONIX_XML":
+        for pat in dd_patterns:
+            if fnmatch.fnmatch(name_lower, pat.lower()):
+                return "DD", res
+        for pat in upd_patterns:
+            if fnmatch.fnmatch(name_lower, pat.lower()):
+                return "UPD", res
+        return "XML", res
+    if res.content_type == "CODE_TABLE":
+        if route_tsv_to_code_updater:
+            return "ADD", res
+        return "OTHER", res
+    for pat in dd_patterns:
+        if fnmatch.fnmatch(name_lower, pat.lower()):
+            return "DD", res
+    return "OTHER", res
 
 
 # Return True for POSIX ENOSPC or Windows ERROR_DISK_FULL (WinError 112).
@@ -219,11 +256,19 @@ def run_extract(ctx: StepContext) -> int | None:
                     )
                 item_checksum = entry_hasher.hexdigest()
                 total_written += item_size
-                item_type = classify_item(
-                    entry.safe_rel_path,
-                    dd_patterns=dd_patterns,
-                    upd_patterns=upd_patterns,
-                )
+                if ctx.app_cfg.ops.content_detect_onix_xml:
+                    item_type, _content_cls = classify_item_with_content(
+                        dest,
+                        rel_path=entry.safe_rel_path,
+                        dd_patterns=dd_patterns,
+                        upd_patterns=upd_patterns,
+                    )
+                else:
+                    item_type = classify_item(
+                        entry.safe_rel_path,
+                        dd_patterns=dd_patterns,
+                        upd_patterns=upd_patterns,
+                    )
                 item_name = dest.name
                 extracted_records.append(
                     (

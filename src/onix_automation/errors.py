@@ -17,6 +17,10 @@ class NetworkRetryableError(RetryableError):
     """Raised for transient FTP/network/connectivity failures with extended retry budget."""
 
 
+class TransferAbortedError(RetryableError):
+    """Raised when an active FTP/SFTP transfer is cooperatively aborted for shutdown."""
+
+
 class NonRetryableError(OnixAutomationError):
     """Raised for permanent failures that move the file to HOLD immediately."""
 

@@ -750,3 +750,99 @@ def test_alert_webhook_and_cli_config_error_exit_2(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.delenv("DB_HOST", raising=False)
     assert cli_main(["run-once"]) == 2
+
+
+def test_smtp_port_465_implicit_ssl_semicolon_recipients_and_cc_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Port 465 uses SMTP_SSL cleanly, semicolon lists parse, and CC-only omits empty To."""
+    monkeypatch.setenv("EMAIL_ENABLED", "true")
+    monkeypatch.setenv("EMAIL_TEST_MODE", "false")
+    monkeypatch.setenv("INTERNAL_SMTP_SERVER", "mail.bookswagon.in")
+    monkeypatch.setenv("INTERNAL_SMTP_PORT", "465")
+    monkeypatch.setenv("INTERNAL_EMAIL_USER", "pradeep.jaiswal@bookswagon.in")
+    monkeypatch.setenv("INTERNAL_EMAIL_PASS", "StrongPass#2026")
+    monkeypatch.setenv("EMAIL_FROM", "pradeep.jaiswal@bookswagon.in")
+    monkeypatch.setenv("EMAIL_TO", "a@example.com; b@example.com")
+    monkeypatch.setenv("EMAIL_CC", "c@example.com; d@example.com")
+    cfg = EmailConfig.from_env()
+    assert cfg.email_to == ("a@example.com", "b@example.com")
+    assert cfg.email_cc == ("c@example.com", "d@example.com")
+    assert validate_internal_sender_config(cfg) is None
+
+    # No recipients fails validation cleanly before SMTP
+    no_recip_cfg = replace(cfg, email_to=(), email_cc=(), email_bcc=())
+    assert validate_internal_sender_config(no_recip_cfg) == "No email recipients configured"
+
+    # Port 465 unmocked real SMTP_SSL is blocked in pytest
+    res_blocked = send_alert_email("Subj", "Body", cfg)
+    assert res_blocked.sent is False
+    assert "Blocked real SMTP" in (res_blocked.error or "")
+
+    # Mocked SMTP_SSL connects with implicit SSL, skips starttls, and omits empty To if CC-only
+    cc_only_cfg = replace(cfg, email_to=(), email_cc=("cc@example.com",))
+    ssl_inst = MagicMock()
+    ssl_inst.sock.version.return_value = "TLSv1.3"
+    ssl_cm = MagicMock()
+    ssl_cm.__enter__.return_value = ssl_inst
+    with patch("onix_automation.email_notifier.smtplib.SMTP_SSL", return_value=ssl_cm) as ssl_cls:
+        res_465 = send_alert_email("Port 465 Test", "Hello TLS", cc_only_cfg)
+
+    assert res_465.sent is True and res_465.status == "SENT"
+    assert ssl_cls.call_args.args == ("mail.bookswagon.in", 465)
+    ssl_inst.starttls.assert_not_called()
+    ssl_inst.ehlo.assert_called_once()
+    ssl_inst.login.assert_called_once_with("pradeep.jaiswal@bookswagon.in", "StrongPass#2026")
+    _sender, rcpts, raw_msg = ssl_inst.sendmail.call_args.args
+    assert rcpts == ["cc@example.com"]
+    assert "\nTo:" not in raw_msg
+
+
+def test_retry_pending_notifications_includes_failed_status_and_rebuilds(
+    tmp_path: Any,
+) -> None:
+    """retry_pending_notifications queries FAILED scan rows and rebuilds CONNECTION_FAILED."""
+    app_cfg = make_scheduler_cfg(tmp_path, email_enabled=True, email_test_mode=True)
+    sql_log: list[str] = []
+    db = MagicMock()
+
+    def _run_retry(fn: Any, *, operation_name: str = "") -> Any:
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value = cur
+
+        def _exec(sql: str, params: Any = None) -> None:
+            _ = params
+            sql_log.append(sql)
+
+        cur.execute.side_effect = _exec
+        if operation_name == "fetch_pending_notifs":
+            cur.fetchall.return_value = [
+                (
+                    77,
+                    "2026-12-19",
+                    "14:00",
+                    "CONNECTION_FAILED",
+                    "abc123",
+                    "FTP connect timed out",
+                )
+            ]
+        elif operation_name == "is_notification_suppressed":
+            cur.fetchone.return_value = (0,)
+        elif operation_name == "rebuild_notif_meta":
+            cur.fetchone.return_value = ("FTP connect timed out", "2026-12-19", "14:00")
+        return fn(conn)
+
+    db.run_with_retry.side_effect = _run_retry
+    captured: list[dict[str, Any]] = []
+    sched = ScheduledFtpScanner(app_cfg, db, captured_email_sink=captured)
+    retried = sched.retry_pending_notifications(max_retries=3)
+
+    assert retried == 1
+    assert len(captured) == 1
+    assert "Connection Failed" in captured[0]["subject"]
+    assert "FTP connect timed out" in captured[0]["body"]
+    assert any("STATUS IN ('COMPLETED', 'PARTIAL', 'FAILED')" in s for s in sql_log)
+
+    crit_payload = sched._rebuild_payload_for_run(run_id=77, notif_type="CRITICAL_ERROR")
+    assert crit_payload is not None and crit_payload.notification_type == "CRITICAL_ERROR"

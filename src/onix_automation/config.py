@@ -326,6 +326,8 @@ class OrchestratorConfig:
     network_backoff_base: int = 120
     network_backoff_cap: int = 3600
     strict_mode_max_block_minutes: int = 60
+    network_circuit_failure_threshold: int = 3
+    network_circuit_cooldown_seconds: int = 60
 
     # Load and validate orchestrator settings from environment.
     @classmethod
@@ -404,6 +406,17 @@ class OrchestratorConfig:
                 f"NETWORK_BACKOFF_BASE ({network_backoff_base})"
             )
 
+        network_circuit_failure_threshold = _parse_int(
+            os.getenv("NETWORK_CIRCUIT_FAILURE_THRESHOLD", "3"),
+            "NETWORK_CIRCUIT_FAILURE_THRESHOLD",
+            minimum=1,
+        )
+        network_circuit_cooldown_seconds = _parse_int(
+            os.getenv("NETWORK_CIRCUIT_COOLDOWN_SECONDS", "60"),
+            "NETWORK_CIRCUIT_COOLDOWN_SECONDS",
+            minimum=0,
+        )
+
         return cls(
             max_retries=max_retries,
             backoff_base=backoff_base,
@@ -426,6 +439,8 @@ class OrchestratorConfig:
                 "STRICT_MODE_MAX_BLOCK_MINUTES",
                 minimum=0,
             ),
+            network_circuit_failure_threshold=network_circuit_failure_threshold,
+            network_circuit_cooldown_seconds=network_circuit_cooldown_seconds,
         )
 
 
@@ -435,6 +450,12 @@ ALLOWED_ITEM_TYPES = {"ADD", "XML", "DD", "UPD", "OTHER"}
 # Parse csv.
 def _parse_csv(value: str) -> tuple[str, ...]:
     return tuple(p.strip() for p in value.split(",") if p.strip())
+
+
+def _parse_email_list(value: str) -> tuple[str, ...]:
+    """Parse comma- or semicolon-separated email addresses cleanly."""
+    parts = [p.strip().strip('"').strip("'") for p in re.split(r"[,;]", value) if p.strip()]
+    return tuple(p for p in parts if p)
 
 
 # Parse item types.
@@ -794,6 +815,7 @@ class OperationalConfig:
     download_poll_interval_seconds: int = 1800
     require_archive_before_complete: bool = False
     filter_eligible_zip_extensions: bool = False
+    eligible_zip_extensions: tuple[str, ...] = (".add.zip", ".upd.zip", ".del.zip")
     content_detect_onix_xml: bool = False
     remote_action_on_skipped: bool = False
     alert_webhook_allow_private: bool = False
@@ -825,6 +847,16 @@ class OperationalConfig:
             raise ConfigError(
                 f"LOG_LEVEL must be DEBUG|INFO|WARNING|ERROR|CRITICAL, got {log_level!r}"
             )
+        raw_eligible_exts = _parse_csv(
+            os.getenv("ELIGIBLE_ZIP_EXTENSIONS", ".add.zip,.upd.zip,.del.zip")
+        )
+        eligible_zip_extensions = tuple(
+            ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+            for ext in raw_eligible_exts
+            if ext.strip()
+        )
+        if not eligible_zip_extensions:
+            raise ConfigError("ELIGIBLE_ZIP_EXTENSIONS must contain at least one suffix")
         return cls(
             max_files_per_run=_parse_int(
                 os.getenv("MAX_FILES_PER_RUN", "100"), "MAX_FILES_PER_RUN", minimum=1
@@ -876,6 +908,7 @@ class OperationalConfig:
                 os.getenv("FILTER_ELIGIBLE_ZIP_EXTENSIONS", "false"),
                 "FILTER_ELIGIBLE_ZIP_EXTENSIONS",
             ),
+            eligible_zip_extensions=eligible_zip_extensions,
             content_detect_onix_xml=_parse_bool(
                 os.getenv("CONTENT_DETECT_ONIX_XML", "true"),
                 "CONTENT_DETECT_ONIX_XML",
@@ -1009,6 +1042,8 @@ class ScanScheduleConfig:
     timezone: str = "Asia/Kolkata"
     poll_interval_seconds: int = 10
     missed_scan_grace_minutes: int = 60
+    scan_on_startup: bool = False
+    max_scan_interval_seconds: int = 0
 
     @classmethod
     def from_env(cls) -> ScanScheduleConfig:
@@ -1034,11 +1069,22 @@ class ScanScheduleConfig:
             "FTP_SCAN_MISSED_GRACE_MINUTES",
             minimum=0,
         )
+        scan_on_startup = _parse_bool(
+            os.getenv("FTP_SCAN_ON_STARTUP", "true"),
+            "FTP_SCAN_ON_STARTUP",
+        )
+        max_scan_interval = _parse_int(
+            os.getenv("FTP_SCAN_MAX_INTERVAL_SECONDS", "14400"),
+            "FTP_SCAN_MAX_INTERVAL_SECONDS",
+            minimum=0,
+        )
         return cls(
             scan_times=scan_times,
             timezone=tz_name,
             poll_interval_seconds=poll_interval,
             missed_scan_grace_minutes=missed_grace,
+            scan_on_startup=scan_on_startup,
+            max_scan_interval_seconds=max_scan_interval,
         )
 
 
@@ -1084,9 +1130,9 @@ class EmailConfig:
             internal_email_user=os.getenv("INTERNAL_EMAIL_USER", "").strip(),
             internal_email_pass=os.getenv("INTERNAL_EMAIL_PASS", ""),
             email_from=os.getenv("EMAIL_FROM", "").strip(),
-            email_to=_parse_csv(os.getenv("EMAIL_TO", "")),
-            email_cc=_parse_csv(os.getenv("EMAIL_CC", "")),
-            email_bcc=_parse_csv(os.getenv("EMAIL_BCC", "")),
+            email_to=_parse_email_list(os.getenv("EMAIL_TO", "")),
+            email_cc=_parse_email_list(os.getenv("EMAIL_CC", "")),
+            email_bcc=_parse_email_list(os.getenv("EMAIL_BCC", "")),
             smtp_timeout=_parse_int(os.getenv("SMTP_TIMEOUT", "30"), "SMTP_TIMEOUT", minimum=1),
             smtp_use_tls=_parse_bool(os.getenv("SMTP_USE_TLS", "true"), "SMTP_USE_TLS"),
             allowed_sender=os.getenv("EMAIL_ALLOWED_SENDER", "").strip(),

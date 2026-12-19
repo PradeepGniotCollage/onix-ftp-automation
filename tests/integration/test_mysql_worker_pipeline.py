@@ -670,12 +670,32 @@ def test_mysql_e2e_post_download_filter_eligible_and_excluded(
     incoming = ftp_root / "incoming"
     incoming.mkdir(parents=True)
 
-    _write_onix_zip(incoming / "001.add.zip", "001.add", "ORG1\tBookswagon")
-    _write_onix_zip(incoming / "002.UPD.ZIP", "002.upd", "<ONIXMessage><Product/></ONIXMessage>")
-    _write_onix_zip(incoming / "003.del.zip", "003.del", "<ONIXMessage><Product/></ONIXMessage>")
-    _write_onix_zip(incoming / "004.xml.zip", "004.xml", "<ONIXMessage><Product/></ONIXMessage>")
+    _write_onix_zip(
+        incoming / "001.add.zip",
+        "001.add",
+        "<ONIXMessage><Header/><Product/></ONIXMessage>",
+    )
+    _write_onix_zip(
+        incoming / "002.UPD.ZIP",
+        "002.upd",
+        "<ONIXMessage><Header/><Product/></ONIXMessage>",
+    )
+    _write_onix_zip(
+        incoming / "003.del.zip",
+        "003.del",
+        "<ONIXMessage><Header/><Product/></ONIXMessage>",
+    )
+    _write_onix_zip(
+        incoming / "004.xml.zip",
+        "004.xml",
+        "<ONIXMessage><Header/><Product/></ONIXMessage>",
+    )
     _write_onix_zip(incoming / "005.txt.zip", "005.txt", "plain text")
-    _write_onix_zip(incoming / "006.DEL.ZIP", "006.del", "<ONIXMessage><Product/></ONIXMessage>")
+    _write_onix_zip(
+        incoming / "006.DEL.ZIP",
+        "006.del",
+        "<ONIXMessage><Header/><Product/></ONIXMessage>",
+    )
 
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
     for p in incoming.glob("*"):
@@ -699,6 +719,7 @@ def test_mysql_e2e_post_download_filter_eligible_and_excluded(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
+    monkeypatch.setenv("CONTENT_DETECT_ONIX_XML", "true")
     cfg = _make_stage15_cfg(tmp_path, ftp_port=port, monkeypatch=monkeypatch)
     db = DatabaseManager(cfg.db)
     _cleanup_db(db)
@@ -707,7 +728,7 @@ def test_mysql_e2e_post_download_filter_eligible_and_excluded(
         run_id, run_ref = create_automation_run(db)
         summary = Worker(cfg, db).run_once(run_id=run_id, run_reference=run_ref)
         assert summary.files_discovered == 6
-        assert summary.files_completed == 2
+        assert summary.files_completed == 4
         assert summary.files_failed == 0
         assert summary.run_status == "COMPLETED"
 
@@ -723,8 +744,10 @@ def test_mysql_e2e_post_download_filter_eligible_and_excluded(
 
             assert by_name["001.add.zip"][2:4] == ("DOWNLOADED", "COMPLETED")
             assert by_name["002.UPD.ZIP"][2:4] == ("DOWNLOADED", "COMPLETED")
+            assert by_name["003.del.zip"][2:4] == ("DOWNLOADED", "COMPLETED")
+            assert by_name["006.DEL.ZIP"][2:4] == ("DOWNLOADED", "COMPLETED")
 
-            for excluded in ("003.del.zip", "004.xml.zip", "005.txt.zip", "006.DEL.ZIP"):
+            for excluded in ("004.xml.zip", "005.txt.zip"):
                 fid, _fn, fstat, pstat, emsg = by_name[excluded]
                 assert fstat == "DOWNLOADED"
                 assert pstat == "SKIPPED"
@@ -767,9 +790,9 @@ def test_mysql_excluded_file_archive_failure_retries_and_releases_lock(
     ftp_root = tmp_path / "ftp_root"
     incoming = ftp_root / "incoming"
     incoming.mkdir(parents=True)
-    _write_onix_zip(incoming / "retry_arch.del.zip", "retry_arch.del", "<ONIXMessage/>")
+    _write_onix_zip(incoming / "retry_arch.txt.zip", "retry_arch.txt", "plain text")
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
-    os.utime(incoming / "retry_arch.del.zip", (old_ts, old_ts))
+    os.utime(incoming / "retry_arch.txt.zip", (old_ts, old_ts))
 
     port = _free_port()
     server = build_ftp_server(
@@ -801,7 +824,7 @@ def test_mysql_excluded_file_archive_failure_retries_and_releases_lock(
         assert s1.files_failed == 1
 
         # Local ZIP must still exist in download_dir (no data loss) & lock must be RELEASED
-        dl_files = list(cfg.storage.download_dir.glob("*_retry_arch.del.zip"))
+        dl_files = list(cfg.storage.download_dir.glob("*_retry_arch.txt.zip"))
         assert len(dl_files) == 1
         assert list(cfg.storage.archive_dir.glob("*")) == []
 
@@ -820,8 +843,8 @@ def test_mysql_excluded_file_archive_failure_retries_and_releases_lock(
         s2 = Worker(cfg, db).run_once(run_id=run2_id, run_reference=run2_ref)
         assert s2.files_failed == 0
 
-        assert list(cfg.storage.download_dir.glob("*_retry_arch.del.zip")) == []
-        arch_files = list(cfg.storage.archive_dir.glob("*_retry_arch.del.zip"))
+        assert list(cfg.storage.download_dir.glob("*_retry_arch.txt.zip")) == []
+        arch_files = list(cfg.storage.archive_dir.glob("*_retry_arch.txt.zip"))
         assert len(arch_files) == 1
 
         with db.connection() as conn:
@@ -865,9 +888,9 @@ def test_mysql_excluded_remote_action_none_move_delete(
     incoming.mkdir(parents=True)
     remote_archive.mkdir(parents=True)
 
-    _write_onix_zip(incoming / "excluded.del.zip", "excluded.del", "<ONIXMessage/>")
+    _write_onix_zip(incoming / "excluded.txt.zip", "excluded.txt", "plain text")
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
-    os.utime(incoming / "excluded.del.zip", (old_ts, old_ts))
+    os.utime(incoming / "excluded.txt.zip", (old_ts, old_ts))
 
     port = _free_port()
     server = build_ftp_server(
@@ -907,19 +930,19 @@ def test_mysql_excluded_remote_action_none_move_delete(
         rmtree_spy.assert_not_called()
 
         # Local archive must contain the excluded ZIP
-        assert len(list(cfg.storage.archive_dir.glob("*_excluded.del.zip"))) == 1
-        assert list(cfg.storage.download_dir.glob("*_excluded.del.zip")) == []
+        assert len(list(cfg.storage.archive_dir.glob("*_excluded.txt.zip"))) == 1
+        assert list(cfg.storage.download_dir.glob("*_excluded.txt.zip")) == []
 
         # Verify remote FTP incoming/archive state matches REMOTE_ACTION
         if remote_action == "none":
-            assert (incoming / "excluded.del.zip").is_file()
-            assert not (remote_archive / "excluded.del.zip").exists()
+            assert (incoming / "excluded.txt.zip").is_file()
+            assert not (remote_archive / "excluded.txt.zip").exists()
         elif remote_action == "move":
-            assert not (incoming / "excluded.del.zip").exists()
-            assert (remote_archive / "excluded.del.zip").is_file()
+            assert not (incoming / "excluded.txt.zip").exists()
+            assert (remote_archive / "excluded.txt.zip").is_file()
         elif remote_action == "delete":
-            assert not (incoming / "excluded.del.zip").exists()
-            assert not (remote_archive / "excluded.del.zip").exists()
+            assert not (incoming / "excluded.txt.zip").exists()
+            assert not (remote_archive / "excluded.txt.zip").exists()
 
         with db.connection() as conn:
             cur = conn.cursor()
@@ -956,9 +979,9 @@ def test_mysql_excluded_remote_action_failure_and_retry(
     incoming.mkdir(parents=True)
     remote_archive.mkdir(parents=True)
 
-    _write_onix_zip(incoming / "retry_remote.del.zip", "retry_remote.del", "<ONIXMessage/>")
+    _write_onix_zip(incoming / "retry_remote.txt.zip", "retry_remote.txt", "plain text")
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
-    os.utime(incoming / "retry_remote.del.zip", (old_ts, old_ts))
+    os.utime(incoming / "retry_remote.txt.zip", (old_ts, old_ts))
 
     port = _free_port()
     server = build_ftp_server(
@@ -998,9 +1021,9 @@ def test_mysql_excluded_remote_action_failure_and_retry(
         assert s1.files_failed == 1
 
         # Local archive exists (1 copy), remote file in incoming, DB FAILED, lock RELEASED
-        assert len(list(cfg.storage.archive_dir.glob("*_retry_remote.del.zip"))) == 1
-        assert (incoming / "retry_remote.del.zip").is_file()
-        assert not (remote_archive / "retry_remote.del.zip").exists()
+        assert len(list(cfg.storage.archive_dir.glob("*_retry_remote.txt.zip"))) == 1
+        assert (incoming / "retry_remote.txt.zip").is_file()
+        assert not (remote_archive / "retry_remote.txt.zip").exists()
 
         with db.connection() as conn:
             cur = conn.cursor()
@@ -1017,9 +1040,9 @@ def test_mysql_excluded_remote_action_failure_and_retry(
         s2 = Worker(cfg, db).run_once(run_id=run2_id, run_reference=run2_ref)
         assert s2.files_failed == 0
 
-        assert len(list(cfg.storage.archive_dir.glob("*_retry_remote.del.zip"))) == 1
-        assert not (incoming / "retry_remote.del.zip").exists()
-        assert (remote_archive / "retry_remote.del.zip").is_file()
+        assert len(list(cfg.storage.archive_dir.glob("*_retry_remote.txt.zip"))) == 1
+        assert not (incoming / "retry_remote.txt.zip").exists()
+        assert (remote_archive / "retry_remote.txt.zip").is_file()
 
         with db.connection() as conn:
             cur = conn.cursor()
@@ -1061,9 +1084,9 @@ def test_mysql_excluded_crash_recovery_after_local_archive_and_remote_action(
     incoming.mkdir(parents=True)
     remote_archive.mkdir(parents=True)
 
-    _write_onix_zip(incoming / "crash_rec.del.zip", "crash_rec.del", "<ONIXMessage/>")
+    _write_onix_zip(incoming / "crash_rec.txt.zip", "crash_rec.txt", "plain text")
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
-    os.utime(incoming / "crash_rec.del.zip", (old_ts, old_ts))
+    os.utime(incoming / "crash_rec.txt.zip", (old_ts, old_ts))
 
     port = _free_port()
     server = build_ftp_server(
@@ -1108,9 +1131,9 @@ def test_mysql_excluded_crash_recovery_after_local_archive_and_remote_action(
             Worker(cfg, db).run_once(run_id=run1_id, run_reference=run1_ref)
 
         # Remote move already happened, local archive already exists, DB not yet SKIPPED
-        assert not (incoming / "crash_rec.del.zip").exists()
-        assert (remote_archive / "crash_rec.del.zip").is_file()
-        assert len(list(cfg.storage.archive_dir.glob("*_crash_rec.del.zip"))) == 1
+        assert not (incoming / "crash_rec.txt.zip").exists()
+        assert (remote_archive / "crash_rec.txt.zip").is_file()
+        assert len(list(cfg.storage.archive_dir.glob("*_crash_rec.txt.zip"))) == 1
 
         with db.connection() as conn:
             cur = conn.cursor()
@@ -1131,7 +1154,7 @@ def test_mysql_excluded_crash_recovery_after_local_archive_and_remote_action(
         with patch.object(LockManager, "release_lock", new=orig_release):
             s2 = Worker(cfg, db).run_once(run_id=run2_id, run_reference=run2_ref)
         assert s2.files_failed == 0
-        assert len(list(cfg.storage.archive_dir.glob("*_crash_rec.del.zip"))) == 1
+        assert len(list(cfg.storage.archive_dir.glob("*_crash_rec.txt.zip"))) == 1
 
         with db.connection() as conn:
             cur = conn.cursor()
@@ -1171,9 +1194,9 @@ def test_mysql_excluded_fencing_loss_prevents_skip_and_lock_release(
     ftp_root = tmp_path / "ftp_root"
     incoming = ftp_root / "incoming"
     incoming.mkdir(parents=True)
-    _write_onix_zip(incoming / "fenced.del.zip", "fenced.del", "<ONIXMessage/>")
+    _write_onix_zip(incoming / "fenced.txt.zip", "fenced.txt", "plain text")
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
-    os.utime(incoming / "fenced.del.zip", (old_ts, old_ts))
+    os.utime(incoming / "fenced.txt.zip", (old_ts, old_ts))
 
     port = _free_port()
     server = build_ftp_server(
@@ -1254,6 +1277,8 @@ def test_mysql_content_detection_routes_xml_vs_non_xml(
     _write_zip(incoming / "005_tsv.upd.zip", {"005.upd": "ORGID\tORGN\n2\tBW\n"})
     _write_zip(incoming / "006_bad.upd.zip", {"006.upd": "<ONIXMessage><Product></ONIXMessage>"})
     _write_zip(incoming / "007_root.add.zip", {"007.add": "<Catalog><Book/></Catalog>"})
+    _write_zip(incoming / "008_bad_tsv.add.zip", {"008.add": "123\t456\n1\t2\n"})
+    _write_zip(incoming / "009_unknown.add.zip", {"009.add": "plain non-onix text\nline 2\n"})
 
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
     for p in incoming.glob("*.zip"):
@@ -1304,12 +1329,12 @@ def test_mysql_content_detection_routes_xml_vs_non_xml(
         ):
             summary = Worker(cfg, db).run_once(run_id=run_id, run_reference=run_ref)
 
-        assert summary.files_discovered == 7
+        assert summary.files_discovered == 9
         assert summary.files_completed == 3
         assert summary.files_failed == 1
-        # Only the 3 valid ONIX XML files (1 ADD -> CODE_UPDATER, 2 UPD/DD -> ONIX_ENGINE)
-        assert cu_spy.call_count == 1
-        assert oe_spy.call_count == 2
+        # Content-based routing: 3 ONIX XMLs (.add/.upd/.del) -> ONIX_ENGINE; all TSV/text skipped
+        assert cu_spy.call_count == 0
+        assert oe_spy.call_count == 3
 
         with db.connection() as conn:
             cur = conn.cursor()
@@ -1324,19 +1349,24 @@ def test_mysql_content_detection_routes_xml_vs_non_xml(
             assert status_map["003_valid.del.zip"][0] == "COMPLETED"
             assert status_map["004_tsv.add.zip"][0] == "SKIPPED"
             assert SKIPPED_NON_XML_FORMAT in (status_map["004_tsv.add.zip"][1] or "")
+            assert "not a valid XML file" in (status_map["004_tsv.add.zip"][1] or "")
             assert status_map["005_tsv.upd.zip"][0] == "SKIPPED"
             assert SKIPPED_NON_XML_FORMAT in (status_map["005_tsv.upd.zip"][1] or "")
             assert status_map["006_bad.upd.zip"][0] == "HOLD"
             assert SKIPPED_MALFORMED_XML in (status_map["006_bad.upd.zip"][1] or "")
             assert status_map["007_root.add.zip"][0] == "SKIPPED"
             assert SKIPPED_UNEXPECTED_XML_ROOT in (status_map["007_root.add.zip"][1] or "")
+            assert status_map["008_bad_tsv.add.zip"][0] == "SKIPPED"
+            assert SKIPPED_NON_XML_FORMAT in (status_map["008_bad_tsv.add.zip"][1] or "")
+            assert status_map["009_unknown.add.zip"][0] == "SKIPPED"
+            assert SKIPPED_NON_XML_FORMAT in (status_map["009_unknown.add.zip"][1] or "")
 
             cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
             assert cur.fetchone() == ("RELEASED",)
             cur.close()
 
-        # 6 non-HOLD ZIPs archived in archive_dir (006_bad.upd.zip moved to HOLD)
-        assert len(list(cfg.storage.archive_dir.glob("*.zip"))) == 6
+        # 8 non-HOLD ZIPs archived in archive_dir (006_bad.upd.zip moved to HOLD)
+        assert len(list(cfg.storage.archive_dir.glob("*.zip"))) == 8
     finally:
         server.close_all()
         thread.join(timeout=2)
@@ -1389,20 +1419,43 @@ def test_mysql_mixed_zip_processes_xml_and_excludes_tsv(
 
     try:
         run_id, run_ref = create_automation_run(db)
-        summary = Worker(cfg, db).run_once(run_id=run_id, run_reference=run_ref)
-        assert summary.files_completed == 1
+        with (
+            patch("onix_automation.worker.send_alert_webhook") as mock_wh,
+            patch("onix_automation.worker.send_event_alert_email") as mock_em,
+        ):
+            summary = Worker(cfg, db).run_once(run_id=run_id, run_reference=run_ref)
+        assert summary.files_completed == 0
+        assert summary.files_failed == 0
+        mock_wh.assert_not_called()
+        mock_em.assert_not_called()
 
         with db.connection() as conn:
             cur = conn.cursor()
+            cur.execute(
+                "SELECT STATUS, FILE_STATUS, ERROR_MSG FROM tab_ftp_files "
+                "WHERE SUBSTRING_INDEX(FILE_PATH, '/', -1) = 'mixed.upd.zip'"
+            )
+            f_row = cur.fetchone()
+            assert f_row is not None
+            assert f_row[0] == "SKIPPED"
+            assert f_row[1] == "DOWNLOADED"
+            assert SKIPPED_NON_XML_FORMAT in (f_row[2] or "")
+            assert "not a valid XML file" in (f_row[2] or "")
+
             cur.execute(
                 "SELECT NAME, KIND, STATUS, ERROR_MSG FROM tab_file_items "
                 "WHERE NAME IN ('valid.upd', 'notes.add') ORDER BY NAME ASC"
             )
             items = {r[0]: (r[1], r[2], r[3]) for r in cur.fetchall()}
             assert items["valid.upd"][0] == "UPD"
-            assert items["valid.upd"][1] == "COMPLETED"
             assert items["notes.add"][0] == "OTHER"
             assert SKIPPED_NON_XML_FORMAT in (items["notes.add"][2] or "")
+
+            cur.execute(
+                "SELECT COUNT(*) FROM tab_file_history "
+                "WHERE KIND = 'STEP' AND NAME IN ('CODE_UPDATER', 'ONIX_ENGINE')"
+            )
+            assert int(cur.fetchone()[0]) == 0
             cur.close()
     finally:
         server.close_all()
@@ -1426,7 +1479,7 @@ def test_mysql_non_xml_remote_action_none_move_delete(
     incoming.mkdir(parents=True)
     remote_archive.mkdir(parents=True)
 
-    _write_zip(incoming / "tsv_only.add.zip", {"tsv_only.add": "ORGID\tORGN\n1\tBW\n"})
+    _write_zip(incoming / "tsv_only.add.zip", {"tsv_only.add": "unknown plain text\nline2\n"})
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
     os.utime(incoming / "tsv_only.add.zip", (old_ts, old_ts))
 
@@ -1500,7 +1553,7 @@ def test_mysql_non_xml_ftp_failure_retry_and_crash_recovery(
     incoming.mkdir(parents=True)
     remote_archive.mkdir(parents=True)
 
-    _write_zip(incoming / "tsv_retry.add.zip", {"tsv_retry.add": "ORGID\tORGN\n1\tBW\n"})
+    _write_zip(incoming / "tsv_retry.add.zip", {"tsv_retry.add": "unknown plain text\nline2\n"})
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
     os.utime(incoming / "tsv_retry.add.zip", (old_ts, old_ts))
 
@@ -1612,7 +1665,7 @@ def test_mysql_non_xml_fencing_loss_prevents_skip(
     ftp_root = tmp_path / "ftp_root"
     incoming = ftp_root / "incoming"
     incoming.mkdir(parents=True)
-    _write_zip(incoming / "fenced_tsv.add.zip", {"fenced_tsv.add": "ORGID\tORGN\n1\tBW\n"})
+    _write_zip(incoming / "fenced_tsv.add.zip", {"fenced_tsv.add": "unknown plain text\nline2\n"})
     old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
     os.utime(incoming / "fenced_tsv.add.zip", (old_ts, old_ts))
 
@@ -1737,7 +1790,7 @@ def test_mysql_txt_csv_binary_and_validate_flag_compatibility(
         assert summary.files_discovered == 5
         assert summary.files_completed == 1
         assert summary.files_failed == 0
-        # Only valid.upd reached ONIX_ENGINE; none of the non-XML files reached either component
+        # Only 005_valid.upd -> ONIX_ENGINE; txt/csv/bin/tsv skip cleanly
         assert cu_spy.call_count == 0
         assert oe_spy.call_count == 1
         assert oe_spy.call_args[0][1].item_path.name == "valid.upd"
@@ -1847,17 +1900,9 @@ def test_mysql_nine_sample_zips_content_detection_e2e(
             assert SKIPPED_NON_XML_FORMAT in (rows["385122_13682_20260304_00004.add.zip"][1] or "")
             assert rows["385122_13682_20260304_00005.add.zip"][0] == "SKIPPED"
             assert SKIPPED_NON_XML_FORMAT in (rows["385122_13682_20260304_00005.add.zip"][1] or "")
-
-            for xml_name in (
-                "760725_14192_20260513_00084.upd.zip",
-                "760725_14192_20260513_00097.upd.zip",
-                "760725_14192_20260513_00098.upd.zip",
-                "760725_14204_20260514_00000.add.zip",
-                "760725_14204_20260514_00000.del.zip",
-                "760725_14204_20260514_00000.upd.zip",
-                "760725_14204_20260514_00001.upd.zip",
-            ):
-                assert rows[xml_name][0] == "COMPLETED"
+            for name in expected_names:
+                if name.startswith("760725_"):
+                    assert rows[name][0] == "COMPLETED"
             cur.close()
     finally:
         server.close_all()
@@ -1938,7 +1983,7 @@ def test_mysql_remote_action_skipped_safe_default_and_auto_skip_event(
     incoming.mkdir(parents=True)
     remote_archive.mkdir(parents=True)
     with zipfile.ZipFile(incoming / "tsv_keep.add.zip", "w") as zf:
-        zf.writestr("tsv_keep.add", "ORGID\tORGN\n1\tBW\n")
+        zf.writestr("tsv_keep.add", "unsupported plain text\nline 2\n")
 
     port = _free_port()
     server = build_ftp_server(
@@ -2089,7 +2134,7 @@ def test_mysql_pipeline_atomicity_resume_and_alerts(
         assert requeue_hold_file(cfg, db, file_id=fid_mix, from_download=True) is True
         assert not dl_dummy.exists()
 
-        # Item 1: DOWNLOAD(SUCCESS) after old CODE_UPDATER(SUCCESS), then CODE_UPDATER(FAILED)
+        # Item 1: DOWNLOAD(SUCCESS) after old ONIX_ENGINE(SUCCESS), then ONIX_ENGINE(FAILED)
         with db.connection() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -2101,14 +2146,14 @@ def test_mysql_pipeline_atomicity_resume_and_alerts(
             cur.execute(
                 "INSERT INTO tab_file_history "
                 "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS, STARTED_AT) "
-                "VALUES (%s, %s, 'STEP', 'CODE_UPDATER', 2, 'FAILED', UTC_TIMESTAMP())",
+                "VALUES (%s, %s, 'STEP', 'ONIX_ENGINE', 2, 'FAILED', UTC_TIMESTAMP())",
                 (fid_mix, run1_id),
             )
             conn.commit()
             cur.close()
 
         # Item 6: Permanent failure (retryable=False) moves directly to HOLD without retries
-        from onix_automation.adapters.stubs import StubCodeUpdaterAdapter
+        from onix_automation.adapters.stubs import SimulatedOnixEngineAdapter
 
         with db.connection() as conn:
             cur = conn.cursor()
@@ -2121,7 +2166,7 @@ def test_mysql_pipeline_atomicity_resume_and_alerts(
 
         with (
             patch.object(
-                StubCodeUpdaterAdapter,
+                SimulatedOnixEngineAdapter,
                 "process_item",
                 return_value=ItemResult(status="FAILED", error_message="perm", retryable=False),
             ),
@@ -2738,6 +2783,7 @@ def test_mysql_empty_binary_html_onix_items_hold_and_valid_tsv_skipped(
     )
     _write_zip(incoming / "004_binary.upd.zip", {"bin.upd": b"\x00\x01\x02\xff\xfe\xfd"})
     _write_zip(incoming / "005_valid_tsv.add.zip", {"ok.add": "ORGID\tORGN\n1\tBW\n"})
+    _write_zip(incoming / "006_bad_tsv_headers.add.zip", {"bad.add": "123\t456\n1\t2\n"})
     for p in incoming.glob("*.zip"):
         _stage23_age_file(p, minutes=5)
 
@@ -2788,8 +2834,9 @@ def test_mysql_empty_binary_html_onix_items_hold_and_valid_tsv_skipped(
             "003_html_error.add.zip": "HOLD",
             "004_binary.upd.zip": "HOLD",
             "005_valid_tsv.add.zip": "SKIPPED",
+            "006_bad_tsv_headers.add.zip": "SKIPPED",
         }
-        # TSV SKIPPED must NOT emit UNEXPECTED_SKIPPED alert; the 4 HOLDs emit MOVED_TO_HOLD
+        # Invalid TSV SKIPPED must NOT emit UNEXPECTED_SKIPPED alert; the 4 HOLDs emit MOVED_TO_HOLD
         assert all(
             c.kwargs.get("event_type") != "UNEXPECTED_SKIPPED" for c in mock_wh.call_args_list
         )
@@ -3336,6 +3383,328 @@ def test_mysql_housekeeping_failure_does_not_crash_run_or_block_next_file(
             )
             assert int(cur.fetchone()[0]) == 5
             cur.close()
+    finally:
+        server.close_all()
+        thread.join(timeout=2)
+        _cleanup_db(db)
+
+
+@pytest.mark.mysql_integration
+def test_mysql_interrupted_download_recovery_and_per_file_logs(tmp_path: Path) -> None:
+    """Issues 1, 9, 10: verified local ZIP reused on DOWNLOAD FAILED; corrupt/partial redownloads;
+
+    SIGBREAK / errno 10054 written to per-file logs without losing lock release.
+    """
+    if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
+        pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
+
+    import hashlib
+
+    from onix_automation.errors import NetworkRetryableError, TransferAbortedError
+
+    ftp_root = tmp_path / "ftp_root"
+    incoming = ftp_root / "incoming"
+    incoming.mkdir(parents=True)
+    xml_bytes = b"<ONIXMessage><Header/><Product/></ONIXMessage>"
+    _write_onix_zip(incoming / "001_reusable.upd.zip", "book_a.xml", xml_bytes.decode("utf-8"))
+    _write_onix_zip(incoming / "002_corrupt.upd.zip", "book_b.xml", xml_bytes.decode("utf-8"))
+    _write_onix_zip(incoming / "003_abort_me.upd.zip", "book_c.xml", xml_bytes.decode("utf-8"))
+
+    reusable_bytes = (incoming / "001_reusable.upd.zip").read_bytes()
+    reusable_sha = hashlib.sha256(reusable_bytes).hexdigest()
+    old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
+    for p in incoming.glob("*"):
+        os.utime(p, (old_ts, old_ts))
+
+    port = _free_port()
+    server = build_ftp_server(
+        DummyFtpConfig(
+            "127.0.0.1",
+            port,
+            "onix",
+            "onix_secret",
+            ftp_root,
+            "/incoming",
+            (31561, 31580),
+            False,
+            tmp_path / "c.pem",
+            tmp_path / "k.pem",
+        )
+    )
+    thread = threading.Thread(target=server.serve_forever, kwargs={"timeout": 0.2}, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+
+    base_cfg = make_pipeline_cfg(tmp_path, ftp_port=port)
+    cfg = replace(
+        base_cfg,
+        orch=replace(base_cfg.orch, stable_age_seconds=0),
+        components=replace(base_cfg.components, require_items_per_component=False),
+        ops=replace(base_cfg.ops, content_detect_onix_xml=True),
+    )
+    cfg.storage.download_dir.mkdir(parents=True, exist_ok=True)
+    db = DatabaseManager(cfg.db)
+    _cleanup_db(db)
+
+    try:
+        run1_id, _ = create_automation_run(db)
+        with FtpClient(cfg.ftp) as fc:
+            scan_and_register(db, fc, run_id=run1_id, orch_cfg=cfg.orch)
+
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1) "
+                "FROM tab_ftp_files ORDER BY FILE_ID"
+            )
+            by_name = {name: int(fid) for fid, name in cur.fetchall()}
+            fid_reuse = by_name["001_reusable.upd.zip"]
+            fid_corrupt = by_name["002_corrupt.upd.zip"]
+            fid_abort = by_name["003_abort_me.upd.zip"]
+
+            # Simulate file 173 audit state: valid ZIP on disk + FILE_STATUS='DOWNLOADED' +
+            # CHECKSUM populated, yet DOWNLOAD step marked FAILED from interruption.
+            (cfg.storage.download_dir / f"{fid_reuse}_001_reusable.upd.zip").write_bytes(
+                reusable_bytes
+            )
+            cur.execute(
+                "UPDATE tab_ftp_files SET FILE_STATUS = 'DOWNLOADED', CHECKSUM = %s "
+                "WHERE FILE_ID = %s",
+                (reusable_sha, fid_reuse),
+            )
+            cur.execute(
+                "INSERT INTO tab_file_history "
+                "(FILE_ID, RUN_ID, KIND, NAME, ATTEMPT_NO, STATUS, STARTED_AT, COMPLETED_AT, "
+                "DURATION_SEC, MESSAGE) "
+                "VALUES (%s, %s, 'STEP', 'DOWNLOAD', 1, 'FAILED', UTC_TIMESTAMP(), "
+                "UTC_TIMESTAMP(), 5, 'interrupted')",
+                (fid_reuse, run1_id),
+            )
+            # Corrupt local file for fid_corrupt even with matching filename/checksum stored
+            corrupt_bytes = (incoming / "002_corrupt.upd.zip").read_bytes()
+            corrupt_sha = hashlib.sha256(corrupt_bytes).hexdigest()
+            (cfg.storage.download_dir / f"{fid_corrupt}_002_corrupt.upd.zip").write_bytes(
+                b"BAD" + corrupt_bytes[3:]
+            )
+            cur.execute(
+                "UPDATE tab_ftp_files SET FILE_STATUS = 'DOWNLOADED', CHECKSUM = %s "
+                "WHERE FILE_ID = %s",
+                (corrupt_sha, fid_corrupt),
+            )
+            conn.commit()
+            cur.close()
+
+        worker = Worker(cfg, db)
+        # Process fid_reuse -> must NOT download over network, must reconcile and complete!
+        with patch.object(
+            FtpClient, "download_file", side_effect=AssertionError("Should reuse verified ZIP")
+        ):
+            acq1 = worker.lock_manager.acquire_and_pick(run_id=run1_id)
+            assert acq1 is not None and acq1.file_id == fid_reuse
+            with FtpClient(cfg.ftp) as fc:
+                assert (
+                    worker.process_acquired_file(acq1, run_id=run1_id, ftp_client=fc) == "COMPLETED"
+                )
+
+        # Process fid_corrupt -> rejects bad checksum and downloads real ZIP from Dummy FTP
+        acq2 = worker.lock_manager.acquire_and_pick(run_id=run1_id)
+        assert acq2 is not None and acq2.file_id == fid_corrupt
+        with FtpClient(cfg.ftp) as fc:
+            assert worker.process_acquired_file(acq2, run_id=run1_id, ftp_client=fc) == "COMPLETED"
+
+        # Process fid_abort -> simulate WinError 10054 retry log, then SIGBREAK shutdown abort
+        acq3 = worker.lock_manager.acquire_and_pick(run_id=run1_id)
+        assert acq3 is not None and acq3.file_id == fid_abort
+        net_err = NetworkRetryableError("SFTP read failed: 10054")
+        net_err.__cause__ = OSError(10054, "Connection reset by peer")
+        with (
+            patch.object(FtpClient, "download_file", side_effect=net_err),
+            FtpClient(cfg.ftp) as fc,
+        ):
+            out3 = worker.process_acquired_file(acq3, run_id=run1_id, ftp_client=fc)
+        assert out3 == "FAILED"
+        log_txt = (cfg.storage.log_dir / f"{fid_abort}_{fid_abort}.log").read_text(encoding="utf-8")
+        assert f"file_id={fid_abort}" in log_txt
+        assert "errno=10054" in log_txt
+        assert "retries=1" in log_txt
+
+        # Clear RETRY_AT so fid_abort runs again, then trigger shutdown abort during download
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE tab_ftp_files SET RETRY_AT = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 SECOND) "
+                "WHERE FILE_ID = %s",
+                (fid_abort,),
+            )
+            conn.commit()
+            cur.close()
+        acq4 = worker.lock_manager.acquire_and_pick(run_id=run1_id)
+        assert acq4 is not None and acq4.file_id == fid_abort
+        worker.shutdown_event.set()
+        with (
+            patch.object(
+                FtpClient,
+                "download_file",
+                side_effect=TransferAbortedError("Transfer aborted on shutdown"),
+            ),
+            FtpClient(cfg.ftp) as fc,
+        ):
+            out4 = worker.process_acquired_file(acq4, run_id=run1_id, ftp_client=fc)
+        assert out4 == "INTERRUPTED"
+
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT STATUS FROM tab_app_locks WHERE LOCK_NAME = 'ONIX_GLOBAL_LOCK'")
+            assert cur.fetchone() == ("RELEASED",)
+            cur.execute(
+                "SELECT STATUS, RETRIES FROM tab_ftp_files WHERE FILE_ID = %s", (fid_abort,)
+            )
+            # Interrupted shutdown never increments retries (stays 1 from 10054)
+            assert cur.fetchone() == ("FAILED", 1)
+            cur.close()
+        sig_txt = (cfg.storage.log_dir / f"{fid_abort}_{fid_abort}.log").read_text(encoding="utf-8")
+        assert "shutdown_interrupted=true" in sig_txt
+    finally:
+        server.close_all()
+        thread.join(timeout=2)
+        _cleanup_db(db)
+
+
+@pytest.mark.mysql_integration
+def test_mysql_tsv_skip_del_zip_exclusion_alerts_and_scan_timing(tmp_path: Path) -> None:
+    """Issues 4, 5, 7, 8 & TSV rule: TSV skipped as non-XML, .del.zip skipped quietly,
+
+    ALERT_DEDUPE excluded from scan metrics, and scan COMPLETED_AT reflects scan end.
+    """
+    if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
+        pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
+
+    import json
+
+    from onix_automation.main import get_status_snapshot, write_metrics_snapshot
+
+    ftp_root = tmp_path / "ftp_root"
+    incoming = ftp_root / "incoming"
+    incoming.mkdir(parents=True)
+    _write_onix_zip(
+        incoming / "760725_001.add.zip",
+        "760725_001.add",
+        "<ONIXMessage><Header/><Product/></ONIXMessage>",
+    )
+    _write_onix_zip(
+        incoming / "385122_002.add.zip",
+        "385122_002.add",
+        "ORG\tCODE\tNAME\n100\tA\tAlpha\n",
+    )
+    _write_onix_zip(
+        incoming / "760725_003.del.zip",
+        "760725_003.del",
+        "<ONIXMessage><Header/><Product/></ONIXMessage>",
+    )
+    old_ts = (datetime.now(UTC) - timedelta(minutes=2)).timestamp()
+    for p in incoming.glob("*"):
+        os.utime(p, (old_ts, old_ts))
+
+    port = _free_port()
+    server = build_ftp_server(
+        DummyFtpConfig(
+            "127.0.0.1",
+            port,
+            "onix",
+            "onix_secret",
+            ftp_root,
+            "/incoming",
+            (31581, 31600),
+            False,
+            tmp_path / "c.pem",
+            tmp_path / "k.pem",
+        )
+    )
+    thread = threading.Thread(target=server.serve_forever, kwargs={"timeout": 0.2}, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+
+    base_cfg = make_pipeline_cfg(tmp_path, ftp_port=port)
+    cfg = replace(
+        base_cfg,
+        orch=replace(base_cfg.orch, stable_age_seconds=0),
+        components=replace(base_cfg.components, require_items_per_component=False),
+        ops=replace(
+            base_cfg.ops,
+            filter_eligible_zip_extensions=True,
+            eligible_zip_extensions=(".add.zip", ".upd.zip"),
+            content_detect_onix_xml=True,
+        ),
+    )
+    cfg.storage.log_dir.mkdir(parents=True, exist_ok=True)
+    db = DatabaseManager(cfg.db)
+    _cleanup_db(db)
+
+    try:
+        run_id, run_ref = create_automation_run(db)
+        with (
+            patch("onix_automation.worker.send_alert_webhook") as mock_wh,
+            patch("onix_automation.worker.send_event_alert_email") as mock_em,
+        ):
+            summary = Worker(cfg, db).run_once(run_id=run_id, run_reference=run_ref)
+
+        assert summary.files_discovered == 3
+        assert summary.files_completed == 1
+        assert summary.files_failed == 0
+        # Neither intentional .del.zip skip nor TSV non-XML skip fires UNEXPECTED_SKIPPED alert
+        mock_wh.assert_not_called()
+        mock_em.assert_not_called()
+
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT SUBSTRING_INDEX(FILE_PATH, '/', -1), STATUS, ERROR_MSG "
+                "FROM tab_ftp_files ORDER BY FILE_ID ASC"
+            )
+            by_name = {name: (st, msg or "") for name, st, msg in cur.fetchall()}
+            assert by_name["760725_001.add.zip"][0] == "COMPLETED"
+            assert by_name["385122_002.add.zip"][0] == "SKIPPED"
+            assert "not a valid XML file" in by_name["385122_002.add.zip"][1]
+            assert by_name["760725_003.del.zip"][0] == "SKIPPED"
+            assert "UNSUPPORTED_FILE_TYPE" in by_name["760725_003.del.zip"][1]
+
+            # Issue 5: tab_scan.COMPLETED_AT was stamped right after scan_and_register, BEFORE
+            # the last file finished processing!
+            cur.execute(
+                "SELECT COMPLETED_AT FROM tab_scan WHERE RUN_ID = %s",
+                (run_id,),
+            )
+            scan_completed_at = cur.fetchone()[0]
+            cur.execute("SELECT MAX(COMPLETED_AT) FROM tab_ftp_files")
+            last_file_completed_at = cur.fetchone()[0]
+            assert scan_completed_at is not None
+            assert scan_completed_at <= last_file_completed_at
+
+            # Issue 4: Insert ALERT_DEDUPE rows (same shape as alerts._record_db_alert_sent)
+            # and verify reporting ignores them completely
+            cur.execute(
+                "INSERT INTO tab_scan "
+                "(STATUS, STARTED_AT, COMPLETED_AT, DISCOVERED, SCHEDULED_COUNT, "
+                "NOTIF_TYPE, NOTIF_STATUS, NOTIF_HASH) "
+                "VALUES ('COMPLETED', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 0, 0, "
+                "'ALERT_DEDUPE', 'SENT', %s)",
+                ("d" * 64,),
+            )
+            conn.commit()
+            cur.close()
+
+        snap = get_status_snapshot(db)
+        assert snap["last_run"] is not None
+        assert snap["last_run"]["run_reference"] == f"RUN-{run_id}"
+        assert snap["last_run"]["files_discovered"] == 3
+
+        metrics_file = write_metrics_snapshot(cfg, db)
+        assert metrics_file is not None
+        metrics = json.loads(metrics_file.read_text(encoding="utf-8"))
+        assert metrics["total_scans"] == 1
+        code, hc = evaluate_healthcheck(cfg, db)
+        assert code in (0, 1)
+        assert hc["criticals"] == []
     finally:
         server.close_all()
         thread.join(timeout=2)

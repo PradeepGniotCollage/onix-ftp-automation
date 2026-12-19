@@ -91,6 +91,7 @@ def is_slot_already_handled(
             cur.execute(
                 f"SELECT STATUS, STARTED_AT FROM {TAB_SCAN} "
                 "WHERE SLOT_DATE = %s AND SLOT_TIME = %s "
+                "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
                 "ORDER BY RUN_ID DESC LIMIT 1",
                 (slot_date.isoformat(), slot_time),
             )
@@ -103,8 +104,8 @@ def is_slot_already_handled(
             if status == "RUNNING":
                 cur.execute(
                     f"SELECT COUNT(*) FROM {TAB_SCAN} "
-                    "WHERE SLOT_DATE = %s AND SLOT_TIME = %s "
-                    "AND STATUS = 'RUNNING' "
+                    "WHERE SLOT_DATE = %s AND SLOT_TIME = %s AND STATUS = 'RUNNING' "
+                    "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
                     "AND STARTED_AT >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)",
                     (slot_date.isoformat(), slot_time, active_window_seconds),
                 )
@@ -132,6 +133,7 @@ def is_notification_suppressed(
                 f"SELECT COUNT(*) FROM {TAB_SCAN} "
                 "WHERE SLOT_DATE = %s AND SLOT_TIME = %s "
                 "AND NOTIF_HASH = %s "
+                "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
                 "AND NOTIF_STATUS IN ('SENT', 'TEST_CAPTURED')",
                 (slot_date.isoformat(), slot_time, fingerprint),
             )
@@ -277,6 +279,81 @@ class ScheduledFtpScanner:
 
                 return slot_date, slot_time
 
+        return self._find_catchup_or_overdue_slot(now)
+
+    def _get_latest_real_scan_age_seconds(self) -> int | None:
+        """Return seconds since latest real COMPLETED/PARTIAL scan (excluding ALERT_DEDUPE)."""
+
+        def _op(conn: Any) -> int | None:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    "SELECT TIMESTAMPDIFF(SECOND, MAX(COALESCE(COMPLETED_AT, STARTED_AT)), "
+                    f"UTC_TIMESTAMP()) FROM {TAB_SCAN} "
+                    "WHERE STATUS IN ('COMPLETED', 'PARTIAL') "
+                    "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE'"
+                )
+                row = cur.fetchone()
+                if row is None or row[0] is None:
+                    return None
+                return int(row[0])
+            finally:
+                cur.close()
+
+        return self.db.run_with_retry(_op, operation_name="latest_real_scan_age")
+
+    def _find_catchup_or_overdue_slot(self, now: datetime) -> tuple[date, str] | None:
+        """Recover missed earlier-today slots or run overdue/startup scan without duplicates."""
+        scan_on_startup = bool(getattr(self.app_cfg.scan_schedule, "scan_on_startup", False))
+        max_interval = int(getattr(self.app_cfg.scan_schedule, "max_scan_interval_seconds", 0))
+        if not scan_on_startup and max_interval <= 0:
+            return None
+
+        today = now.date()
+        now_mono = time.monotonic()
+
+        passed_slots_today: list[str] = []
+        for slot_time in self.app_cfg.scan_schedule.scan_times:
+            hour, minute = (int(p) for p in slot_time.split(":", 1))
+            slot_dt = datetime(today.year, today.month, today.day, hour, minute, tzinfo=self._tz)
+            if now >= slot_dt:
+                passed_slots_today.append(slot_time)
+
+        if scan_on_startup and passed_slots_today:
+            latest_slot = passed_slots_today[-1]
+            slot_key = (today, latest_slot)
+            if (
+                slot_key not in self._executed_slots
+                and self._failed_slot_attempts.get(slot_key, 0) < 6
+                and self._failed_slot_cooldowns.get(slot_key, 0.0) <= now_mono
+                and not is_slot_already_handled(
+                    self.db,
+                    slot_date=today,
+                    slot_time=latest_slot,
+                    active_window_seconds=max(self.app_cfg.ftp.scan_max_seconds * 2, 300),
+                )
+            ):
+                return slot_key
+
+        last_age = self._get_latest_real_scan_age_seconds()
+        need_startup = scan_on_startup and last_age is None
+        need_overdue = max_interval > 0 and (last_age is None or last_age >= max_interval)
+        if not (need_startup or need_overdue):
+            return None
+
+        start_key = (today, "START")
+        if (
+            start_key not in self._executed_slots
+            and self._failed_slot_attempts.get(start_key, 0) < 6
+            and self._failed_slot_cooldowns.get(start_key, 0.0) <= now_mono
+            and not is_slot_already_handled(
+                self.db,
+                slot_date=today,
+                slot_time="START",
+                active_window_seconds=max(self.app_cfg.ftp.scan_max_seconds * 2, 300),
+            )
+        ):
+            return start_key
         return None
 
     def tick(self) -> ScheduledScanOutcome | None:
@@ -304,7 +381,7 @@ class ScheduledFtpScanner:
                     f"FROM {TAB_SCAN} "
                     "WHERE SLOT_DATE IN (%s, %s) "
                     "AND COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE' "
-                    "AND STATUS IN ('COMPLETED', 'PARTIAL') "
+                    "AND STATUS IN ('COMPLETED', 'PARTIAL', 'FAILED') "
                     "AND NOTIF_STATUS = 'FAILED' "
                     "ORDER BY RUN_ID ASC",
                     (today_str, yesterday_str),
@@ -466,7 +543,12 @@ class ScheduledFtpScanner:
                 ftp_directory=self.app_cfg.ftp.remote_dir,
             )
 
-        if notif_type in {"PARTIAL_FAILURE", "SCANNER_FAILURE"}:
+        if notif_type in {
+            "PARTIAL_FAILURE",
+            "SCANNER_FAILURE",
+            "CONNECTION_FAILED",
+            "CRITICAL_ERROR",
+        }:
 
             def _load_run_meta(conn: Any) -> tuple[str | None, str | None, str | None] | None:
                 cur = conn.cursor()
@@ -492,13 +574,27 @@ class ScheduledFtpScanner:
             except Exception:
                 meta = None
             err_detail = (meta[0] if meta and meta[0] else None) or (
-                "Partial or unstable files detected during scheduled FTP scan"
+                f"{notif_type} occurred during scheduled FTP scan"
             )
             scan_time_str = (
                 f"{meta[1]} {meta[2]} {self.app_cfg.scan_schedule.timezone}"
                 if meta and meta[1] and meta[2]
                 else self.current_local_time().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
             )
+            if notif_type == "CONNECTION_FAILED":
+                return build_connection_failure_notification(
+                    scan_time_str=scan_time_str,
+                    ftp_host=self.app_cfg.ftp.host,
+                    ftp_port=self.app_cfg.ftp.port,
+                    failed_operation="FTP connect/login",
+                    error_details=err_detail,
+                )
+            if notif_type == "CRITICAL_ERROR":
+                return build_critical_error_notification(
+                    scan_time_str=scan_time_str,
+                    failed_component="ScheduledFtpScanner",
+                    error_description=err_detail,
+                )
             return build_scanner_condition_failure_notification(
                 scan_time_str=scan_time_str,
                 failed_condition=notif_type,

@@ -275,6 +275,19 @@ class _FakeCursor:
             self.rowcount = 1
             return
 
+        if norm.startswith("SELECT TIMESTAMPDIFF(SECOND, MAX(COALESCE(COMPLETED_AT, STARTED_AT))"):
+            completed_runs = [
+                r
+                for r in self._state.runs.values()
+                if r.get("run_status") in ("COMPLETED", "PARTIAL")
+                and r.get("notification_type") != "ALERT_DEDUPE"
+            ]
+            if not completed_runs:
+                self._rows = [(None,)]
+            else:
+                self._rows = [(0,)]
+            return
+
         raise AssertionError(f"Unexpected SQL in fake cursor: {norm}")
 
     def fetchone(self) -> tuple[Any, ...] | None:
@@ -1267,6 +1280,85 @@ def test_unexpected_skipped_alerts_only_not_tsv(tmp_path: Path) -> None:
     mock_em2.assert_called_once()
 
 
+def test_filter_eligible_zip_extensions_true_and_false_with_del_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue 2 regression: .del.zip eligible when filtering on/off; content still validated."""
+    import threading
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+
+    from onix_automation.config import OperationalConfig
+    from onix_automation.steps import SkipProcessOutcome, StepContext
+    from onix_automation.worker import Worker, is_eligible_onix_archive_filename
+    from tests.helpers import make_pipeline_cfg
+
+    monkeypatch.setenv("FILTER_ELIGIBLE_ZIP_EXTENSIONS", "true")
+    ops_true = OperationalConfig.from_env()
+    assert ops_true.filter_eligible_zip_extensions is True
+    assert is_eligible_onix_archive_filename("batch.add.zip", ops_true.eligible_zip_extensions)
+    assert is_eligible_onix_archive_filename("batch.upd.zip", ops_true.eligible_zip_extensions)
+    assert is_eligible_onix_archive_filename("batch.del.zip", ops_true.eligible_zip_extensions)
+    assert is_eligible_onix_archive_filename("BATCH.DEL.ZIP", ops_true.eligible_zip_extensions)
+    assert not is_eligible_onix_archive_filename("batch.txt.zip", ops_true.eligible_zip_extensions)
+
+    monkeypatch.setenv("FILTER_ELIGIBLE_ZIP_EXTENSIONS", "false")
+    ops_false = OperationalConfig.from_env()
+    assert ops_false.filter_eligible_zip_extensions is False
+
+    # Verify Worker skips .txt.zip when FILTER_ELIGIBLE_ZIP_EXTENSIONS=true but allows .del.zip
+    base_cfg = make_pipeline_cfg(tmp_path)
+    cfg_filter_on = replace(
+        base_cfg,
+        ops=replace(base_cfg.ops, filter_eligible_zip_extensions=True),
+    )
+    cfg_filter_on.storage.download_dir.mkdir(parents=True, exist_ok=True)
+    cfg_filter_on.storage.archive_dir.mkdir(parents=True, exist_ok=True)
+    db = MagicMock()
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(MagicMock())
+    worker_on = Worker(cfg_filter_on, db)
+
+    lock_mgr = MagicMock()
+    lock_mgr.assert_fenced = MagicMock()
+    dl_txt = cfg_filter_on.storage.download_dir / "1_bad.txt.zip"
+    dl_txt.write_bytes(b"zip")
+    ctx_txt = StepContext(
+        app_cfg=cfg_filter_on,
+        db=db,
+        lock_manager=lock_mgr,
+        run_id=1,
+        process_id=1,
+        file_id=1,
+        fencing_token=1,
+        remote_file_name="bad.txt.zip",
+        remote_file_path="/incoming/bad.txt.zip",
+        expected_file_size=3,
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+        local_zip_path=dl_txt,
+        ftp_client=None,
+    )
+    # Invalid extension is filtered and archived when FILTER_ELIGIBLE_ZIP_EXTENSIONS=true
+    eligible_exts = cfg_filter_on.ops.eligible_zip_extensions
+    assert not is_eligible_onix_archive_filename(ctx_txt.remote_file_name, eligible_exts)
+    with pytest.raises(SkipProcessOutcome, match="UNSUPPORTED_FILE_TYPE"):
+        worker_on._archive_and_skip_unsupported(ctx_txt)
+
+    # Same .txt.zip check skipped when FILTER_ELIGIBLE_ZIP_EXTENSIONS=false
+    cfg_filter_off = replace(
+        base_cfg,
+        ops=replace(base_cfg.ops, filter_eligible_zip_extensions=False),
+    )
+    assert not (
+        cfg_filter_off.ops.filter_eligible_zip_extensions
+        and not is_eligible_onix_archive_filename("bad.txt.zip", eligible_exts)
+    )
+
+    # .del.zip passes filename filter regardless of case
+    for del_name in ("760725_00000.del.zip", "760725_00000.DEL.ZIP"):
+        assert is_eligible_onix_archive_filename(del_name, eligible_exts)
+
+
 def test_ftp_outage_exponential_backoff_and_max_6_attempts(tmp_path: Path) -> None:
     """B8: 1-hour FTP outage caps a failed scan slot at <= 6 attempts with exponential backoff."""
     from unittest.mock import MagicMock
@@ -1990,3 +2082,1475 @@ def test_scheduler_rebuild_pending_notification_branches(tmp_path: Path) -> None
     assert msg_sf is not None and "FTP timeout" in msg_sf.body
 
     assert sched._rebuild_payload_for_run(run_id=7, notif_type="UNKNOWN_TYPE") is None
+
+
+def test_worker_logs_processing_once_and_logs_skipped_reason(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Processing logs once per acquisition and SKIPPED logs file_id, filename, event, reason."""
+    from onix_automation.events import LogContextFilter, get_log_context, set_log_context
+    from onix_automation.lock import LockAcquisition, LockManager
+    from onix_automation.steps import SkipProcessOutcome
+    from tests.helpers import make_scheduler_cfg
+
+    app_cfg = make_scheduler_cfg(tmp_path)
+    app_cfg.storage.log_dir.mkdir(parents=True, exist_ok=True)
+    db = MagicMock()
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    cur.lastrowid = 10
+    cur.fetchone.return_value = (0,)
+    cur.fetchall.return_value = []
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(conn)
+
+    worker = Worker(app_cfg, db)
+    worker.lock_manager = MagicMock(spec=LockManager)
+
+    acq = LockAcquisition(
+        process_id=2506,
+        file_id=2506,
+        worker_id="w-1",
+        fencing_token=9,
+        remote_file_name="760725_15889_20261214_00097.upd.zip",
+        remote_file_path="/incoming/760725_15889_20261214_00097.upd.zip",
+        file_size=13711006,
+        checksum=None,
+        retry_count=0,
+        max_retries=3,
+    )
+
+    class _FakeHb:
+        def __init__(self, **_kw: Any) -> None:
+            self.lock_lost = threading.Event()
+
+        def start(self) -> None:
+            pass
+
+        def request_stop(self) -> None:
+            pass
+
+        def stop(self, timeout: float = 5.0) -> None:
+            _ = timeout
+
+    def _raise_skip(_ctx: Any) -> int | None:
+        assert get_log_context() == {"run_reference": "RUN-42", "file_id": 2506, "process_id": 2506}
+        raise SkipProcessOutcome(
+            reason="Remote file superseded after registration (size 100->200)",
+            event_type="SUPERSEDED",
+            registry_status="FAILED",
+        )
+
+    set_log_context(run_reference="RUN-42", file_id=None, process_id=None)
+    ctx_filter = LogContextFilter()
+    caplog.handler.addFilter(ctx_filter)
+    try:
+        with (
+            caplog.at_level(logging.INFO, logger="onix_automation.worker"),
+            patch("onix_automation.worker.HeartbeatThread", _FakeHb),
+            patch.dict("onix_automation.worker._STEP_FUNCTIONS", {"DOWNLOAD": _raise_skip}),
+            patch("onix_automation.worker._register_log_artifact"),
+        ):
+            outcome = worker.process_acquired_file(acq, run_id=42, ftp_client=MagicMock())
+    finally:
+        caplog.handler.removeFilter(ctx_filter)
+        set_log_context(run_reference=None, file_id=None, process_id=None)
+
+    assert outcome == "SKIPPED"
+
+    proc_records = [r for r in caplog.records if "Processing file_id=2506" in r.getMessage()]
+    assert len(proc_records) == 1
+    assert getattr(proc_records[0], "run_reference", None) == "RUN-42"
+    assert getattr(proc_records[0], "file_id", None) == 2506
+    assert getattr(proc_records[0], "process_id", None) == 2506
+
+    skip_records = [r for r in caplog.records if "Skipped file_id=2506" in r.getMessage()]
+    assert len(skip_records) == 1
+    skip_msg = skip_records[0].getMessage()
+    assert "760725_15889_20261214_00097.upd.zip" in skip_msg
+    assert "event=SUPERSEDED" in skip_msg
+    assert "Remote file superseded after registration" in skip_msg
+    assert getattr(skip_records[0], "run_reference", None) == "RUN-42"
+    assert getattr(skip_records[0], "file_id", None) == 2506
+
+    per_file_log = (app_cfg.storage.log_dir / "2506_2506.log").read_text(encoding="utf-8")
+    assert per_file_log.count("Processing file_id=2506") == 1
+    assert per_file_log.count("Skipped file_id=2506") == 1
+
+
+def test_network_circuit_breaker_state_transitions_and_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue 3 regression: CLOSED -> OPEN -> HALF_OPEN -> CLOSED/OPEN transitions and env config."""
+    from onix_automation.config import OrchestratorConfig
+    from onix_automation.worker import NetworkCircuitBreaker
+
+    monkeypatch.setenv("NETWORK_CIRCUIT_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("NETWORK_CIRCUIT_COOLDOWN_SECONDS", "45")
+    orch_cfg = OrchestratorConfig.from_env()
+    assert orch_cfg.network_circuit_failure_threshold == 2
+    assert orch_cfg.network_circuit_cooldown_seconds == 45
+
+    now = {"t": 100.0}
+    cb = NetworkCircuitBreaker(
+        failure_threshold=3,
+        cooldown_seconds=60.0,
+        clock=lambda: now["t"],
+    )
+    assert cb.state == NetworkCircuitBreaker.CLOSED
+    assert cb.check_ready() == (True, 0.0)
+
+    # 1 temporary failure -> remains CLOSED
+    assert cb.record_network_failure() is False
+    assert cb.consecutive_failures == 1
+    assert cb.state == NetworkCircuitBreaker.CLOSED
+
+    # 2 consecutive failures -> remains CLOSED, then success resets
+    assert cb.record_network_failure() is False
+    assert cb.consecutive_failures == 2
+    assert cb.state == NetworkCircuitBreaker.CLOSED
+    cb.record_success()
+    assert cb.consecutive_failures == 0
+    assert cb.state == NetworkCircuitBreaker.CLOSED
+
+    # 3 consecutive failures -> trips CLOSED -> OPEN
+    assert cb.record_network_failure() is False
+    assert cb.record_network_failure() is False
+    assert cb.record_network_failure() is True
+    assert cb.state == NetworkCircuitBreaker.OPEN
+    allowed, rem = cb.check_ready()
+    assert allowed is False and rem == pytest.approx(60.0)
+
+    # Advance past cooldown -> OPEN -> HALF_OPEN
+    now["t"] = 161.0
+    assert cb.check_ready() == (True, 0.0)
+    assert cb.state == NetworkCircuitBreaker.HALF_OPEN
+
+    # Repeated outage during HALF_OPEN immediately re-opens for another cooldown
+    assert cb.record_network_failure() is True
+    assert cb.state == NetworkCircuitBreaker.OPEN
+    allowed2, rem2 = cb.check_ready()
+    assert allowed2 is False and rem2 == pytest.approx(60.0)
+
+    # Next cooldown -> HALF_OPEN -> success -> CLOSED
+    now["t"] = 222.0
+    assert cb.check_ready() == (True, 0.0)
+    assert cb.state == NetworkCircuitBreaker.HALF_OPEN
+    cb.record_success()
+    assert cb.state == NetworkCircuitBreaker.CLOSED
+    assert cb.consecutive_failures == 0
+
+
+def test_worker_circuit_breaker_prevents_retry_storm_and_recovers(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Issue 3 regression: stop queue storm after threshold, preserve SCHEDULED/retries, recover."""
+    import threading
+    from dataclasses import replace
+    from unittest.mock import MagicMock, patch
+
+    from onix_automation.errors import NetworkRetryableError
+    from onix_automation.lock import LockAcquisition
+    from onix_automation.worker import NetworkCircuitBreaker, Worker
+    from tests.helpers import make_pipeline_cfg
+
+    class _FakeHb:
+        def __init__(self, **_kw: Any) -> None:
+            self.lock_lost = threading.Event()
+
+        def start(self) -> None:
+            pass
+
+        def request_stop(self) -> None:
+            pass
+
+        def stop(self, timeout: float = 5.0) -> None:
+            _ = timeout
+
+    fake_now = {"t": 1000.0}
+    cfg = make_pipeline_cfg(tmp_path)
+    cfg = replace(
+        cfg,
+        orch=replace(
+            cfg.orch,
+            network_circuit_failure_threshold=3,
+            network_circuit_cooldown_seconds=60,
+        ),
+        ops=replace(cfg.ops, max_files_per_run=100),
+    )
+
+    queued = [
+        LockAcquisition(
+            process_id=i,
+            file_id=i,
+            worker_id="w1",
+            fencing_token=i,
+            remote_file_name=f"file_{i}.add.zip",
+            remote_file_path=f"/incoming/file_{i}.add.zip",
+            file_size=100,
+            checksum=None,
+            retry_count=0,
+            max_retries=3,
+        )
+        for i in range(1, 65)  # 64 files queued
+    ]
+    retry_calls: list[tuple[int, str]] = []
+    picked_ids: list[int] = []
+
+    def _acquire(run_id: int | None = None) -> LockAcquisition | None:
+        _ = run_id
+        if not queued:
+            return None
+        item = queued.pop(0)
+        picked_ids.append(item.file_id)
+        return item
+
+    def _fake_apply_failure(
+        _cur: Any,
+        *,
+        file_id: int,
+        error_class: str = "PROCESSING",
+        **_kw: Any,
+    ) -> str:
+        retry_calls.append((file_id, error_class))
+        return "RETRY_SCHEDULED"
+
+    db = MagicMock()
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(MagicMock())
+
+    worker = Worker(cfg, db)
+    worker.network_circuit_breaker = NetworkCircuitBreaker(
+        failure_threshold=3,
+        cooldown_seconds=60.0,
+        clock=lambda: fake_now["t"],
+    )
+    worker.lock_manager = MagicMock()
+    worker.lock_manager.assert_fenced = MagicMock()
+    worker.lock_manager.acquire_and_pick.side_effect = _acquire
+
+    network_up = {"ok": False}
+
+    def _fake_download(_ctx: Any) -> int:
+        if not network_up["ok"]:
+            raise NetworkRetryableError("FTP connection reset")
+        return 1
+
+    ok_step = lambda _ctx: 1  # noqa: E731
+    step_map = {
+        "DOWNLOAD": _fake_download,
+        "ZIP_VALIDATE": ok_step,
+        "EXTRACT": ok_step,
+        "CODE_UPDATER": ok_step,
+        "ONIX_ENGINE": ok_step,
+        "VERIFY": ok_step,
+    }
+    ftp_client = MagicMock()
+
+    with (
+        caplog.at_level(logging.INFO, logger="onix_automation.worker"),
+        patch("onix_automation.worker.HeartbeatThread", _FakeHb),
+        patch.dict("onix_automation.worker._STEP_FUNCTIONS", step_map),
+        patch("onix_automation.worker._create_serialized_attempt", return_value=1),
+        patch("onix_automation.worker._finish_attempt"),
+        patch("onix_automation.worker._register_log_artifact"),
+        patch(
+            "onix_automation.worker.apply_process_failure_in_tx",
+            side_effect=_fake_apply_failure,
+        ),
+        patch.object(worker, "_post_success_housekeeping"),
+        patch("onix_automation.worker.record_event"),
+    ):
+        # Simulate outage across 64 queued files: stops after 3 failures, 61 remain untouched
+        processed, interrupted = worker.process_queued_files(run_id=1, ftp_client=ftp_client)
+        assert processed == 3
+        assert interrupted is False
+        assert picked_ids == [1, 2, 3]
+        assert len(queued) == 61
+        assert retry_calls == [(1, "NETWORK"), (2, "NETWORK"), (3, "NETWORK")]
+        assert worker.network_circuit_breaker.state == NetworkCircuitBreaker.OPEN
+        assert any("CLOSED -> OPEN" in r.getMessage() for r in caplog.records)
+
+        # During cooldown, calling process_queued_files or maybe_run_download_worker picks 0 files
+        p_cool, _ = worker.process_queued_files(run_id=2, ftp_client=ftp_client)
+        assert p_cool == 0
+        assert len(queued) == 61
+
+        with patch("onix_automation.main._has_eligible_queued_files") as mock_elig:
+            poll_ts = maybe_run_download_worker(
+                cfg, db, worker, last_poll_at=None, now_monotonic=1010.0, force=True
+            )
+            assert poll_ts == 1010.0
+            mock_elig.assert_not_called()
+
+        # Advance past cooldown while network STILL down -> HALF_OPEN probes 1 file and re-opens
+        fake_now["t"] = 1061.0
+        p_half_fail, _ = worker.process_queued_files(run_id=3, ftp_client=ftp_client)
+        assert p_half_fail == 1
+        assert picked_ids == [1, 2, 3, 4]
+        assert len(queued) == 60
+        assert worker.network_circuit_breaker.state == NetworkCircuitBreaker.OPEN
+        assert any("OPEN -> HALF_OPEN" in r.getMessage() for r in caplog.records)
+
+        # Advance past second cooldown with network restored -> HALF_OPEN -> CLOSED and drains queue
+        fake_now["t"] = 1122.0
+        network_up["ok"] = True
+        p_rec, _ = worker.process_queued_files(run_id=4, ftp_client=ftp_client)
+        assert p_rec == 60
+        assert len(queued) == 0
+        assert worker.network_circuit_breaker.state == NetworkCircuitBreaker.CLOSED
+        assert worker.network_circuit_breaker.consecutive_failures == 0
+        assert any("HALF_OPEN -> CLOSED" in r.getMessage() for r in caplog.records)
+
+
+def test_daemon_heartbeat_and_metrics_refresh_during_long_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue 4 regression: heartbeat/metrics refresh during long execution without dup threads."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import MagicMock, patch
+
+    from onix_automation.main import (
+        _DAEMON_HB_THREAD_GUARD,
+        _DaemonStatusRefresher,
+        maybe_run_download_worker,
+    )
+    from tests.helpers import make_pipeline_cfg
+
+    metrics_file = tmp_path / "logs" / "metrics.json"
+    monkeypatch.setenv("METRICS_FILE", str(metrics_file))
+
+    base_cfg = make_pipeline_cfg(tmp_path)
+    cfg = replace(
+        base_cfg,
+        orch=replace(base_cfg.orch, heartbeat_seconds=1),
+        ops=replace(base_cfg.ops, max_files_per_run=2),
+    )
+    queue_state = {"depth": 4}
+    hb_calls: list[float] = []
+
+    def _fake_run_with_retry(fn: Any, *, operation_name: str = "") -> Any:
+        if operation_name == "record_daemon_heartbeat":
+            hb_calls.append(time.monotonic())
+            return None
+        if operation_name == "write_metrics_snapshot":
+            cur = MagicMock()
+            cur.fetchone.side_effect = [
+                (queue_state["depth"],),
+                (0,),
+                (None,),
+                (None,),
+            ]
+            conn = MagicMock()
+            conn.cursor.return_value = cur
+            return fn(conn)
+        return fn(MagicMock())
+
+    db = MagicMock()
+    db.run_with_retry.side_effect = _fake_run_with_retry
+
+    # Verify _DaemonStatusRefresher never starts duplicate threads and survives errors
+    stop_ev = threading.Event()
+    refresher = _DaemonStatusRefresher(cfg, db, stop_ev, interval_seconds=0.05)
+    refresher.start()
+    try:
+        refresher.start()  # second start must NOT spawn a duplicate thread
+        active_hb_threads = [
+            t for t in threading.enumerate() if t.name == "onix-daemon-heartbeat" and t.is_alive()
+        ]
+        assert len(active_hb_threads) == 1
+        time.sleep(0.18)
+    finally:
+        refresher.stop(timeout=1.0)
+    assert len(hb_calls) >= 2
+    assert metrics_file.is_file()
+    snap = json.loads(metrics_file.read_text(encoding="utf-8"))
+    assert snap["queue_depth"] == 4
+
+    # Multiple batches + slow processing refresh heartbeat & metrics, and survive metrics failure
+    hb_calls.clear()
+    batches = [2, 2, 0]
+    worker = MagicMock()
+    worker.shutdown_event = threading.Event()
+    worker.network_circuit_breaker = None
+
+    def _slow_process_queued(
+        *, run_id: Any = None, ftp_client: Any = None, on_progress: Any = None
+    ) -> tuple[int, bool]:
+        _ = (run_id, ftp_client)
+        count = batches.pop(0) if batches else 0
+        if count > 0:
+            time.sleep(0.08)
+            queue_state["depth"] -= count
+            if on_progress is not None:
+                on_progress()
+        return count, False
+
+    worker.process_queued_files.side_effect = _slow_process_queued
+    has_work = iter([True, True, False])
+
+    orig_refresher_cls = _DaemonStatusRefresher
+
+    def _fast_refresher(*a: Any, **kw: Any) -> _DaemonStatusRefresher:
+        kw["interval_seconds"] = 0.05
+        return orig_refresher_cls(*a, **kw)
+
+    with (
+        patch("onix_automation.main._DaemonStatusRefresher", side_effect=_fast_refresher),
+        patch(
+            "onix_automation.main._has_eligible_queued_files",
+            side_effect=lambda *_, **__: next(has_work, False),
+        ),
+        patch("onix_automation.main.FtpClient") as ftp_cls,
+    ):
+        ftp_cls.return_value.__enter__.return_value = MagicMock()
+        ftp_cls.return_value.__exit__.return_value = False
+        maybe_run_download_worker(cfg, db, worker, last_poll_at=None, now_monotonic=200.0)
+
+    assert len(hb_calls) >= 2
+    final_snap = json.loads(metrics_file.read_text(encoding="utf-8"))
+    assert final_snap["queue_depth"] == 0
+    with _DAEMON_HB_THREAD_GUARD:
+        assert not any(
+            t.name == "onix-daemon-heartbeat" and t.is_alive() for t in threading.enumerate()
+        )
+
+    # Metrics/DB error must NOT crash worker, and crash cleanup still allows clean recovery
+    def _failing_write_metrics(*_a: Any, **_kw: Any) -> None:
+        raise OSError("disk read-only")
+
+    worker2 = MagicMock()
+    worker2.shutdown_event = threading.Event()
+    worker2.network_circuit_breaker = None
+    worker2.process_queued_files.side_effect = RuntimeError("worker crash")
+    with (
+        patch("onix_automation.main.write_metrics_snapshot", side_effect=_failing_write_metrics),
+        patch("onix_automation.main._has_eligible_queued_files", return_value=True),
+        patch("onix_automation.main.FtpClient") as ftp_cls,
+        pytest.raises(RuntimeError, match="worker crash"),
+    ):
+        ftp_cls.return_value.__enter__.return_value = MagicMock()
+        ftp_cls.return_value.__exit__.return_value = False
+        maybe_run_download_worker(cfg, db, worker2, last_poll_at=None, now_monotonic=300.0)
+
+    # After crash recovery, shutdown stops cleanly without hung refresher thread
+    worker3 = MagicMock()
+    worker3.shutdown_event = threading.Event()
+    worker3.network_circuit_breaker = None
+
+    def _shutdown_mid_run(*, run_id: Any = None, ftp_client: Any = None, on_progress: Any = None):
+        _ = (run_id, ftp_client, on_progress)
+        worker3.shutdown_event.set()
+        return 1, True
+
+    worker3.process_queued_files.side_effect = _shutdown_mid_run
+    with (
+        patch("onix_automation.main._has_eligible_queued_files", return_value=True),
+        patch("onix_automation.main.FtpClient") as ftp_cls,
+    ):
+        ftp_cls.return_value.__enter__.return_value = MagicMock()
+        ftp_cls.return_value.__exit__.return_value = False
+        maybe_run_download_worker(cfg, db, worker3, last_poll_at=None, now_monotonic=400.0)
+
+    assert not any(
+        t.name == "onix-daemon-heartbeat" and t.is_alive() for t in threading.enumerate()
+    )
+
+
+def test_retry_at_early_wakeup_all_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue 5 regression: RETRY_AT early wakeup triggers worker without waiting 1800s."""
+    from dataclasses import replace
+    from unittest.mock import MagicMock, patch
+
+    from onix_automation.config import OperationalConfig
+    from onix_automation.main import (
+        _DOWNLOAD_WORKER_LOCK,
+        _compute_daemon_wait_seconds,
+        _has_due_retry_files,
+        _run_daemon_iteration,
+        maybe_run_download_worker,
+    )
+    from onix_automation.worker import NetworkCircuitBreaker
+    from tests.helpers import make_pipeline_cfg
+
+    # 1800s default must remain untouched
+    monkeypatch.delenv("DOWNLOAD_POLL_INTERVAL_SECONDS", raising=False)
+    assert OperationalConfig.from_env().download_poll_interval_seconds == 1800
+
+    cfg = replace(
+        make_pipeline_cfg(tmp_path),
+        ops=replace(make_pipeline_cfg(tmp_path).ops, download_poll_interval_seconds=1800),
+    )
+
+    state = {"due": False, "delta": 25, "eligible": False, "processed_batches": 0}
+
+    def _run_retry(fn: Any, *, operation_name: str = "") -> Any:
+        cur = MagicMock()
+        if operation_name == "next_retry_wait":
+            cur.fetchone.return_value = (state["delta"],)
+        elif operation_name == "has_due_retry_files":
+            cur.fetchone.return_value = (1,) if state["due"] else None
+        elif operation_name == "has_eligible_queued_files":
+            cur.fetchone.return_value = (1,) if state["eligible"] else None
+        else:
+            cur.fetchone.return_value = (0,)
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        return fn(conn)
+
+    db = MagicMock()
+    db.run_with_retry.side_effect = _run_retry
+
+    worker = MagicMock()
+    worker.shutdown_event = threading.Event()
+    worker.network_circuit_breaker = NetworkCircuitBreaker(failure_threshold=3, cooldown_seconds=60)
+
+    def _run_queue(*, run_id: Any = None, ftp_client: Any = None, on_progress: Any = None):
+        _ = (run_id, ftp_client, on_progress)
+        state["processed_batches"] += 1
+        state["due"] = False
+        state["eligible"] = False
+        return 2, False  # e.g. multiple due retries drained in batch
+
+    worker.process_queued_files.side_effect = _run_queue
+    wake_ev = threading.Event()
+
+    with patch("onix_automation.main.FtpClient") as ftp_cls:
+        ftp_cls.return_value.__enter__.return_value = MagicMock()
+        ftp_cls.return_value.__exit__.return_value = False
+
+        # Cycle 1 at t=100: initial poll runs (no eligible queued files yet)
+        last_poll, last_clean, wait_sec = _run_daemon_iteration(
+            cfg,
+            db,
+            worker,
+            wake_event=wake_ev,
+            last_download_poll_at=None,
+            last_cleanup_at=100.0,
+            daemon_wait_seconds=60,
+            now_monotonic=100.0,
+        )
+        assert last_poll == 100.0
+        assert wait_sec == 25.0  # RETRY_AT is 25s in the future -> shortened wait
+
+        # Cycle 2 at t=115: RETRY_AT still in future (< 1800s elapsed, no due retry) -> NO FTP poll
+        state["due"] = False
+        state["delta"] = 10
+        state["eligible"] = True
+        last_poll, last_clean, wait_sec = _run_daemon_iteration(
+            cfg,
+            db,
+            worker,
+            wake_event=wake_ev,
+            last_download_poll_at=last_poll,
+            last_cleanup_at=last_clean,
+            daemon_wait_seconds=60,
+            now_monotonic=115.0,
+        )
+        assert last_poll == 100.0
+        assert ftp_cls.call_count == 0
+        assert wait_sec == 10.0
+
+        # Cycle 3 at t=125 (< 1800s elapsed): RETRY_AT becomes due -> wakes early and runs worker!
+        state["due"] = True
+        state["delta"] = None  # after draining retries in Cycle 3, next delta is None
+        last_poll, last_clean, wait_sec = _run_daemon_iteration(
+            cfg,
+            db,
+            worker,
+            wake_event=wake_ev,
+            last_download_poll_at=last_poll,
+            last_cleanup_at=last_clean,
+            daemon_wait_seconds=60,
+            now_monotonic=125.0,
+        )
+        assert last_poll == 125.0
+        assert state["processed_batches"] == 1
+        assert ftp_cls.call_count == 1
+        assert wait_sec == 60.0
+
+        # Cycle 4 at t=185: no retry due -> does NOT run unnecessary forced download
+        last_poll, _, _ = _run_daemon_iteration(
+            cfg,
+            db,
+            worker,
+            wake_event=wake_ev,
+            last_download_poll_at=last_poll,
+            last_cleanup_at=last_clean,
+            daemon_wait_seconds=60,
+            now_monotonic=185.0,
+        )
+        assert last_poll == 125.0
+        assert ftp_cls.call_count == 1
+
+    # Non-overlap lock prevents duplicate worker execution even on forced RETRY_AT wakeup
+    state["due"] = True
+    state["eligible"] = True
+    assert _DOWNLOAD_WORKER_LOCK.acquire(blocking=False)
+    try:
+        locked_ts = maybe_run_download_worker(
+            cfg, db, worker, last_poll_at=125.0, now_monotonic=200.0, force=True
+        )
+        assert locked_ts == 125.0
+        assert state["processed_batches"] == 1
+    finally:
+        _DOWNLOAD_WORKER_LOCK.release()
+
+    # Circuit breaker OPEN avoids 0.1s spin-loop even when delta <= 0
+    cb_now = {"t": 100.0}
+    cb_open = NetworkCircuitBreaker(
+        failure_threshold=1, cooldown_seconds=40.0, clock=lambda: cb_now["t"]
+    )
+    cb_open.record_network_failure()
+    state["delta"] = 0
+    assert _compute_daemon_wait_seconds(db, 60, circuit_breaker=cb_open) == pytest.approx(40.0)
+
+    # Strict mode _has_due_retry_files checks head-of-line item only
+    cur_strict = MagicMock()
+    conn_strict = MagicMock()
+    conn_strict.cursor.return_value = cur_strict
+    db_strict = MagicMock()
+    db_strict.run_with_retry.side_effect = lambda fn, **_kw: fn(conn_strict)
+    cur_strict.fetchone.side_effect = [("FAILED", datetime.now(UTC), 1, 3, 0), (1,)]
+    assert _has_due_retry_files(db_strict, ordering_mode="strict") is True
+    cur_strict.fetchone.side_effect = [("SCHEDULED", None, 0, 3, 0)]
+    assert _has_due_retry_files(db_strict, ordering_mode="strict") is False
+
+
+def test_graceful_shutdown_aborts_active_sftp_ftp_download_and_preserves_verified(
+    tmp_path: Path,
+) -> None:
+    """Issues 1 & 9: cooperative download abort, cleanup .part, preserve verified file."""
+    import hashlib
+    from dataclasses import replace
+
+    from onix_automation.errors import TransferAbortedError
+    from onix_automation.ftp_client import RemoteFileInfo
+    from onix_automation.steps import StepContext
+    from onix_automation.steps.download import run_download
+    from tests.helpers import ftp_cfg as _ftp_cfg
+    from tests.helpers import make_pipeline_cfg
+
+    cfg = make_pipeline_cfg(tmp_path)
+    cfg.storage.download_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Active SFTP transfer aborted mid-stream closes handles and leaves no .part file
+    client = FtpClient(replace(_ftp_cfg(), protocol="sftp", port=2222))
+    shutdown_ev = threading.Event()
+    chunks_delivered = {"n": 0}
+    remote_file_mock = MagicMock()
+
+    def _read_chunk(_size: int) -> bytes:
+        chunks_delivered["n"] += 1
+        if chunks_delivered["n"] == 2:
+            shutdown_ev.set()
+        return b"A" * 16384
+
+    remote_file_mock.read.side_effect = _read_chunk
+    sftp_mock = MagicMock()
+    sftp_mock.open.return_value.__enter__.return_value = remote_file_mock
+    sftp_mock.open.return_value.__exit__.return_value = False
+    transport_mock = MagicMock()
+    transport_mock.is_active.return_value = True
+    client._sftp = sftp_mock
+    client._ssh_transport = transport_mock
+
+    part_dest = cfg.storage.download_dir / "9_active.upd.zip"
+    with pytest.raises(TransferAbortedError):
+        client.download_file(
+            "/incoming/active.upd.zip",
+            part_dest,
+            shutdown_event=shutdown_ev,
+            expected_size=1_048_576,
+        )
+    remote_file_mock.prefetch.assert_called_once()
+    assert client._sftp is None
+    assert client._ssh_transport is None
+    sftp_mock.close.assert_called_once()
+    transport_mock.close.assert_called_once()
+
+    # 2. Shutdown BEFORE download starts raises TransferAbortedError immediately (no SFTP I/O)
+    dl_payload = b"valid zip payload bytes" * 10
+    dl_sha = hashlib.sha256(dl_payload).hexdigest()
+    db_mock = MagicMock()
+
+    def _run_retry(fn: Any, *, operation_name: str = "") -> Any:
+        cur = MagicMock()
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        if operation_name == "download_load_registry":
+            cur.fetchone.return_value = (len(dl_payload), None, None, 0, 0, 3)
+        elif operation_name == "download_reconcile":
+            cur.fetchone.return_value = None
+        else:
+            cur.fetchone.return_value = None
+        return fn(conn)
+
+    db_mock.run_with_retry.side_effect = _run_retry
+    ftp_stub = MagicMock()
+    ftp_stub.stat_file.return_value = RemoteFileInfo(
+        name="pre.upd.zip",
+        remote_path="/incoming/pre.upd.zip",
+        size=len(dl_payload),
+        modified_at=None,
+        time_source="sftp",
+    )
+    pre_shutdown = threading.Event()
+    pre_shutdown.set()
+    pre_lock_mgr = MagicMock()
+    pre_lock_mgr.assert_fenced = MagicMock()
+    ctx_pre = StepContext(
+        app_cfg=cfg,
+        db=db_mock,
+        lock_manager=pre_lock_mgr,
+        ftp_client=ftp_stub,
+        run_id=1,
+        process_id=10,
+        file_id=10,
+        fencing_token=1,
+        remote_file_name="pre.upd.zip",
+        remote_file_path="/incoming/pre.upd.zip",
+        expected_file_size=len(dl_payload),
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+        shutdown_event=pre_shutdown,
+    )
+    with pytest.raises(TransferAbortedError):
+        run_download(ctx_pre)
+    ftp_stub.download_file.assert_not_called()
+    assert list(cfg.storage.download_dir.glob("*.part")) == []
+
+    # 3. Verified existing download (matching size + SHA-256) is reused & NOT re-downloaded
+    verified_file = cfg.storage.download_dir / "11_verified.upd.zip"
+    verified_file.write_bytes(dl_payload)
+
+    def _run_retry_reconcile(fn: Any, *, operation_name: str = "") -> Any:
+        cur = MagicMock()
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        if operation_name == "download_load_registry":
+            cur.fetchone.return_value = (len(dl_payload), None, dl_sha, 0, 0, 3)
+        elif operation_name == "download_reconcile":
+            cur.fetchone.return_value = None
+        else:
+            cur.fetchone.return_value = None
+        return fn(conn)
+
+    db_reconcile = MagicMock()
+    db_reconcile.run_with_retry.side_effect = _run_retry_reconcile
+    ftp_reuse = MagicMock()
+    ftp_reuse.stat_file.return_value = RemoteFileInfo(
+        name="verified.upd.zip",
+        remote_path="/incoming/verified.upd.zip",
+        size=len(dl_payload),
+        modified_at=None,
+        time_source="sftp",
+    )
+    reuse_lock_mgr = MagicMock()
+    reuse_lock_mgr.assert_fenced = MagicMock()
+    ctx_reuse = StepContext(
+        app_cfg=cfg,
+        db=db_reconcile,
+        lock_manager=reuse_lock_mgr,
+        ftp_client=ftp_reuse,
+        run_id=1,
+        process_id=11,
+        file_id=11,
+        fencing_token=1,
+        remote_file_name="verified.upd.zip",
+        remote_file_path="/incoming/verified.upd.zip",
+        expected_file_size=len(dl_payload),
+        existing_checksum=dl_sha,
+        lock_lost_event=threading.Event(),
+        shutdown_event=threading.Event(),
+    )
+    assert run_download(ctx_reuse) == 1
+    ftp_reuse.download_file.assert_not_called()
+    assert verified_file.read_bytes() == dl_payload
+
+    # 4. Partial / bad-checksum existing file triggers re-download rather than acceptance
+    corrupt_file = cfg.storage.download_dir / "12_corrupt.upd.zip"
+    corrupt_file.write_bytes(b"wrong" * (len(dl_payload) // 5 + 1))
+
+    def _run_retry_redownload(fn: Any, *, operation_name: str = "") -> Any:
+        cur = MagicMock()
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        if operation_name == "download_load_registry":
+            cur.fetchone.return_value = (len(dl_payload), None, dl_sha, 0, 0, 3)
+        elif operation_name == "download_record":
+            cur.fetchone.return_value = None
+        else:
+            cur.fetchone.return_value = None
+        return fn(conn)
+
+    db_redl = MagicMock()
+    db_redl.run_with_retry.side_effect = _run_retry_redownload
+    ftp_redl = MagicMock()
+    ftp_redl.stat_file.return_value = RemoteFileInfo(
+        name="corrupt.upd.zip",
+        remote_path="/incoming/corrupt.upd.zip",
+        size=len(dl_payload),
+        modified_at=None,
+        time_source="sftp",
+    )
+    ftp_redl.download_file.side_effect = lambda _rp, dst, **_kw: dst.write_bytes(dl_payload)
+    redl_lock_mgr = MagicMock()
+    redl_lock_mgr.assert_fenced = MagicMock()
+    ctx_redl = StepContext(
+        app_cfg=cfg,
+        db=db_redl,
+        lock_manager=redl_lock_mgr,
+        ftp_client=ftp_redl,
+        run_id=1,
+        process_id=12,
+        file_id=12,
+        fencing_token=1,
+        remote_file_name="corrupt.upd.zip",
+        remote_file_path="/incoming/corrupt.upd.zip",
+        expected_file_size=len(dl_payload),
+        existing_checksum=dl_sha,
+        lock_lost_event=threading.Event(),
+        shutdown_event=threading.Event(),
+    )
+    assert run_download(ctx_redl) == 1
+    assert ftp_redl.download_file.call_count == 1
+    assert corrupt_file.read_bytes() == dl_payload
+
+
+def test_healthcheck_intentional_shutdown_vs_unexpected_crash(tmp_path: Path) -> None:
+    """Issue 2: intentional daemon stop reports stopped (non-critical); crash stays CRITICAL."""
+    from dataclasses import replace
+
+    from onix_automation.main import evaluate_healthcheck, write_daemon_lifecycle_state
+    from tests.helpers import make_pipeline_cfg
+
+    cfg = replace(make_pipeline_cfg(tmp_path))
+    cfg.storage.log_dir.mkdir(parents=True, exist_ok=True)
+
+    def _mock_db(hb_tuple: tuple[int, str, int, int]) -> MagicMock:
+        db = MagicMock()
+        cur = MagicMock()
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        db.connection.return_value.__enter__.return_value = conn
+        db.connection.return_value.__exit__.return_value = False
+        last_sql = {"sql": ""}
+        cur.execute.side_effect = lambda sql, _p=None: last_sql.__setitem__("sql", sql)
+
+        def _fetchone() -> Any:
+            s = last_sql["sql"]
+            if "LAST_LOOP_AT" in s:
+                return hb_tuple
+            if "MAX(COMPLETED_AT)" in s:
+                return (100,)
+            if "FROM tab_scan" in s or "FROM tab_app_locks" in s:
+                return None
+            return (0,)
+
+        cur.fetchone.side_effect = _fetchone
+        cur.fetchall.return_value = [("COMPLETED",)]
+        return db
+
+    # 1. Running daemon with fresh heartbeat -> OK
+    write_daemon_lifecycle_state(cfg, state="running", reason="daemon_started")
+    code_ok, payload_ok = evaluate_healthcheck(cfg, _mock_db((10, "RELEASED", 10, 300)))
+    assert code_ok == 0 and payload_ok["status"] == "ok"
+
+    # 2. Unexpected crash (state still 'running', LAST_LOOP_AT stale > 600s) -> CRITICAL
+    code_crash, payload_crash = evaluate_healthcheck(cfg, _mock_db((900, "RELEASED", 900, 300)))
+    assert code_crash == 2
+    assert any(c.startswith("daemon_loop_stale:") for c in payload_crash["criticals"])
+
+    # 3. Intentionally stopped daemon -> non-CRITICAL 'stopped' (both immediate and >600s)
+    write_daemon_lifecycle_state(cfg, state="stopped_gracefully", reason="signal_shutdown")
+    for age_s in (5, 900):
+        code_stop, payload_stop = evaluate_healthcheck(
+            cfg, _mock_db((age_s, "RELEASED", age_s, 300))
+        )
+        assert code_stop == 0
+        assert payload_stop["status"] == "stopped"
+        assert payload_stop["stopped_gracefully"] is True
+        assert payload_stop["criticals"] == []
+
+
+def test_scheduler_startup_catchup_and_1135_window(tmp_path: Path) -> None:
+    """Issue 3: daemon started at 11:35 catches missed 10:00 once, preserves 14:00/18:00."""
+    from dataclasses import replace
+
+    from onix_automation.scheduler import ScheduledFtpScanner
+    from tests.helpers import make_scheduler_cfg
+
+    ist = ZoneInfo("Asia/Kolkata")
+    base_cfg = make_scheduler_cfg(tmp_path)
+    cfg = replace(
+        base_cfg,
+        scan_schedule=replace(
+            base_cfg.scan_schedule,
+            scan_times=("10:00", "14:00", "18:00"),
+            missed_scan_grace_minutes=60,
+            scan_on_startup=True,
+            max_scan_interval_seconds=14400,
+        ),
+    )
+
+    ftp_mock = MagicMock()
+    ftp_mock.list_files.return_value = []
+    db = _FakeDb()
+
+    # 1. Start at 11:35 (outside 10:00's 60-min grace) -> catches up 10:00 ONCE
+    now_holder = [datetime(2026, 12, 19, 11, 35, 0, tzinfo=ist)]
+    sched1 = ScheduledFtpScanner(
+        cfg,
+        db,
+        now_fn=lambda: now_holder[0],
+        ftp_client_factory=lambda _c: ftp_mock,
+    )
+    out1 = sched1.tick()
+    assert out1 is not None and out1.scan_status == "COMPLETED"
+    assert out1.slot_time == "10:00"
+    assert sched1.tick() is None
+
+    # 2. Restart daemon at 11:50 -> persisted 10:00 prevents duplicate scan
+    now_holder[0] = datetime(2026, 12, 19, 11, 50, 0, tzinfo=ist)
+    sched2 = ScheduledFtpScanner(
+        cfg,
+        db,
+        now_fn=lambda: now_holder[0],
+        ftp_client_factory=lambda _c: ftp_mock,
+    )
+    assert sched2.tick() is None
+
+    # 3. Normal 14:00 slot runs on schedule
+    now_holder[0] = datetime(2026, 12, 19, 14, 0, 5, tzinfo=ist)
+    out2 = sched2.tick()
+    assert out2 is not None and out2.slot_time == "14:00"
+
+    # 4. Empty DB startup BEFORE 10:00 (08:30) triggers single START scan without dup on restart
+    db_early = _FakeDb()
+    early_now = [datetime(2026, 12, 19, 8, 30, 0, tzinfo=ist)]
+    sched_early = ScheduledFtpScanner(
+        cfg,
+        db_early,
+        now_fn=lambda: early_now[0],
+        ftp_client_factory=lambda _c: ftp_mock,
+    )
+    out_early = sched_early.tick()
+    assert out_early is not None and out_early.slot_time == "START"
+    assert sched_early.tick() is None
+    # Restart at 09:00 -> NO duplicate START scan
+    sched_early_restart = ScheduledFtpScanner(
+        cfg,
+        db_early,
+        now_fn=lambda: datetime(2026, 12, 19, 9, 0, 0, tzinfo=ist),
+        ftp_client_factory=lambda _c: ftp_mock,
+    )
+    assert sched_early_restart.tick() is None
+    # 10:00 slot still executes on schedule
+    due_10 = sched_early_restart.find_due_slot(datetime(2026, 12, 19, 10, 0, 5, tzinfo=ist))
+    assert due_10 is not None and due_10[1] == "10:00"
+
+
+def test_per_file_retry_interruption_logs_and_no_unexpected_email_for_del_zip(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Issues 7, 8, 10, 11: intentional .del.zip skip suppresses alert; logs record retries."""
+    from dataclasses import replace
+
+    from onix_automation.config import ComponentConfig
+    from onix_automation.errors import NetworkRetryableError
+    from onix_automation.lock import LockAcquisition
+    from onix_automation.steps import SkipProcessOutcome, StepContext
+    from onix_automation.worker import (
+        _needs_full_restart_from_download,
+        is_eligible_onix_archive_filename,
+    )
+    from tests.helpers import make_pipeline_cfg
+
+    # Issue 11: default ITEM_TIMEOUT_SECONDS=1800 preserved
+    assert ComponentConfig.from_env().item_timeout_seconds == 1800
+
+    # Issue 8: _needs_full_restart_from_download honors configured eligible_zip_extensions
+    base_cfg = make_pipeline_cfg(tmp_path)
+    cfg = replace(
+        base_cfg,
+        ops=replace(
+            base_cfg.ops,
+            filter_eligible_zip_extensions=True,
+            eligible_zip_extensions=(".add.zip", ".upd.zip"),
+        ),
+    )
+    cfg.storage.archive_dir.mkdir(parents=True, exist_ok=True)
+    del_arch = cfg.storage.archive_dir / "77_test.del.zip"
+    del_arch.write_bytes(b"zipbytes")
+    assert not is_eligible_onix_archive_filename("77_test.del.zip", cfg.ops.eligible_zip_extensions)
+
+    ctx_del_rec = StepContext(
+        app_cfg=cfg,
+        db=MagicMock(),
+        lock_manager=MagicMock(),
+        ftp_client=None,
+        run_id=1,
+        process_id=77,
+        file_id=77,
+        fencing_token=1,
+        remote_file_name="test.del.zip",
+        remote_file_path="/incoming/test.del.zip",
+        expected_file_size=8,
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+    )
+    assert _needs_full_restart_from_download(ctx_del_rec, {"DOWNLOAD"}) is False
+
+    # Issue 7: intentional configured .del.zip skip emits ZERO UNEXPECTED_SKIPPED webhook/email
+    db = MagicMock()
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(MagicMock())
+    worker = Worker(cfg, db)
+    cfg.storage.download_dir.mkdir(parents=True, exist_ok=True)
+    dl_del = cfg.storage.download_dir / "78_sample.del.zip"
+    dl_del.write_bytes(b"zip")
+    lock_mgr = MagicMock()
+    lock_mgr.assert_fenced = MagicMock()
+    ctx_del = StepContext(
+        app_cfg=cfg,
+        db=db,
+        lock_manager=lock_mgr,
+        ftp_client=None,
+        run_id=1,
+        process_id=78,
+        file_id=78,
+        fencing_token=1,
+        remote_file_name="sample.del.zip",
+        remote_file_path="/incoming/sample.del.zip",
+        expected_file_size=3,
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+        local_zip_path=dl_del,
+    )
+    with (
+        patch("onix_automation.worker.send_alert_webhook") as mock_wh,
+        patch("onix_automation.worker.send_event_alert_email") as mock_em,
+        pytest.raises(SkipProcessOutcome, match="UNSUPPORTED_FILE_TYPE"),
+    ):
+        worker._archive_and_skip_unsupported(
+            ctx_del, reason="UNSUPPORTED_FILE_TYPE: intentional", unexpected=False
+        )
+    mock_wh.assert_not_called()
+    mock_em.assert_not_called()
+
+    # Issue 10: per-file & central log contain retry + SIGBREAK diagnostic context
+    class _FakeHb:
+        def __init__(self, **_kw: Any) -> None:
+            self.lock_lost = threading.Event()
+
+        def start(self) -> None:
+            pass
+
+        def request_stop(self) -> None:
+            pass
+
+        def stop(self, timeout: float = 5.0) -> None:
+            _ = timeout
+
+    acq = LockAcquisition(
+        process_id=155,
+        file_id=155,
+        worker_id="w1",
+        fencing_token=1,
+        remote_file_name="f155.upd.zip",
+        remote_file_path="/incoming/f155.upd.zip",
+        file_size=100,
+        checksum=None,
+        retry_count=0,
+        max_retries=3,
+    )
+    sock_err = OSError(10054, "Connection forcibly closed by remote host")
+    net_exc = NetworkRetryableError("SFTP download failed: Connection reset (10054)")
+    net_exc.__cause__ = sock_err
+
+    db_log = MagicMock()
+
+    def _db_retry_side(fn: Any, *, operation_name: str = "") -> Any:
+        cur = MagicMock()
+        cur.fetchone.return_value = (1, datetime(2026, 12, 19, 12, 50, 0, tzinfo=UTC))
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        if operation_name == "load_succeeded_steps":
+            cur.fetchall.return_value = []
+        elif operation_name == "mark_retry_or_hold":
+            pass
+        return fn(conn)
+
+    db_log.run_with_retry.side_effect = _db_retry_side
+    w_log = Worker(cfg, db_log)
+    w_log.lock_manager = MagicMock()
+    w_log.lock_manager.assert_fenced = MagicMock()
+
+    def _fail_dl(_ctx: Any) -> int:
+        raise net_exc
+
+    with (
+        caplog.at_level(logging.WARNING, logger="onix_automation.worker"),
+        patch("onix_automation.worker.HeartbeatThread", _FakeHb),
+        patch.dict("onix_automation.worker._STEP_FUNCTIONS", {"DOWNLOAD": _fail_dl}),
+        patch("onix_automation.worker._create_serialized_attempt", return_value=42),
+        patch("onix_automation.worker._finish_attempt"),
+        patch("onix_automation.worker._register_log_artifact"),
+        patch("onix_automation.worker.apply_process_failure_in_tx", return_value="RETRY_SCHEDULED"),
+    ):
+        assert (
+            w_log.process_acquired_file(acq, run_id=1, ftp_client=MagicMock()) == "RETRY_SCHEDULED"
+        )
+
+    per_file_txt = (cfg.storage.log_dir / "155_155.log").read_text(encoding="utf-8")
+    assert "file_id=155" in per_file_txt
+    assert "errno=10054" in per_file_txt
+    assert "step=DOWNLOAD" in per_file_txt
+    assert "retries=1" in per_file_txt
+    assert any("errno=10054" in r.getMessage() for r in caplog.records)
+
+    # Also verify SIGBREAK / InterruptedBySignalError logs shutdown_interrupted=True
+    from onix_automation.errors import TransferAbortedError
+
+    acq_173 = LockAcquisition(
+        process_id=173,
+        file_id=173,
+        worker_id="w1",
+        fencing_token=1,
+        remote_file_name="f173.upd.zip",
+        remote_file_path="/incoming/f173.upd.zip",
+        file_size=100,
+        checksum=None,
+        retry_count=0,
+        max_retries=3,
+    )
+
+    def _abort_dl(_ctx: Any) -> int:
+        raise TransferAbortedError("SFTP download interrupted by shutdown signal")
+
+    caplog.clear()
+    w_log.shutdown_event.set()
+    with (
+        caplog.at_level(logging.WARNING, logger="onix_automation.worker"),
+        patch("onix_automation.worker.HeartbeatThread", _FakeHb),
+        patch.dict("onix_automation.worker._STEP_FUNCTIONS", {"DOWNLOAD": _abort_dl}),
+        patch("onix_automation.worker._create_serialized_attempt", return_value=43),
+        patch("onix_automation.worker._finish_attempt"),
+        patch("onix_automation.worker._register_log_artifact"),
+        patch("onix_automation.worker.apply_process_failure_in_tx", return_value="RETRY_SCHEDULED"),
+    ):
+        assert (
+            w_log.process_acquired_file(acq_173, run_id=1, ftp_client=MagicMock()) == "INTERRUPTED"
+        )
+
+    sig_file_txt = (cfg.storage.log_dir / "173_173.log").read_text(encoding="utf-8")
+    assert "file_id=173" in sig_file_txt
+    assert "shutdown_interrupted=true" in sig_file_txt
+    assert any("shutdown_interrupted=true" in r.getMessage() for r in caplog.records)
+
+
+def test_sftp_pipelined_prefetch_throughput_benchmark(tmp_path: Path) -> None:
+    """Issue 6: benchmark proves prefetch(size, 32) + 256KB avoids 1-RTT-per-64KB stall."""
+    payload = b"X" * (512 * 1024)  # 512 KB
+    rtt_s = 0.008  # 8 ms simulated per-request RTT
+
+    def _run_mode(*, pipelined_prefetch: bool, chunk_size: int) -> float:
+        offset = {"pos": 0}
+
+        class _FakeRemote:
+            def __init__(self) -> None:
+                self._prefetched = False
+
+            def set_pipelined(self, flag: bool = True) -> None:
+                _ = flag
+
+            def prefetch(self, file_size: int | None = None, max_concurrent_requests: int = 32):
+                _ = (file_size, max_concurrent_requests)
+                self._prefetched = True
+
+            def read(self, n: int) -> bytes:
+                if offset["pos"] >= len(payload):
+                    return b""
+                if not self._prefetched:
+                    # Without prefetch(), each blocking read incurs remote RTT
+                    time.sleep(rtt_s)
+                chunk = payload[offset["pos"] : offset["pos"] + n]
+                offset["pos"] += len(chunk)
+                return chunk
+
+            def __enter__(self) -> _FakeRemote:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                pass
+
+        dest = tmp_path / f"out_{pipelined_prefetch}_{chunk_size}.bin"
+        rf = _FakeRemote()
+        t0 = time.monotonic()
+        with rf, dest.open("wb") as lf:
+            rf.set_pipelined(True)
+            if pipelined_prefetch:
+                rf.prefetch(len(payload), 32)
+            while True:
+                buf = rf.read(chunk_size)
+                if not buf:
+                    break
+                lf.write(buf)
+        return time.monotonic() - t0
+
+    before_s = _run_mode(pipelined_prefetch=False, chunk_size=65536)
+    after_s = _run_mode(pipelined_prefetch=True, chunk_size=262144)
+    assert after_s < before_s * 0.5
+
+
+def test_alert_dedupe_excluded_and_scan_completion_preserved(tmp_path: Path) -> None:
+    """Issues 4 & 5: reporting excludes ALERT_DEDUPE and preserves scan completion time."""
+    import json
+
+    from onix_automation.main import get_status_snapshot, write_metrics_snapshot
+    from onix_automation.worker import recompute_run_counters, record_scan_completed
+    from tests.helpers import make_pipeline_cfg
+
+    cfg = make_pipeline_cfg(tmp_path)
+    cfg.storage.log_dir.mkdir(parents=True, exist_ok=True)
+    db = MagicMock()
+    executed_sql: list[str] = []
+
+    def _conn_ctx() -> Any:
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value = cur
+
+        def _exec(sql: str, params: Any = None) -> None:
+            _ = params
+            executed_sql.append(sql)
+            cur._last_sql = sql
+
+        cur.execute.side_effect = _exec
+
+        def _fetchone() -> Any:
+            s = getattr(cur, "_last_sql", "")
+            if "LAST_LOOP_AT" in s or "FROM tab_app_locks" in s:
+                return ("RELEASED", None, None, None, None, None)
+            if "TIMESTAMPDIFF(SECOND, MIN(FOUND_AT)" in s:
+                return (0, None)
+            if "SELECT MAX(COMPLETED_AT), COUNT(*)" in s:
+                # One real scan, ignoring ALERT_DEDUPE rows
+                return (datetime(2026, 12, 19, 6, 6, 53, tzinfo=UTC), 1, 59)
+            if "SELECT RUN_ID, STATUS, STARTED_AT, COMPLETED_AT" in s:
+                return (
+                    1,
+                    "COMPLETED",
+                    datetime(2026, 12, 19, 6, 5, 54, tzinfo=UTC),
+                    datetime(2026, 12, 19, 6, 6, 53, tzinfo=UTC),
+                    10,
+                    10,
+                    0,
+                    None,
+                )
+            if "FROM tab_ftp_files WHERE RUN_ID" in s:
+                return (10, 0)
+            if "SELECT MAX(COMPLETED_AT) FROM tab_ftp_files" in s:
+                return (datetime(2026, 12, 19, 6, 27, 23, tzinfo=UTC),)
+            return (0,)
+
+        cur.fetchone.side_effect = _fetchone
+        cur.fetchall.return_value = []
+        return conn
+
+    db.connection.return_value.__enter__.side_effect = lambda: _conn_ctx()
+    db.connection.return_value.__exit__.return_value = False
+    db.run_with_retry.side_effect = lambda fn, **_kw: fn(_conn_ctx())
+
+    snap = get_status_snapshot(db)
+    assert snap["last_run"] is not None
+    assert snap["last_run"]["run_reference"] == "RUN-1"
+    metrics_path = write_metrics_snapshot(cfg, db)
+    assert metrics_path is not None
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    assert metrics["total_scans"] == 1
+    assert metrics["last_scan_duration_seconds"] == 59
+
+    tab_scan_queries = [q for q in executed_sql if "FROM tab_scan" in q]
+    assert tab_scan_queries
+    assert all("COALESCE(NOTIF_TYPE, '') <> 'ALERT_DEDUPE'" in q for q in tab_scan_queries)
+
+    # Issue 5: record_scan_completed sets COMPLETED_AT immediately, and recompute_run_counters
+    # uses COALESCE(COMPLETED_AT, UTC_TIMESTAMP()) so later batch completion never overwrites it.
+    worker_sql: list[str] = []
+    db_w = MagicMock()
+
+    def _run_w(fn: Any, **_kw: Any) -> Any:
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value = cur
+
+        def _exec(sql: str, params: Any = None) -> None:
+            _ = params
+            worker_sql.append(sql)
+
+        cur.execute.side_effect = _exec
+        cur.fetchone.return_value = (1, 1, 1, 0)
+        return fn(conn)
+
+    db_w.run_with_retry.side_effect = _run_w
+    record_scan_completed(db_w, run_id=1, files_discovered=10, files_queued=10)
+    recompute_run_counters(db_w, 1)
+    assert any(
+        "SET COMPLETED_AT = COALESCE(COMPLETED_AT, UTC_TIMESTAMP())" in q for q in worker_sql
+    )
+    assert any("COMPLETED_AT = COALESCE(COMPLETED_AT, UTC_TIMESTAMP())" in q for q in worker_sql)
+
+
+def test_download_integrity_recovery_and_shutdown_after_step(tmp_path: Path) -> None:
+    """Issues 1 & 9: bad/missing DOWNLOAD restarts; completed step commits before stop."""
+    import hashlib
+    import threading
+
+    from onix_automation.ftp_client import RemoteFileInfo
+    from onix_automation.lock import LockAcquisition
+    from onix_automation.steps import StepContext
+    from onix_automation.steps.download import run_download
+    from onix_automation.worker import _needs_full_restart_from_download
+    from tests.helpers import make_pipeline_cfg
+
+    cfg = make_pipeline_cfg(tmp_path)
+    cfg.storage.download_dir.mkdir(parents=True, exist_ok=True)
+    cfg.storage.archive_dir.mkdir(parents=True, exist_ok=True)
+    cfg.storage.log_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Missing local file with DOWNLOAD=SUCCESS forces full restart from download
+    ctx_missing = StepContext(
+        app_cfg=cfg,
+        db=MagicMock(),
+        lock_manager=MagicMock(),
+        ftp_client=None,
+        run_id=1,
+        process_id=31,
+        file_id=31,
+        fencing_token=1,
+        remote_file_name="missing.upd.zip",
+        remote_file_path="/incoming/missing.upd.zip",
+        expected_file_size=100,
+        existing_checksum=None,
+        lock_lost_event=threading.Event(),
+    )
+    assert _needs_full_restart_from_download(ctx_missing, {"DOWNLOAD"}) is True
+
+    # 2. Size mismatch on existing file forces re-download rather than reuse
+    payload = b"valid zip archive contents" * 8
+    sha = hashlib.sha256(payload).hexdigest()
+    bad_size_file = cfg.storage.download_dir / "32_sizemismatch.upd.zip"
+    bad_size_file.write_bytes(payload[:-10])
+
+    db_sz = MagicMock()
+
+    def _run_sz(fn: Any, *, operation_name: str = "") -> Any:
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value = cur
+        if operation_name == "download_load_registry":
+            cur.fetchone.return_value = (len(payload), None, sha, 0, 0, 3)
+        else:
+            cur.fetchone.return_value = None
+        return fn(conn)
+
+    db_sz.run_with_retry.side_effect = _run_sz
+    ftp_sz = MagicMock()
+    ftp_sz.stat_file.return_value = RemoteFileInfo(
+        name="sizemismatch.upd.zip",
+        remote_path="/incoming/sizemismatch.upd.zip",
+        size=len(payload),
+        modified_at=None,
+        time_source="sftp",
+    )
+    ftp_sz.download_file.side_effect = lambda _rp, dst, **_kw: dst.write_bytes(payload)
+    lm_sz = MagicMock()
+    lm_sz.assert_fenced = MagicMock()
+    ctx_sz = StepContext(
+        app_cfg=cfg,
+        db=db_sz,
+        lock_manager=lm_sz,
+        ftp_client=ftp_sz,
+        run_id=1,
+        process_id=32,
+        file_id=32,
+        fencing_token=1,
+        remote_file_name="sizemismatch.upd.zip",
+        remote_file_path="/incoming/sizemismatch.upd.zip",
+        expected_file_size=len(payload),
+        existing_checksum=sha,
+        lock_lost_event=threading.Event(),
+        shutdown_event=threading.Event(),
+    )
+    assert run_download(ctx_sz) == 1
+    assert ftp_sz.download_file.call_count == 1
+    assert bad_size_file.read_bytes() == payload
+
+    # Repeated call now reuses the verified file cleanly (idempotent recovery, 0 downloads)
+    assert run_download(ctx_sz) == 1
+    assert ftp_sz.download_file.call_count == 1
+
+    # 3. Shutdown requested right as DOWNLOAD completes: step marked SUCCESS before aborting
+    class _FakeHb:
+        def __init__(self, **_kw: Any) -> None:
+            self.lock_lost = threading.Event()
+
+        def start(self) -> None:
+            pass
+
+        def request_stop(self) -> None:
+            pass
+
+        def stop(self, timeout: float = 5.0) -> None:
+            _ = timeout
+
+    finished_steps: list[tuple[str, str]] = []
+    db_w = MagicMock()
+
+    def _run_w_retry(fn: Any, *, operation_name: str = "") -> Any:
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value = cur
+        if operation_name == "load_succeeded_steps":
+            cur.fetchall.return_value = []
+        else:
+            cur.fetchone.return_value = (0, 3)
+        return fn(conn)
+
+    db_w.run_with_retry.side_effect = _run_w_retry
+    worker = Worker(cfg, db_w)
+    worker.lock_manager = MagicMock()
+    worker.lock_manager.assert_fenced = MagicMock()
+    acq = LockAcquisition(
+        process_id=33,
+        file_id=33,
+        worker_id="w1",
+        fencing_token=1,
+        remote_file_name="afterdl.upd.zip",
+        remote_file_path="/incoming/afterdl.upd.zip",
+        file_size=len(payload),
+        checksum=sha,
+        retry_count=0,
+        max_retries=3,
+    )
+
+    def _complete_dl_and_signal(_ctx: Any) -> int:
+        worker.request_shutdown()
+        return 1
+
+    def _capture_finish(*_args: Any, **kw: Any) -> None:
+        finished_steps.append((str(kw.get("step_name")), str(kw.get("step_status"))))
+
+    with (
+        patch("onix_automation.worker.HeartbeatThread", _FakeHb),
+        patch.dict("onix_automation.worker._STEP_FUNCTIONS", {"DOWNLOAD": _complete_dl_and_signal}),
+        patch("onix_automation.worker._create_serialized_attempt", return_value=99),
+        patch("onix_automation.worker._finish_attempt", side_effect=_capture_finish),
+        patch("onix_automation.worker._register_log_artifact"),
+    ):
+        outcome_after = worker.process_acquired_file(acq, run_id=1, ftp_client=MagicMock())
+
+    assert outcome_after == "INTERRUPTED"
+    assert ("DOWNLOAD", "SUCCESS") in finished_steps

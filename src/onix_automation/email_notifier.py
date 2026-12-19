@@ -21,6 +21,7 @@ from onix_automation.scanner import ScanResult
 logger = logging.getLogger(__name__)
 
 _REAL_SMTP_CLS = smtplib.SMTP
+_REAL_SMTP_SSL_CLS = smtplib.SMTP_SSL
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,8 @@ def validate_internal_sender_config(email_cfg: EmailConfig) -> str | None:
         )
     if not email_cfg.smtp_use_tls:
         return "SMTP_USE_TLS must be true"
+    if not (email_cfg.email_to or email_cfg.email_cc or email_cfg.email_bcc):
+        return "No email recipients configured"
     return None
 
 
@@ -128,8 +131,12 @@ def send_email_via_smtp(
         return False, "SMTP server is not configured"
 
     # Defense-in-depth: never allow unmocked real SMTP connections during pytest.
-    if os.getenv("PYTEST_CURRENT_TEST") and smtplib.SMTP is _REAL_SMTP_CLS:
-        return False, "Blocked real SMTP connection during test execution"
+    use_implicit_ssl = bool(use_tls and smtp_port == 465)
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        if use_implicit_ssl and smtplib.SMTP_SSL is _REAL_SMTP_SSL_CLS:
+            return False, "Blocked real SMTP connection during test execution"
+        if not use_implicit_ssl and smtplib.SMTP is _REAL_SMTP_CLS:
+            return False, "Blocked real SMTP connection during test execution"
 
     all_recipients = list(dict.fromkeys([*to_emails, *cc_emails, *bcc_emails]))
     if not all_recipients:
@@ -150,27 +157,47 @@ def send_email_via_smtp(
             sys.version.split()[0],
             ssl.OPENSSL_VERSION,
         )
-        with smtplib.SMTP(smtp_server, smtp_port, timeout=timeout) as server:
-            stage = "SMTP_GREETING"
-            stage = "EHLO_BEFORE_TLS"
-            server.ehlo()
+        if use_implicit_ssl:
+            stage = "TLS_HANDSHAKE"
+            tls_ctx = ssl.create_default_context()
+            smtp_cm = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=timeout, context=tls_ctx)
+        else:
+            smtp_cm = smtplib.SMTP(smtp_server, smtp_port, timeout=timeout)
 
-            if use_tls:
-                stage = "STARTTLS_COMMAND"
-                tls_ctx = ssl.create_default_context()
-                stage = "TLS_HANDSHAKE"
-                server.starttls(context=tls_ctx)
+        with smtp_cm as server:
+            if use_implicit_ssl:
                 sock = getattr(server, "sock", None)
                 if sock is not None and callable(getattr(sock, "version", None)):
                     tls_version = str(sock.version() or "unknown")
                 logger.info(
-                    "SMTP stage=TLS_HANDSHAKE target=%s:%s tls_version=%s",
+                    "SMTP stage=TLS_HANDSHAKE target=%s:%s tls_version=%s mode=implicit_ssl",
                     smtp_server,
                     smtp_port,
                     tls_version,
                 )
                 stage = "EHLO_AFTER_TLS"
                 server.ehlo()
+            else:
+                stage = "SMTP_GREETING"
+                stage = "EHLO_BEFORE_TLS"
+                server.ehlo()
+
+                if use_tls:
+                    stage = "STARTTLS_COMMAND"
+                    tls_ctx = ssl.create_default_context()
+                    stage = "TLS_HANDSHAKE"
+                    server.starttls(context=tls_ctx)
+                    sock = getattr(server, "sock", None)
+                    if sock is not None and callable(getattr(sock, "version", None)):
+                        tls_version = str(sock.version() or "unknown")
+                    logger.info(
+                        "SMTP stage=TLS_HANDSHAKE target=%s:%s tls_version=%s",
+                        smtp_server,
+                        smtp_port,
+                        tls_version,
+                    )
+                    stage = "EHLO_AFTER_TLS"
+                    server.ehlo()
 
             if email_user and email_pass:
                 stage = "SMTP_AUTH"
@@ -223,7 +250,8 @@ def send_alert_email(
 
     msg = MIMEMultipart("alternative")
     msg["From"] = sender_header
-    msg["To"] = ", ".join(email_cfg.email_to)
+    if email_cfg.email_to:
+        msg["To"] = ", ".join(email_cfg.email_to)
     if email_cfg.email_cc:
         msg["Cc"] = ", ".join(email_cfg.email_cc)
     msg["Subject"] = safe_subject

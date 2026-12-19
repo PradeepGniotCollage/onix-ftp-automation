@@ -24,6 +24,17 @@ def run_tls_diagnostic(server_host: str, server_port: int, timeout: int = 30) ->
     stage = "TCP_CONNECT"
     smtp: smtplib.SMTP | None = None
     try:
+        if server_port == 465:
+            stage = "TLS_HANDSHAKE"
+            ctx = ssl.create_default_context()
+            smtp = smtplib.SMTP_SSL(server_host, server_port, timeout=timeout, context=ctx)
+            tls_ver = smtp.sock.version() if hasattr(smtp.sock, "version") else "unknown"
+            cipher = smtp.sock.cipher() if hasattr(smtp.sock, "cipher") else None
+            print(f"[PASS] IMPLICIT_SSL_CONNECT: tls_version={tls_ver} cipher={cipher}")
+            stage = "EHLO_AFTER_TLS"
+            code, _ = smtp.ehlo()
+            print(f"[PASS] EHLO_AFTER_TLS: code={code}")
+            return 0
         smtp = smtplib.SMTP(timeout=timeout)
         stage = "TCP_CONNECT"
         code, greeting = smtp.connect(server_host, server_port)
