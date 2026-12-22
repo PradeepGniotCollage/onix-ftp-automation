@@ -17,8 +17,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from scripts.dummy_ftp_server import build_ftp_server
-from scripts.generate_dummy_files import generate_dummy_files
 
 from onix_automation.adapters.base import (
     ComponentAdapter,
@@ -32,7 +30,6 @@ from onix_automation.config import (
     AppConfig,
     ComponentConfig,
     DbConfig,
-    DummyFtpConfig,
     EmailConfig,
     FtpConfig,
     OperationalConfig,
@@ -64,12 +61,15 @@ from onix_automation.worker import (
     UNSUPPORTED_FILE_TYPE_REASON,
     Worker,
 )
-from tests.helpers import cleanup_db as _cleanup_db
-from tests.helpers import free_port as _free_port
 from tests.helpers import (
+    DummyFtpConfig,
+    build_ftp_server,
+    generate_dummy_files,
     make_env_cfg,
     make_pipeline_cfg,
 )
+from tests.helpers import cleanup_db as _cleanup_db
+from tests.helpers import free_port as _free_port
 from tests.helpers import write_zip_entries as _write_zip
 
 _VALID_ONIX_21_SHORT = (
@@ -550,8 +550,6 @@ def test_mysql_crash_after_archive_before_completed_no_reextraction(
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
 
-    from scripts.dummy_ftp_server import build_ftp_server
-
     parser_script = tmp_path / "ext_onix_crash_cli.py"
     marker_log = tmp_path / "ext_crash_calls.log"
     parser_script.write_text(
@@ -877,8 +875,7 @@ def test_mysql_excluded_remote_action_none_move_delete(
 
     from datetime import UTC, datetime, timedelta
 
-    from scripts.dummy_ftp_server import DummyFtpConfig, build_ftp_server
-
+    # using shared DummyFtpConfig, build_ftp_server
     from onix_automation.db import DatabaseManager
     from onix_automation.scanner import create_automation_run
 
@@ -967,8 +964,7 @@ def test_mysql_excluded_remote_action_failure_and_retry(
 
     from datetime import UTC, datetime, timedelta
 
-    from scripts.dummy_ftp_server import DummyFtpConfig, build_ftp_server
-
+    # using shared DummyFtpConfig, build_ftp_server
     from onix_automation.db import DatabaseManager
     from onix_automation.ftp_client import FtpClient
     from onix_automation.scanner import create_automation_run
@@ -1072,8 +1068,7 @@ def test_mysql_excluded_crash_recovery_after_local_archive_and_remote_action(
 
     from datetime import UTC, datetime, timedelta
 
-    from scripts.dummy_ftp_server import DummyFtpConfig, build_ftp_server
-
+    # using shared DummyFtpConfig, build_ftp_server
     from onix_automation.db import DatabaseManager
     from onix_automation.lock import LockManager
     from onix_automation.scanner import create_automation_run
@@ -1184,8 +1179,7 @@ def test_mysql_excluded_fencing_loss_prevents_skip_and_lock_release(
 
     from datetime import UTC, datetime, timedelta
 
-    from scripts.dummy_ftp_server import DummyFtpConfig, build_ftp_server
-
+    # using shared DummyFtpConfig, build_ftp_server
     from onix_automation.db import DatabaseManager
     from onix_automation.errors import LockLostError
     from onix_automation.lock import LockManager
@@ -3337,7 +3331,7 @@ def test_mysql_housekeeping_failure_does_not_crash_run_or_block_next_file(
 
     port = _free_port()
     server = build_ftp_server(
-        __import__("onix_automation.config", fromlist=["DummyFtpConfig"]).DummyFtpConfig(
+        DummyFtpConfig(
             host="127.0.0.1",
             port=port,
             user="onix",

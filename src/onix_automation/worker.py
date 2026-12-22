@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import ftplib
+import hashlib
 import json
 import logging
 import posixpath
+import re
 import shutil
 import signal
 import threading
@@ -730,6 +732,23 @@ def _write_completion_report(ctx: StepContext) -> None:
     ctx.db.run_with_retry(_save, operation_name="register_report_artifact")
 
 
+def _hold_alert_dedupe_key(file_id: int, error_summary: str) -> str:
+    """Build a systemic dedupe key for repeated DB/type HOLD failures, per-file otherwise."""
+    text = (error_summary or "").strip()
+    m_mysql = re.search(r"MySQL error (\d+):\s*(.+)", text, flags=re.IGNORECASE)
+    if m_mysql:
+        errno_str = m_mysql.group(1)
+        normalized = re.sub(r"\bat row \d+\b", "at row *", m_mysql.group(2).strip())
+        normalized = re.sub(r"\b(file_id|item_id)=\d+\b", r"\1=*", normalized)
+        digest = hashlib.sha256(f"{errno_str}|{normalized}".encode()).hexdigest()[:16]
+        return f"MOVED_TO_HOLD:MYSQL:{errno_str}:{digest}"
+    m_unsup = re.search(r"Unsupported item_type\s+(.+)", text)
+    if m_unsup:
+        digest = hashlib.sha256(m_unsup.group(1).strip().encode()).hexdigest()[:16]
+        return f"MOVED_TO_HOLD:UNSUPPORTED:{digest}"
+    return f"MOVED_TO_HOLD:{file_id}"
+
+
 class Worker:
     """Orchestrates scanning, lock acquisition, step execution, and run accounting."""
 
@@ -758,6 +777,28 @@ class Worker:
         if ctx is not None:
             for adapter in list(ctx.active_adapters):
                 adapter.abort_active()  # type: ignore[attr-defined]
+
+    def _emit_hold_alerts(self, ctx: StepContext, err_text: str) -> None:
+        """Send webhook and email notifications for MOVED_TO_HOLD with systemic dedupe."""
+        hold_dedupe_key = _hold_alert_dedupe_key(ctx.file_id, err_text)
+        send_alert_webhook(
+            self.app_cfg.ops.alert_webhook_url,
+            event_type="MOVED_TO_HOLD",
+            file_id=ctx.file_id,
+            file_name=ctx.remote_file_name,
+            error_summary=err_text,
+            dedupe_key=hold_dedupe_key,
+            db=self.db,
+        )
+        send_event_alert_email(
+            self.app_cfg.email,
+            event_type="MOVED_TO_HOLD",
+            file_id=ctx.file_id,
+            file_name=ctx.remote_file_name,
+            error_summary=err_text,
+            dedupe_key=hold_dedupe_key,
+            db=self.db,
+        )
 
     # Process one locked file through the 6-step pipeline.
     def process_acquired_file(
@@ -1254,23 +1295,7 @@ class Worker:
             hb.request_stop()
             self.db.run_with_retry(_hold, operation_name="mark_hold")
             finalized = True
-            send_alert_webhook(
-                self.app_cfg.ops.alert_webhook_url,
-                event_type="MOVED_TO_HOLD",
-                file_id=ctx.file_id,
-                file_name=ctx.remote_file_name,
-                error_summary=err_text,
-                db=self.db,
-            )
-            send_event_alert_email(
-                self.app_cfg.email,
-                event_type="MOVED_TO_HOLD",
-                file_id=ctx.file_id,
-                file_name=ctx.remote_file_name,
-                error_summary=err_text,
-                dedupe_key=f"MOVED_TO_HOLD:{ctx.file_id}",
-                db=self.db,
-            )
+            self._emit_hold_alerts(ctx, err_text)
             outcome = "HOLD"
 
         except Exception as retry_exc:
@@ -1351,23 +1376,7 @@ class Worker:
                         ctx.ftp_client.close()
                 self.network_circuit_breaker.record_network_failure()
             if outcome == "HOLD":
-                send_alert_webhook(
-                    self.app_cfg.ops.alert_webhook_url,
-                    event_type="MOVED_TO_HOLD",
-                    file_id=ctx.file_id,
-                    file_name=ctx.remote_file_name,
-                    error_summary=err_text,
-                    db=self.db,
-                )
-                send_event_alert_email(
-                    self.app_cfg.email,
-                    event_type="MOVED_TO_HOLD",
-                    file_id=ctx.file_id,
-                    file_name=ctx.remote_file_name,
-                    error_summary=err_text,
-                    dedupe_key=f"MOVED_TO_HOLD:{ctx.file_id}",
-                    db=self.db,
-                )
+                self._emit_hold_alerts(ctx, err_text)
 
         finally:
             hb.stop(timeout=5.0)

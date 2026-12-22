@@ -7,13 +7,13 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from scripts.generate_dummy_files import generate_dummy_files
 
 from onix_automation.config import (
     ZipValidationConfig,
 )
 from onix_automation.errors import NonRetryableError
 from onix_automation.steps.zip_validate import normalize_zip_entry_path, validate_zip_archive
+from tests.helpers import generate_dummy_files
 
 
 def test_zip_validate_source_untouched() -> None:

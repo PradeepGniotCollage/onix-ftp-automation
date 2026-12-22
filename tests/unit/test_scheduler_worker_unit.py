@@ -3554,3 +3554,104 @@ def test_download_integrity_recovery_and_shutdown_after_step(tmp_path: Path) -> 
 
     assert outcome_after == "INTERRUPTED"
     assert ("DOWNLOAD", "SUCCESS") in finished_steps
+
+
+def test_hold_alert_systemic_error_dedupe_suppresses_flood_and_keeps_per_file(
+    tmp_path: Path,
+) -> None:
+    """Identical systemic HOLD errors dedupe within TTL; distinct file errors still alert."""
+    from dataclasses import replace
+
+    from onix_automation.config import EmailConfig
+    from onix_automation.steps import StepContext
+    from onix_automation.worker import _hold_alert_dedupe_key
+    from tests.helpers import clear_alert_dedupe_cache, make_pipeline_cfg
+
+    clear_alert_dedupe_cache()
+
+    k1 = _hold_alert_dedupe_key(
+        133, "MySQL error 1406: Data too long for column 'Audience' at row 317"
+    )
+    k2 = _hold_alert_dedupe_key(
+        134, "MySQL error 1406: Data too long for column 'Audience' at row 1131"
+    )
+    k_other_col = _hold_alert_dedupe_key(
+        135, "MySQL error 1054: Unknown column 'Foo' in 'field list'"
+    )
+    k_dd_1 = _hold_alert_dedupe_key(
+        136, "Unsupported item_type 'DD' for Nelson ONIX parser (supported: ['ADD', 'UPD', 'XML'])"
+    )
+    k_dd_2 = _hold_alert_dedupe_key(
+        137, "Unsupported item_type 'DD' for Nelson ONIX parser (supported: ['ADD', 'UPD', 'XML'])"
+    )
+    k_corrupt_1 = _hold_alert_dedupe_key(138, "ZIP header corrupt")
+    k_corrupt_2 = _hold_alert_dedupe_key(139, "ZIP header corrupt")
+
+    assert k1 == k2
+    assert k1.startswith("MOVED_TO_HOLD:MYSQL:1406:")
+    assert k_other_col != k1
+    assert k_dd_1 == k_dd_2
+    assert k_corrupt_1 == "MOVED_TO_HOLD:138"
+    assert k_corrupt_2 == "MOVED_TO_HOLD:139"
+
+    cfg = replace(
+        make_pipeline_cfg(tmp_path),
+        email=EmailConfig(
+            enabled=True,
+            test_mode=True,
+            internal_smtp_server="mail.example.com",
+            internal_smtp_port=587,
+            internal_email_user="onix@example.com",
+            internal_email_pass="StrongPass!1234",
+            email_from="onix@example.com",
+            email_to=("ops@example.com",),
+        ),
+    )
+    db_mock = MagicMock()
+    db_mock.run_with_retry.return_value = False
+    worker = Worker(cfg, db_mock)
+    sent_subjects: list[str] = []
+
+    def _fake_send(subject: str, body: str, ecfg: EmailConfig, **_kw: Any) -> Any:
+        _ = (body, ecfg)
+        sent_subjects.append(subject)
+        return type("R", (), {"status": "TEST_CAPTURED", "error": None})()
+
+    def _make_ctx(fid: int, fname: str) -> StepContext:
+        return StepContext(
+            app_cfg=cfg,
+            db=None,  # type: ignore[arg-type]
+            lock_manager=MagicMock(),
+            ftp_client=None,
+            run_id=1,
+            process_id=fid,
+            file_id=fid,
+            fencing_token=1,
+            remote_file_name=fname,
+            remote_file_path=f"/incoming/{fname}",
+            expected_file_size=100,
+            existing_checksum=None,
+            lock_lost_event=threading.Event(),
+        )
+
+    with patch("onix_automation.email_notifier.send_alert_email", side_effect=_fake_send):
+        # 3 files with identical 1406 Audience error at different rows -> 1 email total
+        for idx, row_no in ((133, 317), (134, 1131), (135, 1461)):
+            worker._emit_hold_alerts(
+                _make_ctx(idx, f"f_{idx}.upd.zip"),
+                f"MySQL error 1406: Data too long for column 'Audience' at row {row_no}",
+            )
+        # Distinct MySQL error -> alerts immediately
+        worker._emit_hold_alerts(
+            _make_ctx(136, "f_136.upd.zip"),
+            "MySQL error 1054: Unknown column 'Bad' in 'field list'",
+        )
+        # Per-file non-systemic errors -> alert per file
+        worker._emit_hold_alerts(_make_ctx(137, "bad1.zip"), "Corrupt ZIP")
+        worker._emit_hold_alerts(_make_ctx(138, "bad2.zip"), "Corrupt ZIP")
+
+    assert len(sent_subjects) == 4
+    assert "file_id=133" in sent_subjects[0]
+    assert "file_id=136" in sent_subjects[1]
+    assert "file_id=137" in sent_subjects[2]
+    assert "file_id=138" in sent_subjects[3]

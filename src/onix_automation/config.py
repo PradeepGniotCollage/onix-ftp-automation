@@ -55,18 +55,6 @@ def _parse_int(
     return parsed
 
 
-# Parse port range.
-def _parse_port_range(value: str, name: str) -> tuple[int, int]:
-    parts = value.strip().split("-")
-    if len(parts) != 2:
-        raise ConfigError(f"{name} must be '<start>-<end>', got {value!r}")
-    start = _parse_int(parts[0], f"{name}.start", minimum=1024)
-    end = _parse_int(parts[1], f"{name}.end", minimum=1024)
-    if start > end or end > 65535:
-        raise ConfigError(f"Invalid port range for {name}: {start}-{end}")
-    return start, end
-
-
 # Parse float.
 def _parse_float(value: str, name: str, minimum: float | None = None) -> float:
     try:
@@ -1002,6 +990,8 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "FTP_SCAN_TIMEZONE",
     "FTP_SCAN_POLL_INTERVAL_SECONDS",
     "FTP_SCAN_MISSED_GRACE_MINUTES",
+    "FTP_SCAN_ON_STARTUP",
+    "FTP_SCAN_MAX_INTERVAL_SECONDS",
     "LEASE_TIMEOUT_SECONDS",
 }
 
@@ -1254,6 +1244,16 @@ def validate_production_config(cfg: AppConfig) -> None:
             raise ConfigError(
                 f"{label}={adapter_path!r} is a stub adapter and cannot be used in production"
             )
+        if adapter_path.endswith("DisabledCodeUpdaterAdapter"):
+            if label != "CODE_UPDATER_ADAPTER":
+                raise ConfigError(
+                    f"{label}={adapter_path!r} cannot be used for {label} in production"
+                )
+            if not cfg.ops.content_detect_onix_xml:
+                raise ConfigError(
+                    "CODE_UPDATER_ADAPTER=DisabledCodeUpdaterAdapter requires "
+                    "CONTENT_DETECT_ONIX_XML=true in production"
+                )
     if cfg.ftp.protocol == "sftp":
         if cfg.ftp.sftp_allow_unknown_host_key:
             raise ConfigError("SFTP_ALLOW_UNKNOWN_HOST_KEY must be false in production")
@@ -1320,54 +1320,6 @@ def validate_production_config(cfg: AppConfig) -> None:
             cfg.ops.alert_webhook_url,
             allow_private=cfg.ops.alert_webhook_allow_private,
             require_https=True,
-        )
-
-
-@dataclass(frozen=True)
-class DummyFtpConfig:
-    """Dummy pyftpdlib server settings loaded from environment."""
-
-    host: str
-    port: int
-    user: str
-    password: str
-    root_dir: Path
-    remote_dir: str
-    passive_ports: tuple[int, int]
-    use_ftps: bool
-    cert_file: Path
-    key_file: Path
-
-    # Load dummy FTP server settings from environment variables.
-    @classmethod
-    def from_env(cls) -> DummyFtpConfig:
-        """Load dummy FTP server settings from environment variables."""
-        user = os.getenv("FTP_USER", "onix").strip()
-        password = os.getenv("FTP_PASSWORD", "onix_secret")
-        if not user or not password:
-            raise ConfigError("FTP_USER and FTP_PASSWORD are required for dummy FTP server")
-
-        return cls(
-            host=os.getenv("DUMMY_FTP_HOST", "0.0.0.0").strip() or "0.0.0.0",
-            port=_parse_int(
-                os.getenv("DUMMY_FTP_PORT", "2121"),
-                "DUMMY_FTP_PORT",
-                minimum=1,
-                maximum=65535,
-            ),
-            user=user,
-            password=password,
-            root_dir=Path(os.getenv("DUMMY_FTP_ROOT", "./storage/ftp_root")).resolve(),
-            remote_dir=os.getenv("FTP_REMOTE_DIR", "/incoming").strip() or "/incoming",
-            passive_ports=_parse_port_range(
-                os.getenv("DUMMY_FTP_PASSIVE_PORTS", "30000-30009"),
-                "DUMMY_FTP_PASSIVE_PORTS",
-            ),
-            use_ftps=_parse_bool(os.getenv("FTP_USE_FTPS", "false"), "FTP_USE_FTPS"),
-            cert_file=Path(
-                os.getenv("DUMMY_FTP_CERT_FILE", "./storage/certs/ftp_cert.pem")
-            ).resolve(),
-            key_file=Path(os.getenv("DUMMY_FTP_KEY_FILE", "./storage/certs/ftp_key.pem")).resolve(),
         )
 
 

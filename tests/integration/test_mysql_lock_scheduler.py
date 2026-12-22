@@ -14,7 +14,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from scripts.dummy_ftp_server import DummyFtpConfig, build_ftp_server
 
 from onix_automation.config import (
     AppConfig,
@@ -40,12 +39,14 @@ from onix_automation.main import (
 from onix_automation.scanner import create_automation_run, scan_and_register
 from onix_automation.scheduler import ScheduledFtpScanner
 from onix_automation.worker import Worker
-from tests.helpers import cleanup_db as _cleanup_db
 from tests.helpers import (
+    DummyFtpConfig,
+    build_ftp_server,
     clear_alert_dedupe_cache,
     make_env_cfg,
     make_pipeline_cfg,
 )
+from tests.helpers import cleanup_db as _cleanup_db
 from tests.helpers import free_port as _free_port
 
 

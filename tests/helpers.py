@@ -5,15 +5,21 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
 import socket
+import stat
 import threading
+import time
 import zipfile
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
-from scripts.dummy_ftp_server import DummyFtpConfig, build_ftp_server
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler, TLS_FTPHandler
+from pyftpdlib.servers import FTPServer
 
 from onix_automation import alerts as _alerts_mod
 from onix_automation.config import (
@@ -309,6 +315,218 @@ def make_scheduler_cfg(
             email_no_new_files="every_scan",
         ),
     )
+
+
+@dataclass(frozen=True)
+class DummyFtpConfig:
+    """Test-only local pyftpdlib server settings."""
+
+    host: str
+    port: int
+    user: str
+    password: str
+    root_dir: Path
+    remote_dir: str
+    passive_ports: tuple[int, int]
+    use_ftps: bool
+    cert_file: Path
+    key_file: Path
+
+
+def ensure_self_signed_cert(cert_file: Path, key_file: Path) -> None:
+    """Generate a self-signed TLS certificate and private key for test FTPS if missing."""
+    if cert_file.exists() and key_file.exists():
+        return
+
+    from OpenSSL import crypto
+
+    cert_file.parent.mkdir(parents=True, exist_ok=True)
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+
+    key = crypto.PKey()
+    key.generate_key(crypto.TYPE_RSA, 2048)
+
+    cert = crypto.X509()
+    cert.get_subject().CN = "onix-test-ftp"
+    cert.set_serial_number(1000)
+    cert.gmtime_adj_notBefore(0)
+    cert.gmtime_adj_notAfter(365 * 24 * 60 * 60)
+    cert.set_issuer(cert.get_subject())
+    cert.set_pubkey(key)
+    cert.sign(key, "sha256")
+
+    cert_file.write_bytes(crypto.dump_certificate(crypto.FILETYPE_PEM, cert))
+    key_file.write_bytes(crypto.dump_privatekey(crypto.FILETYPE_PEM, key))
+
+
+def build_ftp_server(cfg: DummyFtpConfig) -> FTPServer:
+    """Create and configure a test-only pyftpdlib FTPServer instance."""
+    cfg.root_dir.mkdir(parents=True, exist_ok=True)
+    incoming_dir = cfg.root_dir / cfg.remote_dir.lstrip("/")
+    incoming_dir.mkdir(parents=True, exist_ok=True)
+
+    authorizer = DummyAuthorizer()
+    authorizer.add_user(cfg.user, cfg.password, str(cfg.root_dir), perm="elradfmwMT")
+
+    if cfg.use_ftps:
+        ensure_self_signed_cert(cfg.cert_file, cfg.key_file)
+        handler_cls = TLS_FTPHandler
+        handler_cls.certfile = str(cfg.cert_file)
+        handler_cls.keyfile = str(cfg.key_file)
+        handler_cls.tls_control_required = True
+        handler_cls.tls_data_required = True
+    else:
+        handler_cls = FTPHandler
+
+    handler_cls.authorizer = authorizer
+    start_port, end_port = cfg.passive_ports
+    handler_cls.passive_ports = range(start_port, end_port + 1)
+
+    return FTPServer((cfg.host, cfg.port), handler_cls)
+
+
+def _make_sample_onix_xml(book_id: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ONIXMessage release="3.0">\n'
+        f"  <Product><RecordReference>{book_id}</RecordReference></Product>\n"
+        "</ONIXMessage>\n"
+    )
+
+
+def _create_valid_zip(path: Path, batch: str, nested: bool = False) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        prefix = f"batch_{batch}/" if nested else ""
+        zf.writestr(f"{prefix}codes_{batch}.add", f"ADD|CODE_{batch}|ACTIVE\n")
+        zf.writestr(f"{prefix}onix_{batch}.xml", _make_sample_onix_xml(f"BOOK-{batch}-1"))
+        if nested:
+            zf.writestr(
+                f"{prefix}sub/onix_{batch}_extra.xml",
+                _make_sample_onix_xml(f"BOOK-{batch}-2"),
+            )
+        zf.writestr(f"{prefix}ONIX_{batch}.dd", f"DD|{batch}|DEFINITION\n")
+        zf.writestr(f"{prefix}ONIX_{batch}.upd", f"UPD|{batch}|DELTA\n")
+
+
+def _create_corrupt_zip(path: Path) -> None:
+    path.write_bytes(b"PK\x03\x04CORRUPTED_NOT_A_VALID_ZIP_ARCHIVE_DATA")
+
+
+def _create_zip_slip(path: Path) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("../evil.txt", "zip-slip payload\n")
+
+
+def _create_backslash_traversal(path: Path) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for raw_name, payload in [
+            ("..\\evil_backslash.txt", "backslash traversal payload\n"),
+            ("sub\\..\\..\\evil_nested.txt", "nested backslash traversal\n"),
+        ]:
+            info = zipfile.ZipInfo("placeholder.txt")
+            info.filename = raw_name
+            zf.writestr(info, payload)
+
+
+def _create_symlink_zip(path: Path) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        info = zipfile.ZipInfo("evil_symlink.xml")
+        info.create_system = 3
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(info, "/etc/passwd")
+
+
+def _create_duplicate_entry_zip(path: Path) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("dup.xml", _make_sample_onix_xml("DUP-1"))
+        zf.writestr("dup.xml", _make_sample_onix_xml("DUP-2"))
+
+
+def _create_normalized_collision_zip(path: Path) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("a/./b.xml", _make_sample_onix_xml("NORM-DOT-1"))
+        zf.writestr("a/b.xml", _make_sample_onix_xml("NORM-DOT-2"))
+        zf.writestr("CaseFile.XML", _make_sample_onix_xml("NORM-CASE-1"))
+        zf.writestr("casefile.xml", _make_sample_onix_xml("NORM-CASE-2"))
+        zf.writestr("caf\u00e9.xml", _make_sample_onix_xml("NORM-NFC"))
+        zf.writestr("cafe\u0301.xml", _make_sample_onix_xml("NORM-NFD"))
+
+
+def _create_encrypted_zip(path: Path) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("secret.xml", _make_sample_onix_xml("ENCRYPTED-1"))
+
+    data = bytearray(path.read_bytes())
+    lfh_idx = data.find(b"PK\x03\x04")
+    if lfh_idx != -1:
+        flags = int.from_bytes(data[lfh_idx + 6 : lfh_idx + 8], "little") | 0x1
+        data[lfh_idx + 6 : lfh_idx + 8] = flags.to_bytes(2, "little")
+    cdh_idx = data.find(b"PK\x01\x02")
+    if cdh_idx != -1:
+        flags = int.from_bytes(data[cdh_idx + 8 : cdh_idx + 10], "little") | 0x1
+        data[cdh_idx + 8 : cdh_idx + 10] = flags.to_bytes(2, "little")
+    path.write_bytes(bytes(data))
+
+
+def _create_zip_bomb_like(path: Path) -> None:
+    payload = b"\x00" * (2 * 1024 * 1024)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("zeros_bomb.xml", payload)
+
+
+def _set_mtime(path: Path, timestamp: float) -> None:
+    os.utime(path, (timestamp, timestamp))
+
+
+def generate_dummy_files(target_dir: Path, clean: bool = False) -> list[Path]:
+    """Generate valid, malformed, malicious, duplicate, and uploading test ZIP fixtures."""
+    if clean and target_dir.exists():
+        for child in target_dir.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    stable_mtime = now - 120.0
+    created: list[Path] = []
+
+    for filename, batch, nested in (
+        ("ONIX_Daily_001.zip", "001", False),
+        ("ONIX_Daily_002.zip", "002", True),
+        ("ONIX_Daily_003.zip", "003", True),
+    ):
+        p = target_dir / filename
+        _create_valid_zip(p, batch=batch, nested=nested)
+        _set_mtime(p, stable_mtime)
+        created.append(p)
+
+    dup_content = target_dir / "content_duplicate_001.zip"
+    shutil.copyfile(target_dir / "ONIX_Daily_001.zip", dup_content)
+    _set_mtime(dup_content, stable_mtime)
+    created.append(dup_content)
+
+    for filename, builder in (
+        ("corrupt_bad.zip", _create_corrupt_zip),
+        ("zip_slip_traversal.zip", _create_zip_slip),
+        ("backslash_traversal.zip", _create_backslash_traversal),
+        ("symlink_entry.zip", _create_symlink_zip),
+        ("duplicate_entries.zip", _create_duplicate_entry_zip),
+        ("normalized_collision.zip", _create_normalized_collision_zip),
+        ("encrypted_entry.zip", _create_encrypted_zip),
+        ("zip_bomb_like.zip", _create_zip_bomb_like),
+    ):
+        p = target_dir / filename
+        builder(p)
+        _set_mtime(p, stable_mtime)
+        created.append(p)
+
+    still_uploading = target_dir / "still_uploading.zip"
+    _create_valid_zip(still_uploading, batch="999", nested=False)
+    _set_mtime(still_uploading, time.time())
+    created.append(still_uploading)
+    return created
 
 
 @contextlib.contextmanager

@@ -22,29 +22,6 @@ services:
       timeout: 5s
       retries: 20
 
-  ftp:
-    profiles: ["dev"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: dummy-ftp
-    container_name: onix-dummy-ftp
-    restart: unless-stopped
-    env_file:
-      - ${APP_ENV_FILE:-.env}
-    environment:
-      DUMMY_FTP_HOST: 0.0.0.0
-      DUMMY_FTP_PORT: ${DUMMY_FTP_PORT:-2121}
-      DUMMY_FTP_ROOT: /app/storage/ftp_root
-      DUMMY_FTP_PASSIVE_PORTS: ${DUMMY_FTP_PASSIVE_PORTS:-30000-30009}
-      FTP_REMOTE_DIR: ${FTP_REMOTE_DIR:-/incoming}
-    command: ["python", "scripts/dummy_ftp_server.py"]
-    ports:
-      - "${DUMMY_FTP_PORT:-2121}:${DUMMY_FTP_PORT:-2121}"
-      - "30000-30009:30000-30009"
-    volumes:
-      - ./storage:/app/storage
-
   app:
     build:
       context: .

@@ -35,17 +35,6 @@ ENTRYPOINT ["/app/scripts/docker_entrypoint.sh"]
 CMD ["python", "scripts/upgrade_schema.py", "--help"]
 
 
-FROM base AS dummy-ftp
-
-COPY requirements-dev.txt .
-RUN pip install --no-cache-dir -r requirements-dev.txt
-
-USER onix
-
-ENTRYPOINT ["/app/scripts/docker_entrypoint.sh"]
-CMD ["python", "scripts/dummy_ftp_server.py"]
-
-
 FROM base AS runtime
 
 USER onix

@@ -44,13 +44,12 @@ stateDiagram-v2
 ## 2. Quickstart (Local & Docker Compose)
 
 ### Docker Compose (Multi-Stage Targets)
-`Dockerfile` builds three targets (`tools`, `dummy-ftp`, and default `runtime` slim image without dev packages or `mysqldump`):
+`Dockerfile` builds two targets (`tools` and default `runtime` slim image without dev packages or `mysqldump`):
 
 ```bash
 cp .env.example .env
 docker compose up -d --build
 docker compose exec app python -m onix_automation.main init-db
-docker compose exec app python scripts/generate_dummy_files.py --clean
 docker compose exec app python -m onix_automation.main run-once
 ```
 
@@ -66,10 +65,8 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate
 # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt      # runtime-only dependencies
-# For dev/tests/dummy-ftp: pip install -r requirements-dev.txt
+# For dev/tests: pip install -r requirements-dev.txt
 cp .env.example .env
-python scripts/generate_dummy_files.py --clean
-python scripts/dummy_ftp_server.py
 ```
 
 In a second terminal (with MySQL 8 running):
@@ -183,8 +180,6 @@ Provision least-privilege users with [`db/grants.sql`](db/grants.sql) and [`scri
 - **Polling & Stability Defaults**: `DOWNLOAD_POLL_INTERVAL_SECONDS=1800` (30 min worker poll when idle; immediately wakes on new scan registrations or due `RETRY_AT` window), `MAX_RETRIES=3` (1 initial + 3 retries), `REMOTE_ACTION=none` (strictly read-only FTP unless explicitly configured), `STABLE_AGE_SECONDS=120` (recommend vendors upload `.part` files and atomically rename to `.zip`), `ITEM_TIMEOUT_SECONDS=1800`, `STOP_GRACE_PERIOD=120s` (ensure `STOP_GRACE_PERIOD` >= expected abort/cleanup window).
 - **Retention**: `ARCHIVE_RETENTION_DAYS=30` (increase to `90`–`365` if longer compliance replay is needed; verify disk capacity first).
 - **Repository Utility Scripts**:
-  - [`scripts/dummy_ftp_server.py`](scripts/dummy_ftp_server.py): Local FTP/FTPS test server (`pyftpdlib`) for dev and E2E tests (`--target dummy-ftp`).
-  - [`scripts/generate_dummy_files.py`](scripts/generate_dummy_files.py): Generates valid, corrupt, security-malformed, and uploading ONIX test ZIP fixtures.
   - [`scripts/render_grants.py`](scripts/render_grants.py): Validates host/user env vars and renders least-privilege MySQL statements from `db/grants.sql`.
   - [`scripts/diagnose_smtp_tls.py`](scripts/diagnose_smtp_tls.py): Tests internal SMTP TCP/STARTTLS/auth connectivity and prints safe redacted stage diagnostics.
   - [`scripts/upgrade_schema.py`](scripts/upgrade_schema.py): Controlled maintenance-mode schema upgrade and rollback orchestrator (use `tools` container or DBA host with `mysqldump`).

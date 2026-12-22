@@ -845,7 +845,8 @@ def test_docker_gitattributes_and_release_clean_check() -> None:
     assert check_git_tracked_clean(root) == []
 
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
-    assert 'profiles: ["dev"]' in compose
+    assert "container_name: onix-mysql" in compose
+    assert "container_name: onix-automation-app" in compose
     assert "stop_grace_period: ${STOP_GRACE_PERIOD:-120s}" in compose
     assert "MYSQL_ROOT_PASSWORD is required" in compose
     assert "DB_PASSWORD is required" in compose

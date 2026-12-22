@@ -17,12 +17,10 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from scripts.dummy_ftp_server import build_ftp_server
 
 from onix_automation.config import (
     ComponentConfig,
     DbConfig,
-    DummyFtpConfig,
     EmailConfig,
     OrchestratorConfig,
     ZipValidationConfig,
@@ -47,8 +45,13 @@ from onix_automation.tables import (
     TAB_UPDATE_LOGS,
 )
 from onix_automation.worker import Worker, _create_serialized_attempt, recompute_run_counters
+from tests.helpers import (
+    DummyFtpConfig,
+    build_ftp_server,
+    clear_alert_dedupe_cache,
+    make_pipeline_cfg,
+)
 from tests.helpers import cleanup_db as _cleanup_db
-from tests.helpers import clear_alert_dedupe_cache, make_pipeline_cfg
 from tests.helpers import free_port as _free_port
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -715,8 +718,7 @@ def test_mysql_real_onix_sizes_and_single_component_routing(
 
     port = _free_port()
     server = build_ftp_server(
-        make_pipeline_cfg(tmp_path, ftp_port=port).ftp
-        and __import__("onix_automation.config", fromlist=["DummyFtpConfig"]).DummyFtpConfig(
+        DummyFtpConfig(
             host="127.0.0.1",
             port=port,
             user="onix",
@@ -900,7 +902,7 @@ def test_mysql_blip_during_processing_no_stuck_running(tmp_path: Path) -> None:
     (ftp_root / "incoming").mkdir(parents=True)
     port = _free_port()
     server = build_ftp_server(
-        __import__("onix_automation.config", fromlist=["DummyFtpConfig"]).DummyFtpConfig(
+        DummyFtpConfig(
             host="127.0.0.1",
             port=port,
             user="onix",

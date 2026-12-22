@@ -1388,9 +1388,20 @@ def main(argv: list[str] | None = None) -> int:
                     backoff = 5
                     _wait_for_cycle_or_shutdown(worker.shutdown_event, wake_event, wait_sec)
                 except Exception as exc:
-                    logger.error("Daemon loop error (%s); backing off %ss", exc, backoff)
-                    worker.shutdown_event.wait(backoff)
-                    backoff = min(backoff * 2, 300)
+                    if "Missing global lock row" in str(exc):
+                        wait_backoff = min(backoff, 30)
+                        logger.error(
+                            "Daemon loop error (%s); retrying in %ss "
+                            "(restore tab_app_locks seed row)",
+                            exc,
+                            wait_backoff,
+                        )
+                        worker.shutdown_event.wait(wait_backoff)
+                        backoff = min(wait_backoff * 2, 30)
+                    else:
+                        logger.error("Daemon loop error (%s); backing off %ss", exc, backoff)
+                        worker.shutdown_event.wait(backoff)
+                        backoff = min(backoff * 2, 300)
         finally:
             if worker.shutdown_event.is_set():
                 worker.request_shutdown()

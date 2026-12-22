@@ -70,7 +70,7 @@ def test_dockerfile_targets_and_env_key_parity() -> None:
     dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "AS tools" in dockerfile
     assert "default-mysql-client" in dockerfile
-    assert "AS dummy-ftp" in dockerfile
+    assert "AS dummy-ftp" not in dockerfile
     assert "AS runtime" in dockerfile
     assert not (PROJECT_ROOT / ".env.app.example").exists()
 
@@ -144,10 +144,10 @@ def test_docker_and_dev_compose_static_validation() -> None:
     assert "COPY scripts/ ./scripts/" in dockerfile
 
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
-    assert 'profiles: ["dev"]' in compose
-    assert "DUMMY_FTP_ROOT: /app/storage/ftp_root" in compose
-    assert '["python", "scripts/dummy_ftp_server.py"]' in compose
-    assert (root / "scripts" / "dummy_ftp_server.py").is_file()
+    assert "container_name: onix-mysql" in compose
+    assert "container_name: onix-automation-app" in compose
+    assert not (root / "scripts" / "dummy_ftp_server.py").exists()
+    assert not (root / "scripts" / "generate_dummy_files.py").exists()
 
 
 def test_schedule_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -401,7 +401,6 @@ def test_docker_secrets_isolation_and_allowlist_child_env(
     assert "MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required" in compose
     assert "APP_ENV_FILE:-.env" in compose
     assert "target: runtime" in compose
-    assert "target: dummy-ftp" in compose
     assert "STOP_GRACE_PERIOD" in compose
 
     from dotenv import dotenv_values
@@ -805,10 +804,10 @@ def test_production_config_validation_blocks_root_stubs_and_unverified_ftps(
 
 
 def test_docker_compose_restart_policies_present() -> None:
-    """Verify mysql, ftp, and app services all declare restart: unless-stopped."""
+    """Verify mysql and app services both declare restart: unless-stopped."""
     compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
     text = compose_path.read_text(encoding="utf-8")
-    assert text.count("restart: unless-stopped") == 3
+    assert text.count("restart: unless-stopped") == 2
 
 
 def test_default_limits_and_component_routing_config(
@@ -891,11 +890,11 @@ def test_app_env_required_and_production_guards(
         AppConfig.from_env()
 
 
-def test_dockerfile_includes_scripts_for_dummy_ftp_profile() -> None:
+def test_dockerfile_omits_dummy_ftp_and_keeps_scripts() -> None:
     root = Path(__file__).resolve().parents[2]
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY scripts/ ./scripts/" in dockerfile
-    assert (root / "scripts" / "dummy_ftp_server.py").is_file()
+    assert not (root / "scripts" / "dummy_ftp_server.py").exists()
 
 
 def test_production_enforces_ftps_and_tls_verify(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1000,3 +999,87 @@ def test_sftp_protocol_config_and_production_host_key_validation(
 
     monkeypatch.setenv("FTP_POST_DOWNLOAD_MTIME_CHECK", "true")
     assert AppConfig.from_env().ftp.post_download_mtime_check is True
+
+
+def test_disabled_code_updater_adapter_production_rules_and_fail_safe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """DisabledCodeUpdaterAdapter passes production when TSV skip is active and fails safe."""
+    from onix_automation.adapters.base import ItemContext
+    from onix_automation.adapters.disabled import DisabledCodeUpdaterAdapter
+
+    monkeypatch.delenv("ONIX_SKIP_DOTENV", raising=False)
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DB_HOST", "127.0.0.1")
+    monkeypatch.setenv("DB_NAME", "onix_tracking")
+    monkeypatch.setenv("DB_USER", "onix_app")
+    monkeypatch.setenv("DB_PASSWORD", "StrongProdDbPass#2026")
+    monkeypatch.setenv("FTP_HOST", "ftp.partner.com")
+    monkeypatch.setenv("FTP_USER", "onix")
+    monkeypatch.setenv("FTP_PASSWORD", "StrongProdFtpPass#2026")
+    monkeypatch.setenv("FTP_PROTOCOL", "sftp")
+    monkeypatch.setenv("FTP_PORT", "21222")
+    monkeypatch.setenv("SFTP_ALLOW_UNKNOWN_HOST_KEY", "false")
+    monkeypatch.setenv("SFTP_HOST_KEY_FINGERPRINT", "SHA256:abc123")
+    monkeypatch.setenv("EMAIL_ENABLED", "false")
+    monkeypatch.setenv("CONTENT_DETECT_ONIX_XML", "true")
+    monkeypatch.setenv("BUSINESS_DB_HOST", "127.0.0.1")
+    monkeypatch.setenv("BUSINESS_DB_NAME", "biz")
+    monkeypatch.setenv("BUSINESS_DB_USER", "biz_u")
+    monkeypatch.setenv("BUSINESS_DB_PASSWORD", "StrongBizPass#2026")
+    monkeypatch.setenv(
+        "CODE_UPDATER_ADAPTER",
+        "onix_automation.adapters.disabled.DisabledCodeUpdaterAdapter",
+    )
+    monkeypatch.setenv(
+        "ONIX_ENGINE_ADAPTER",
+        "onix_automation.adapters.python_service.PythonServiceAdapter",
+    )
+    monkeypatch.setenv(
+        "ONIX_ENGINE_PYTHON_TARGET",
+        "onix_automation.parsers.nielsen_onix.process_nielsen_onix_file",
+    )
+    monkeypatch.setenv("PYTHON_SERVICE_REQUIRES_BUSINESS_DB", "true")
+    monkeypatch.setenv("STORAGE_DOWNLOAD_DIR", str(tmp_path / "dl"))
+    monkeypatch.setenv("STORAGE_EXTRACTED_DIR", str(tmp_path / "ext"))
+    monkeypatch.setenv("ARCHIVE_DIR", str(tmp_path / "arch"))
+    monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
+
+    cfg = AppConfig.from_env()
+    assert cfg.components.code_updater_adapter.endswith("DisabledCodeUpdaterAdapter")
+
+    # Requires CONTENT_DETECT_ONIX_XML=true so .add XML doesn't route to CODE_UPDATER
+    monkeypatch.setenv("CONTENT_DETECT_ONIX_XML", "false")
+    with pytest.raises(ConfigError, match="CONTENT_DETECT_ONIX_XML=true"):
+        AppConfig.from_env()
+    monkeypatch.setenv("CONTENT_DETECT_ONIX_XML", "true")
+
+    # Cannot assign DisabledCodeUpdaterAdapter to ONIX_ENGINE_ADAPTER
+    monkeypatch.setenv(
+        "ONIX_ENGINE_ADAPTER",
+        "onix_automation.adapters.disabled.DisabledCodeUpdaterAdapter",
+    )
+    with pytest.raises(ConfigError, match="ONIX_ENGINE_ADAPTER"):
+        AppConfig.from_env()
+
+    # Fail-safe: direct process_item never returns fake SUCCESS
+    adapter = DisabledCodeUpdaterAdapter(
+        name="CODE_UPDATER",
+        accepted_item_types={"ADD"},
+        item_timeout_seconds=60,
+    )
+    res = adapter.process_item(
+        ItemContext(
+            file_id=1,
+            process_id=1,
+            item_id=1,
+            item_path=tmp_path / "unexpected.add",
+            item_type="ADD",
+            idempotency_key="k" * 64,
+            fencing_token=1,
+            business_db_conn_factory=None,
+        )
+    )
+    assert res.status == "FAILED"
+    assert res.retryable is False
+    assert "disabled" in (res.error_message or "").lower()
