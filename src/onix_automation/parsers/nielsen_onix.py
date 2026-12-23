@@ -1648,7 +1648,104 @@ def parse_xml_1(xml_file):
     return data
 
 
-def insert_product_category(data, conn: Any) -> int:
+_KEY_LOOKUP_CHUNK = 1000
+
+
+def _fetch_existing_keys(
+    cursor: Any,
+    table: str,
+    key_cols: tuple[str, ...],
+    values: list[tuple[Any, ...]],
+    key_indices: tuple[int, ...],
+) -> set[tuple[Any, ...]]:
+    """Return the subset of batch keys that already exist in ``table``."""
+    unique_keys: list[tuple[Any, ...]] = list(
+        dict.fromkeys(tuple(row[i] for i in key_indices) for row in values)
+    )
+    if not unique_keys:
+        return set()
+    existing: set[tuple[Any, ...]] = set()
+    col_list = ", ".join(key_cols)
+    for start in range(0, len(unique_keys), _KEY_LOOKUP_CHUNK):
+        chunk = unique_keys[start : start + _KEY_LOOKUP_CHUNK]
+        if len(key_cols) == 1:
+            placeholders = ",".join(["%s"] * len(chunk))
+            sql = f"SELECT {col_list} FROM {table} WHERE {key_cols[0]} IN ({placeholders})"
+            params: tuple[Any, ...] = tuple(k[0] for k in chunk)
+        else:
+            row_ph = "(" + ",".join(["%s"] * len(key_cols)) + ")"
+            placeholders = ",".join([row_ph] * len(chunk))
+            sql = f"SELECT {col_list} FROM {table} WHERE ({col_list}) IN ({placeholders})"
+            params = tuple(item for k in chunk for item in k)
+        cursor.execute(sql, params)
+        for db_row in cursor.fetchall():
+            existing.add(tuple(db_row))
+    return existing
+
+
+def _store_ignore_stats(
+    stats_out: dict[str, int | None] | None,
+    total_rows: int,
+    rowcount: int,
+) -> None:
+    if stats_out is None:
+        return
+    if 0 <= rowcount <= total_rows:
+        stats_out["inserted"] = rowcount
+        stats_out["updated"] = 0
+        stats_out["skipped"] = total_rows - rowcount
+    else:
+        stats_out["inserted"] = None
+        stats_out["updated"] = None
+        stats_out["skipped"] = None
+
+
+def _store_upsert_stats(
+    stats_out: dict[str, int | None] | None,
+    values: list[tuple[Any, ...]],
+    key_indices: tuple[int, ...],
+    existing: set[tuple[Any, ...]],
+    rowcount: int,
+) -> None:
+    """Compute exact (inserted, updated, skipped) for ON DUPLICATE KEY UPDATE.
+
+    Requires default MySQL CLIENT_FOUND_ROWS=OFF where rowcount adds:
+      1 per inserted row, 2 per updated row, 0 per unchanged duplicate row.
+    """
+    if stats_out is None:
+        return
+    seen: set[tuple[Any, ...]] = set()
+    inserted = 0
+    for row in values:
+        key = tuple(row[i] for i in key_indices)
+        if key not in existing and key not in seen:
+            inserted += 1
+        seen.add(key)
+
+    total = len(values)
+    diff = rowcount - inserted
+    if diff < 0 or diff % 2 != 0:
+        stats_out["inserted"] = None
+        stats_out["updated"] = None
+        stats_out["skipped"] = None
+        return
+    updated = diff // 2
+    if inserted + updated > total:
+        stats_out["inserted"] = None
+        stats_out["updated"] = None
+        stats_out["skipped"] = None
+        return
+    stats_out["inserted"] = inserted
+    stats_out["updated"] = updated
+    stats_out["skipped"] = total - inserted - updated
+
+
+def insert_product_category(
+    data,
+    conn: Any,
+    *,
+    stats_out: dict[str, int | None] | None = None,
+) -> int:
     cursor = conn.cursor()
     try:
         values = [(row["ISBN13"],) for row in data]
@@ -1657,7 +1754,9 @@ def insert_product_category(data, conn: Any) -> int:
         query = "INSERT IGNORE INTO tab_product_category_nielsen (ISBN13) VALUES (%s)"
         cursor.executemany(query, values)
         conn.commit()
-        return int(cursor.rowcount or 0)
+        rc = int(cursor.rowcount or 0)
+        _store_ignore_stats(stats_out, len(values), rc)
+        return rc
     except Exception:
         with contextlib.suppress(Exception):
             conn.rollback()
@@ -1666,7 +1765,12 @@ def insert_product_category(data, conn: Any) -> int:
         cursor.close()
 
 
-def insert_bisac_data(data, conn: Any) -> int:
+def insert_bisac_data(
+    data,
+    conn: Any,
+    *,
+    stats_out: dict[str, int | None] | None = None,
+) -> int:
     isbn_list = [row["ISBN13"] for row in data]
     if not isbn_list:
         return 0
@@ -1701,7 +1805,9 @@ def insert_bisac_data(data, conn: Any) -> int:
             """
             cursor.executemany(query, values)
             conn.commit()
-            return int(cursor.rowcount or 0)
+            rc = int(cursor.rowcount or 0)
+            _store_ignore_stats(stats_out, len(values), rc)
+            return rc
         return 0
     except Exception:
         with contextlib.suppress(Exception):
@@ -1711,7 +1817,12 @@ def insert_bisac_data(data, conn: Any) -> int:
         cursor.close()
 
 
-def insert_thema_data(data, conn: Any) -> int:
+def insert_thema_data(
+    data,
+    conn: Any,
+    *,
+    stats_out: dict[str, int | None] | None = None,
+) -> int:
     isbn_list = [row["ISBN13"] for row in data]
     if not isbn_list:
         return 0
@@ -1746,7 +1857,9 @@ def insert_thema_data(data, conn: Any) -> int:
             """
             cursor.executemany(query, values)
             conn.commit()
-            return int(cursor.rowcount or 0)
+            rc = int(cursor.rowcount or 0)
+            _store_ignore_stats(stats_out, len(values), rc)
+            return rc
         return 0
     except Exception:
         with contextlib.suppress(Exception):
@@ -1761,7 +1874,12 @@ def _row_val(row: dict[str, Any], key: str) -> Any:
     return row.get(key)
 
 
-def insert_or_update_data_tab_metadata(data, conn: Any) -> int:
+def insert_or_update_data_tab_metadata(
+    data,
+    conn: Any,
+    *,
+    stats_out: dict[str, int | None] | None = None,
+) -> int:
     cursor = conn.cursor()
     try:
         query = """
@@ -1785,9 +1903,16 @@ def insert_or_update_data_tab_metadata(data, conn: Any) -> int:
         ]
 
         if values:
+            existing = (
+                _fetch_existing_keys(cursor, "tab_metadata_nielsen", ("ISBN13",), values, (0,))
+                if stats_out is not None
+                else set()
+            )
             cursor.executemany(query, values)
             conn.commit()
-            return int(cursor.rowcount or 0)
+            rc = int(cursor.rowcount or 0)
+            _store_upsert_stats(stats_out, values, (0,), existing, rc)
+            return rc
         return 0
     except Exception:
         with contextlib.suppress(Exception):
@@ -1797,7 +1922,12 @@ def insert_or_update_data_tab_metadata(data, conn: Any) -> int:
         cursor.close()
 
 
-def insert_or_update_data_tab_metadata_extra(data, conn: Any) -> int:
+def insert_or_update_data_tab_metadata_extra(
+    data,
+    conn: Any,
+    *,
+    stats_out: dict[str, int | None] | None = None,
+) -> int:
     cursor = conn.cursor()
     try:
         query = """
@@ -1860,9 +1990,18 @@ def insert_or_update_data_tab_metadata_extra(data, conn: Any) -> int:
         ]
 
         if values:
+            existing = (
+                _fetch_existing_keys(
+                    cursor, "tab_metadata_extra_nielsen", ("ISBN13",), values, (0,)
+                )
+                if stats_out is not None
+                else set()
+            )
             cursor.executemany(query, values)
             conn.commit()
-            return int(cursor.rowcount or 0)
+            rc = int(cursor.rowcount or 0)
+            _store_upsert_stats(stats_out, values, (0,), existing, rc)
+            return rc
         return 0
     except Exception:
         with contextlib.suppress(Exception):
@@ -1872,7 +2011,12 @@ def insert_or_update_data_tab_metadata_extra(data, conn: Any) -> int:
         cursor.close()
 
 
-def insert_or_update_data_tab_metadata_extra_non_physical_books(data, conn: Any) -> int:
+def insert_or_update_data_tab_metadata_extra_non_physical_books(
+    data,
+    conn: Any,
+    *,
+    stats_out: dict[str, int | None] | None = None,
+) -> int:
     cursor = conn.cursor()
     try:
         query = """
@@ -1937,9 +2081,22 @@ def insert_or_update_data_tab_metadata_extra_non_physical_books(data, conn: Any)
         ]
 
         if values:
+            existing = (
+                _fetch_existing_keys(
+                    cursor,
+                    "tab_metadata_extra_non_physical_books_nielsen",
+                    ("ISBN13",),
+                    values,
+                    (0,),
+                )
+                if stats_out is not None
+                else set()
+            )
             cursor.executemany(query, values)
             conn.commit()
-            return int(cursor.rowcount or 0)
+            rc = int(cursor.rowcount or 0)
+            _store_upsert_stats(stats_out, values, (0,), existing, rc)
+            return rc
         return 0
     except Exception:
         with contextlib.suppress(Exception):
@@ -1949,7 +2106,12 @@ def insert_or_update_data_tab_metadata_extra_non_physical_books(data, conn: Any)
         cursor.close()
 
 
-def insert_or_update_data_tab_product_supply(data, conn: Any) -> int:
+def insert_or_update_data_tab_product_supply(
+    data,
+    conn: Any,
+    *,
+    stats_out: dict[str, int | None] | None = None,
+) -> int:
     cursor = conn.cursor()
     try:
         query = """
@@ -1985,9 +2147,22 @@ def insert_or_update_data_tab_product_supply(data, conn: Any) -> int:
         ]
 
         if values:
+            existing = (
+                _fetch_existing_keys(
+                    cursor,
+                    "tab_product_supply_nielsen",
+                    ("ISBN13", "MarketCountries"),
+                    values,
+                    (0, 1),
+                )
+                if stats_out is not None
+                else set()
+            )
             cursor.executemany(query, values)
             conn.commit()
-            return int(cursor.rowcount or 0)
+            rc = int(cursor.rowcount or 0)
+            _store_upsert_stats(stats_out, values, (0, 1), existing, rc)
+            return rc
         return 0
     except Exception:
         with contextlib.suppress(Exception):
@@ -1997,7 +2172,12 @@ def insert_or_update_data_tab_product_supply(data, conn: Any) -> int:
         cursor.close()
 
 
-def insert_or_update_data_tab_salerights(xml_file: str, conn: Any) -> int:
+def insert_or_update_data_tab_salerights(
+    xml_file: str,
+    conn: Any,
+    *,
+    stats_out: dict[str, int | None] | None = None,
+) -> int:
     """Execute Sales Rights extraction & SQL writes for .add and .upd files."""
     file = os.path.basename(xml_file)
     if not file.endswith((".add", ".upd")):
@@ -2142,8 +2322,20 @@ def insert_or_update_data_tab_salerights(xml_file: str, conn: Any) -> int:
 
             cursor.execute(query, values)
             row_count += 1
+            if stats_out is not None:
+                rc = int(cursor.rowcount or 0)
+                if rc == 1:
+                    stats_out["inserted"] = int(stats_out.get("inserted") or 0) + 1
+                elif rc == 2:
+                    stats_out["updated"] = int(stats_out.get("updated") or 0) + 1
+                elif rc == 0:
+                    stats_out["skipped"] = int(stats_out.get("skipped") or 0) + 1
 
         conn.commit()
+        if stats_out is not None:
+            stats_out.setdefault("inserted", 0)
+            stats_out.setdefault("updated", 0)
+            stats_out.setdefault("skipped", 0)
         return row_count
     except Exception:
         with contextlib.suppress(Exception):
@@ -2162,6 +2354,7 @@ def insert_isbn_history(
     conn: Any,
     *,
     event_date: date | None = None,
+    stats_out: dict[str, int | None] | None = None,
 ) -> int:
     """Record per-file ISBN13 occurrence counts in tab_isbn_history_nielsen.
 
@@ -2195,9 +2388,23 @@ def insert_isbn_history(
 
     cursor = conn.cursor()
     try:
+        existing = (
+            _fetch_existing_keys(
+                cursor,
+                "tab_isbn_history_nielsen",
+                ("ISBN13", "FILE_NAME"),
+                rows,
+                (0, 1),
+            )
+            if stats_out is not None
+            else set()
+        )
+        total_rc = 0
         for start in range(0, len(rows), _ISBN_HISTORY_BATCH_SIZE):
             cursor.executemany(sql, rows[start : start + _ISBN_HISTORY_BATCH_SIZE])
+            total_rc += int(cursor.rowcount or 0)
         conn.commit()
+        _store_upsert_stats(stats_out, rows, (0, 1), existing, total_rc)
     except Exception:
         with contextlib.suppress(Exception):
             conn.rollback()
@@ -2253,44 +2460,67 @@ def process_nielsen_onix_file(
     category_data = parse_xml_1(item_path)
 
     executed_tables: list[str] = []
+    table_stats: dict[str, dict[str, int | None]] = {}
     conn: Any = None
     try:
         conn = db_conn_factory()
         if extracted_data:
-            insert_or_update_data_tab_metadata(extracted_data, conn)
+            st: dict[str, int | None] = {}
+            insert_or_update_data_tab_metadata(extracted_data, conn, stats_out=st)
             if any(_row_val(row, "ISBN13_0") for row in extracted_data):
                 executed_tables.append("tab_metadata_nielsen")
+                table_stats["tab_metadata_nielsen"] = st
 
-            insert_or_update_data_tab_metadata_extra(extracted_data, conn)
+            st = {}
+            insert_or_update_data_tab_metadata_extra(extracted_data, conn, stats_out=st)
             if any(_row_val(row, "ISBN13_1") for row in extracted_data):
                 executed_tables.append("tab_metadata_extra_nielsen")
+                table_stats["tab_metadata_extra_nielsen"] = st
 
-            insert_or_update_data_tab_metadata_extra_non_physical_books(extracted_data, conn)
+            st = {}
+            insert_or_update_data_tab_metadata_extra_non_physical_books(
+                extracted_data, conn, stats_out=st
+            )
             if any(_row_val(row, "ISBN13_2") for row in extracted_data):
                 executed_tables.append("tab_metadata_extra_non_physical_books_nielsen")
+                table_stats["tab_metadata_extra_non_physical_books_nielsen"] = st
 
-            insert_or_update_data_tab_product_supply(extracted_data, conn)
+            st = {}
+            insert_or_update_data_tab_product_supply(extracted_data, conn, stats_out=st)
             if any(_row_val(row, "ISBN13_3") for row in extracted_data):
                 executed_tables.append("tab_product_supply_nielsen")
+                table_stats["tab_product_supply_nielsen"] = st
 
         if category_data:
-            insert_product_category(category_data, conn)
+            st = {}
+            insert_product_category(category_data, conn, stats_out=st)
             executed_tables.append("tab_product_category_nielsen")
+            table_stats["tab_product_category_nielsen"] = st
             if any(row.get("BISAC_Subjects") for row in category_data):
-                insert_bisac_data(category_data, conn)
+                st = {}
+                insert_bisac_data(category_data, conn, stats_out=st)
                 executed_tables.append("tab_product_category_bisac_nielsen")
+                table_stats["tab_product_category_bisac_nielsen"] = st
             if any(row.get("THEMA_Subjects") for row in category_data):
-                insert_thema_data(category_data, conn)
+                st = {}
+                insert_thema_data(category_data, conn, stats_out=st)
                 executed_tables.append("tab_product_category_thema_nielsen")
+                table_stats["tab_product_category_thema_nielsen"] = st
 
-        sr_count = insert_or_update_data_tab_salerights(item_path, conn)
+        st = {}
+        sr_count = insert_or_update_data_tab_salerights(item_path, conn, stats_out=st)
         if sr_count > 0 or os.path.basename(item_path).endswith((".add", ".upd")):
             executed_tables.append("tab_salerights_nielsen")
+            table_stats["tab_salerights_nielsen"] = st
 
         if extracted_data:
-            history_count = insert_isbn_history(extracted_data, os.path.basename(item_path), conn)
+            st = {}
+            history_count = insert_isbn_history(
+                extracted_data, os.path.basename(item_path), conn, stats_out=st
+            )
             if history_count > 0:
                 executed_tables.append("tab_isbn_history_nielsen")
+                table_stats["tab_isbn_history_nielsen"] = st
     except mysql.connector.Error as exc:
         retryable = _is_retryable_mysql_error(exc)
         err_no = getattr(exc, "errno", None)
@@ -2313,15 +2543,19 @@ def process_nielsen_onix_file(
             with contextlib.suppress(Exception):
                 conn.close()
 
-    # Exact insert/update/skipped breakdown is not reported by MySQL ON DUPLICATE KEY UPDATE /
-    # INSERT IGNORE without altering original SQL; report touched tables with unknown (None) counts.
     counts = [
-        TargetTableCount(target_table=tbl, inserted=None, updated=None, skipped=None)
+        TargetTableCount(
+            target_table=tbl,
+            inserted=table_stats.get(tbl, {}).get("inserted"),
+            updated=table_stats.get(tbl, {}).get("updated"),
+            skipped=table_stats.get(tbl, {}).get("skipped"),
+        )
         for tbl in executed_tables
     ]
+    inserted_vals = [c.inserted for c in counts if c.inserted is not None]
     return ItemResult(
         status="SUCCESS",
         counts=counts,
-        records_processed=None,
+        records_processed=sum(inserted_vals) if inserted_vals else None,
         error_message=None,
     )

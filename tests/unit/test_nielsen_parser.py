@@ -430,7 +430,6 @@ def test_db_writes_connection_ownership_empty_isbn_and_salesrights(tmp_path: Pat
         db_conn_factory=_factory,
     )
     assert res_add.status == "SUCCESS"
-    assert res_add.records_processed is None  # Never fabricated
     assert res_add.counts is not None
     tables = [c.target_table for c in res_add.counts]
     assert tables == [
@@ -444,9 +443,13 @@ def test_db_writes_connection_ownership_empty_isbn_and_salesrights(tmp_path: Pat
         "tab_salerights_nielsen",
         "tab_isbn_history_nielsen",
     ]
-    assert all(
-        c.inserted is None and c.updated is None and c.skipped is None for c in res_add.counts
-    )
+    by_table = {c.target_table: c for c in res_add.counts}
+    # Fake _RecordingCursor returns rowcount=len(seq_params) for executemany
+    assert by_table["tab_isbn_history_nielsen"].inserted == 3
+    assert by_table["tab_isbn_history_nielsen"].updated == 0
+    assert by_table["tab_isbn_history_nielsen"].skipped == 0
+    assert by_table["tab_product_category_nielsen"].inserted == 1
+    assert by_table["tab_product_category_nielsen"].skipped == 0
     conn_add = created_conns[0]
     assert conn_add.closed is True
     assert all(c.closed for c in conn_add.cursors)
@@ -893,3 +896,31 @@ def test_insert_isbn_history_counts_idempotency_and_cursor_cleanup() -> None:
         == 0
     )
     assert conn_empty.executed == []
+
+
+def test_store_upsert_and_ignore_stats_exact_math() -> None:
+    """Verify exact inserted/updated/skipped calculation for MySQL rowcount semantics."""
+    from onix_automation.parsers import nielsen_onix
+
+    # INSERT IGNORE: 5 rows sent, 3 inserted -> 0 updated, 2 skipped
+    ig: dict[str, int | None] = {}
+    nielsen_onix._store_ignore_stats(ig, total_rows=5, rowcount=3)
+    assert ig == {"inserted": 3, "updated": 0, "skipped": 2}
+
+    # ON DUPLICATE KEY UPDATE: 3 rows -> 1 new (rc=1), 1 changed (rc=2), 1 unchanged (rc=0)
+    values = [("9780000000001", "A"), ("9780000000002", "B"), ("9780000000003", "C")]
+    existing = {("9780000000002",), ("9780000000003",)}
+    up: dict[str, int | None] = {}
+    nielsen_onix._store_upsert_stats(up, values, (0,), existing, rowcount=3)
+    assert up == {"inserted": 1, "updated": 1, "skipped": 1}
+
+    # Duplicate key inside same batch: rowcount=1+0=1 -> 1 inserted, 0 updated, 1 skipped
+    dup_vals = [("9780000000009", "X"), ("9780000000009", "X")]
+    dp: dict[str, int | None] = {}
+    nielsen_onix._store_upsert_stats(dp, dup_vals, (0,), set(), rowcount=1)
+    assert dp == {"inserted": 1, "updated": 0, "skipped": 1}
+
+    # Inconsistent rowcount falls back safely to None rather than fabricating numbers
+    bad: dict[str, int | None] = {}
+    nielsen_onix._store_upsert_stats(bad, values, (0,), existing, rowcount=2)
+    assert bad == {"inserted": None, "updated": None, "skipped": None}
