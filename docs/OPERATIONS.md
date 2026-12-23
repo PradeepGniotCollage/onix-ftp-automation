@@ -53,9 +53,9 @@ If an online DDL sequence fails mid-way, stop immediately, preserve the pre-upgr
 |---|---|---|
 | `MOVED_TO_HOLD` | Non-retryable validation/corrupt ZIP/XML error, exhausted `MAX_RETRIES`, or `STRICT_MODE_MAX_BLOCK_MINUTES` exceeded | Inspect `tab_ftp_files.ERROR_MSG` / `status`; fix upstream or `requeue` / `skip` |
 | `WORKER_LOST` | Worker heartbeat expired (`LEASE_TIMEOUT_SECONDS`); lock stolen by active instance | Verify host health/OOM logs; file is auto-retried unless retries exhausted |
-| `SCANNER_FAILURE` | FTP outage or listing error during scheduled scan slot (up to 6 exponential-backoff attempts) | Check vendor FTPS availability & credentials (`diagnose_smtp_tls.py` / FTP logs) |
+| `SCANNER_FAILURE` | FTP outage or listing error during scheduled scan slot (up to 6 exponential-backoff attempts) | Check vendor FTPS/SFTP availability & credentials (use `diagnose_smtp_tls.py` only for SMTP TLS diagnostics) |
 | `SCAN_EMPTY_SUSPECT` | Directory `NLST` found files but zero passed `SIZE` / stat | Check FTP permissions or ASCII vs binary `SIZE` support (`FTP_TIME_SOURCE`) |
-| `UNEXPECTED_SKIPPED_FILE` | File hit unexpected `SKIPPED_*` (`MALFORMED_XML`, `UNEXPECTED_XML_ROOT`, `UNSUPPORTED_FILE_TYPE`) | Confirm with vendor whether upload was corrupted or invalid format (expected TSV skips do not alert) |
+| `UNEXPECTED_SKIPPED` | File hit unexpected `SKIPPED_*` (`MALFORMED_XML`, `UNEXPECTED_XML_ROOT`, `UNSUPPORTED_FILE_TYPE`) | Confirm with vendor whether upload was corrupted or invalid format (expected TSV skips and configured extension exclusions do not alert) |
 | `REMOTE_ACTION_SKIPPED_CHANGED` | Vendor modified size/mtime on FTP before `REMOTE_ACTION` (`move`/`delete`); remote file preserved | Safe no-op; next scan registers updated remote file |
 | `CLOCK_SKEW_WARNING` | Server vs UTC clock offset exceeded threshold (`FTP_CLOCK_OFFSET_AUTO` / probe permissions) | Enable `FTP_CLOCK_OFFSET_AUTO=true` (and `FTP_CLOCK_PROBE_ALLOW_UPLOAD=true` only with vendor approval) |
 
@@ -72,6 +72,9 @@ python -m onix_automation.main requeue --file-id <ID> --from-download
 
 # Permanently skip a corrupt/obsolete HOLD or FAILED file:
 python -m onix_automation.main skip --file-id <ID> --reason "Confirmed bad batch by vendor"
+
+# Reprocess an already COMPLETED file (uses archived ZIP, resets all items, records audit event):
+python -m onix_automation.main reprocess --file-id <ID> --reason "Reload after parser update"
 ```
 
 ### Graceful Shutdown (`STOP_GRACE_PERIOD` vs `ITEM_TIMEOUT_SECONDS`)

@@ -2,7 +2,7 @@
 
 Production-grade ONIX FTP Automation service in **Python 3.12+** and **MySQL 8.0.16+** (`InnoDB`, `utf8mb4`, plain SQL with `mysql-connector-python`, zero ORM).
 
-See also: [Operations & Runbook](docs/OPERATIONS.md) | [Changelog](CHANGELOG.md)
+See also: [Operations & Runbook](docs/OPERATIONS.md)
 
 ---
 
