@@ -30,17 +30,22 @@ def _make_business_db_conn_factory(bcfg: BusinessDbConfig) -> Any:
 
     # Create a new MySQL connection to the business database.
     def _factory() -> mysql.connector.MySQLConnection:
-        return mysql.connector.connect(
-            host=bcfg.host,
-            port=bcfg.port,
-            database=bcfg.database,
-            user=bcfg.user,
-            password=bcfg.password,
-            charset="utf8mb4",
-            use_unicode=True,
-            autocommit=False,
-            time_zone="+00:00",
-        )
+        kwargs: dict[str, Any] = {
+            "host": bcfg.host,
+            "port": bcfg.port,
+            "database": bcfg.database,
+            "user": bcfg.user,
+            "password": bcfg.password,
+            "charset": "utf8mb4",
+            "use_unicode": True,
+            "autocommit": False,
+            "time_zone": "+00:00",
+        }
+        if bcfg.ssl_ca:
+            kwargs["ssl_ca"] = bcfg.ssl_ca
+            kwargs["ssl_verify_cert"] = True
+            kwargs["ssl_verify_identity"] = bcfg.ssl_verify_identity
+        return mysql.connector.connect(**kwargs)
 
     return _factory
 

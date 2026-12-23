@@ -83,6 +83,7 @@ class DbConfig:
     lock_retry_base_seconds: float
     ssl_ca: str | None = None
     ssl_verify_identity: bool = True
+    ssl_allow_insecure: bool = False
 
     # Load and validate tracking database configuration from environment.
     @classmethod
@@ -114,6 +115,10 @@ class DbConfig:
             os.getenv("DB_SSL_VERIFY_IDENTITY", "true"),
             "DB_SSL_VERIFY_IDENTITY",
         )
+        ssl_allow_insecure = _parse_bool(
+            os.getenv("DB_SSL_ALLOW_INSECURE", "false"),
+            "DB_SSL_ALLOW_INSECURE",
+        )
 
         return cls(
             host=host,
@@ -135,6 +140,7 @@ class DbConfig:
             ),
             ssl_ca=ssl_ca,
             ssl_verify_identity=ssl_verify_identity,
+            ssl_allow_insecure=ssl_allow_insecure,
         )
 
 
@@ -807,6 +813,7 @@ class OperationalConfig:
     content_detect_onix_xml: bool = False
     remote_action_on_skipped: bool = False
     alert_webhook_allow_private: bool = False
+    alert_dedupe_retention_days: int = 7
 
     # From env.
     @classmethod
@@ -859,6 +866,11 @@ class OperationalConfig:
             event_retention_days=_parse_int(
                 os.getenv("EVENT_RETENTION_DAYS", "0"),
                 "EVENT_RETENTION_DAYS",
+                minimum=0,
+            ),
+            alert_dedupe_retention_days=_parse_int(
+                os.getenv("ALERT_DEDUPE_RETENTION_DAYS", "7"),
+                "ALERT_DEDUPE_RETENTION_DAYS",
                 minimum=0,
             ),
             cleanup_interval_seconds=_parse_int(
@@ -918,6 +930,9 @@ class BusinessDbConfig:
     database: str
     user: str
     password: str
+    ssl_ca: str | None = None
+    ssl_verify_identity: bool = True
+    ssl_allow_insecure: bool = False
 
     # From env optional.
     @classmethod
@@ -933,6 +948,17 @@ class BusinessDbConfig:
                 "BUSINESS_DB_NAME, BUSINESS_DB_USER, and BUSINESS_DB_PASSWORD are required "
                 "when BUSINESS_DB_HOST is set"
             )
+        ssl_ca = os.getenv("BUSINESS_DB_SSL_CA", "").strip() or None
+        if ssl_ca is not None and not Path(ssl_ca).is_file():
+            raise ConfigError(f"BUSINESS_DB_SSL_CA does not exist or is not a file: {ssl_ca!r}")
+        ssl_verify_identity = _parse_bool(
+            os.getenv("BUSINESS_DB_SSL_VERIFY_IDENTITY", "true"),
+            "BUSINESS_DB_SSL_VERIFY_IDENTITY",
+        )
+        ssl_allow_insecure = _parse_bool(
+            os.getenv("BUSINESS_DB_SSL_ALLOW_INSECURE", "false"),
+            "BUSINESS_DB_SSL_ALLOW_INSECURE",
+        )
         return cls(
             host=host,
             port=_parse_int(
@@ -944,6 +970,9 @@ class BusinessDbConfig:
             database=database,
             user=user,
             password=password,
+            ssl_ca=ssl_ca,
+            ssl_verify_identity=ssl_verify_identity,
+            ssl_allow_insecure=ssl_allow_insecure,
         )
 
 
@@ -993,6 +1022,11 @@ _KNOWN_DB_FTP_LEASE_ENV_KEYS = {
     "FTP_SCAN_ON_STARTUP",
     "FTP_SCAN_MAX_INTERVAL_SECONDS",
     "LEASE_TIMEOUT_SECONDS",
+    "BUSINESS_DB_SSL_CA",
+    "BUSINESS_DB_SSL_VERIFY_IDENTITY",
+    "BUSINESS_DB_SSL_ALLOW_INSECURE",
+    "DB_SSL_ALLOW_INSECURE",
+    "ALERT_DEDUPE_RETENTION_DAYS",
 }
 
 
@@ -1205,13 +1239,36 @@ def validate_production_config(cfg: AppConfig) -> None:
         raise ConfigError("ONIX_SKIP_DOTENV cannot be enabled when APP_ENV=production")
     if cfg.db.host.strip().lower() not in {"127.0.0.1", "localhost", "::1", "mysql"}:
         if not cfg.db.ssl_ca:
-            raise ConfigError("DB_SSL_CA is required when APP_ENV=production and DB_HOST is remote")
-        if not cfg.db.ssl_verify_identity:
+            if not cfg.db.ssl_allow_insecure:
+                raise ConfigError(
+                    "DB_SSL_CA is required when APP_ENV=production and DB_HOST is remote "
+                    "(or set DB_SSL_ALLOW_INSECURE=true to explicitly opt out)"
+                )
+        elif not cfg.db.ssl_verify_identity:
             raise ConfigError(
                 "DB_SSL_VERIFY_IDENTITY must be true when APP_ENV=production and DB_HOST is remote"
             )
     elif cfg.db.ssl_ca and not cfg.db.ssl_verify_identity:
         raise ConfigError("DB_SSL_VERIFY_IDENTITY must be true when DB_SSL_CA is set in production")
+    if cfg.business_db is not None:
+        if cfg.business_db.host.strip().lower() not in {"127.0.0.1", "localhost", "::1", "mysql"}:
+            if not cfg.business_db.ssl_ca:
+                if not cfg.business_db.ssl_allow_insecure:
+                    raise ConfigError(
+                        "BUSINESS_DB_SSL_CA is required when APP_ENV=production and "
+                        "BUSINESS_DB_HOST is remote (or set BUSINESS_DB_SSL_ALLOW_INSECURE=true "
+                        "to explicitly opt out)"
+                    )
+            elif not cfg.business_db.ssl_verify_identity:
+                raise ConfigError(
+                    "BUSINESS_DB_SSL_VERIFY_IDENTITY must be true when APP_ENV=production and "
+                    "BUSINESS_DB_HOST is remote"
+                )
+        elif cfg.business_db.ssl_ca and not cfg.business_db.ssl_verify_identity:
+            raise ConfigError(
+                "BUSINESS_DB_SSL_VERIFY_IDENTITY must be true when BUSINESS_DB_SSL_CA is set "
+                "in production"
+            )
     if cfg.db.user.strip().lower() == "root":
         raise ConfigError(
             "DB_USER='root' is not allowed when APP_ENV=production; "

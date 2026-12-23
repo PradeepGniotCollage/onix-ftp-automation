@@ -1083,3 +1083,120 @@ def test_disabled_code_updater_adapter_production_rules_and_fail_safe(
     assert res.status == "FAILED"
     assert res.retryable is False
     assert "disabled" in (res.error_message or "").lower()
+
+
+def test_business_db_ssl_config_pyproject_compose_and_requeue_order(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify M1 (Business DB SSL), M2 (paramiko dep), M3/L6 (Compose), and L5 (requeue order)."""
+    from typing import Any
+
+    from onix_automation.config import BusinessDbConfig
+    from onix_automation.main import requeue_hold_file
+
+    # M1: invalid CA path fails fast
+    monkeypatch.setenv("BUSINESS_DB_HOST", "biz.example.com")
+    monkeypatch.setenv("BUSINESS_DB_NAME", "biz")
+    monkeypatch.setenv("BUSINESS_DB_USER", "biz_app")
+    monkeypatch.setenv("BUSINESS_DB_PASSWORD", "StrongPass!1234")
+    monkeypatch.setenv("BUSINESS_DB_SSL_CA", str(tmp_path / "missing-ca.pem"))
+    with pytest.raises(ConfigError, match="BUSINESS_DB_SSL_CA"):
+        BusinessDbConfig.from_env_optional()
+
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("DUMMY CA", encoding="utf-8")
+    monkeypatch.setenv("BUSINESS_DB_SSL_CA", str(ca_file))
+    monkeypatch.setenv("BUSINESS_DB_SSL_VERIFY_IDENTITY", "true")
+    bcfg = BusinessDbConfig.from_env_optional()
+    assert bcfg is not None
+    assert bcfg.ssl_ca == str(ca_file)
+    assert bcfg.ssl_verify_identity is True
+
+    root = Path(__file__).resolve().parents[2]
+    # M2: paramiko declared in pyproject.toml dependencies
+    pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "paramiko==" in pyproject_text
+
+    # M3 & L6: docker-compose sets DB_HOST to mysql service and configurable mem_limit
+    compose_text = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "DB_HOST: ${DOCKER_DB_HOST:-mysql}" in compose_text
+    assert "mem_limit: ${APP_MEM_LIMIT:-2g}" in compose_text
+
+    # L5: failed DB commit during requeue --from-download must NOT delete local files
+    dl_dir = tmp_path / "dl"
+    ext_dir = tmp_path / "ext" / "99"
+    dl_dir.mkdir(parents=True)
+    ext_dir.mkdir(parents=True)
+    zip_file = dl_dir / "99_test.add.zip"
+    zip_file.write_bytes(b"zip")
+    (ext_dir / "item.xml").write_text("<ONIXMessage/>", encoding="utf-8")
+
+    class _FakeStorage:
+        download_dir = dl_dir
+        extracted_dir = tmp_path / "ext"
+
+    class _FakeCfg:
+        storage = _FakeStorage()
+
+    class _FailDb:
+        def run_with_retry(self, _fn: Any, operation_name: str = "") -> Any:
+            assert operation_name == "requeue_hold_file"
+            raise RuntimeError("simulated DB commit failure")
+
+    with pytest.raises(RuntimeError, match="simulated DB commit failure"):
+        requeue_hold_file(_FakeCfg(), _FailDb(), file_id=99, from_download=True)  # type: ignore[arg-type]
+    assert zip_file.exists()
+    assert (ext_dir / "item.xml").exists()
+
+
+def test_production_ssl_requires_ca_unless_explicit_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #20: remote DB and BUSINESS_DB require SSL CA in prod unless opted out."""
+    from dataclasses import replace
+
+    from onix_automation.config import BusinessDbConfig, validate_production_config
+    from tests.helpers import make_env_cfg
+
+    cfg = make_env_cfg(tmp_path, ftp_port=2121, monkeypatch=monkeypatch)
+    monkeypatch.delenv("ONIX_SKIP_DOTENV", raising=False)
+    cfg = replace(
+        cfg,
+        db=replace(
+            cfg.db,
+            host="tracking.remote.example.com",
+            user="onix_app",
+            password="StrongPassword!123",
+            ssl_ca=None,
+            ssl_verify_identity=True,
+            ssl_allow_insecure=False,
+        ),
+        business_db=BusinessDbConfig(
+            host="biz.remote.example.com",
+            port=3306,
+            database="biz_db",
+            user="biz_app",
+            password="StrongPassword!123",
+            ssl_ca=None,
+            ssl_verify_identity=True,
+            ssl_allow_insecure=False,
+        ),
+    )
+    with pytest.raises(ConfigError, match="DB_SSL_CA is required"):
+        validate_production_config(cfg)
+
+    # Explicit opt-out on tracking DB moves check to remote BUSINESS_DB_SSL_CA
+    cfg_biz_fail = replace(cfg, db=replace(cfg.db, ssl_allow_insecure=True))
+    with pytest.raises(ConfigError, match="BUSINESS_DB_SSL_CA is required"):
+        validate_production_config(cfg_biz_fail)
+
+    # Explicit opt-out on both passes SSL validation (may stop later on non-SSL rule)
+    cfg_both_opt_out = replace(
+        cfg_biz_fail,
+        business_db=replace(cfg_biz_fail.business_db, ssl_allow_insecure=True),  # type: ignore[arg-type]
+    )
+    try:
+        validate_production_config(cfg_both_opt_out)
+    except ConfigError as exc:
+        assert "SSL" not in str(exc)
