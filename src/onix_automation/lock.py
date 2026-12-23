@@ -18,7 +18,11 @@ from onix_automation.config import DbConfig, EmailConfig, OrchestratorConfig
 from onix_automation.db import DatabaseManager, create_direct_connection
 from onix_automation.errors import LockLostError
 from onix_automation.events import record_event
-from onix_automation.file_scheduler import compute_backoff_seconds, pick_next_candidate
+from onix_automation.file_scheduler import (
+    compute_backoff_seconds,
+    find_newer_completed_file,
+    pick_next_candidate,
+)
 from onix_automation.tables import (
     TAB_APP_LOCKS,
     TAB_FILE_HISTORY,
@@ -377,11 +381,50 @@ class LockManager:
                             )
                             strict_hold_alerts.append((blk_fid, blk_name, blk_err))
 
-                candidate = pick_next_candidate(
-                    cur,
-                    self.orch_cfg.ordering_mode,
-                    key_mode=self.orch_cfg.ordering_key_mode,
-                )
+                candidate = None
+                for _attempt in range(50):
+                    cand = pick_next_candidate(
+                        cur,
+                        self.orch_cfg.ordering_mode,
+                        key_mode=self.orch_cfg.ordering_key_mode,
+                    )
+                    if cand is None:
+                        break
+                    if (
+                        self.orch_cfg.ordering_mode == "skip_blocked"
+                        and cand.process_status == "FAILED"
+                    ):
+                        newer = find_newer_completed_file(
+                            cur,
+                            cand.file_id,
+                            key_mode=self.orch_cfg.ordering_key_mode,
+                        )
+                        if newer is not None:
+                            newer_fid, newer_name = newer
+                            stale_err = (
+                                f"[STALE_RETRY_BLOCKED] Newer file_id={newer_fid} "
+                                f"({newer_name}) is already COMPLETED; refusing automatic "
+                                "retry to avoid overwriting newer data. Manual review required."
+                            )
+                            cur.execute(
+                                f"UPDATE {TAB_FTP_FILES} "
+                                "SET STATUS = 'HOLD', RETRY_AT = NULL, ERROR_MSG = %s "
+                                "WHERE FILE_ID = %s AND STATUS = 'FAILED'",
+                                (stale_err, cand.file_id),
+                            )
+                            record_event(
+                                cur,
+                                file_id=cand.file_id,
+                                process_id=cand.process_id,
+                                event_type="MOVED_TO_HOLD",
+                                event_message=stale_err,
+                            )
+                            strict_hold_alerts.append(
+                                (cand.file_id, cand.remote_file_name, stale_err)
+                            )
+                            continue
+                    candidate = cand
+                    break
                 if candidate is None:
                     if lock_status == "LOCKED":
                         cur.execute(

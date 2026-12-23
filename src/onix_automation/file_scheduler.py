@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from onix_automation.ordering import file_ordering_key
 from onix_automation.tables import TAB_FTP_FILES
 
 logger = logging.getLogger(__name__)
@@ -173,3 +174,53 @@ def pick_next_candidate(
         file_size=int(file_size),
         checksum=checksum,
     )
+
+
+def find_newer_completed_file(
+    cur: Any,
+    file_id: int,
+    *,
+    key_mode: str = "date_seq",
+) -> tuple[int, str] | None:
+    """Return ``(newer_file_id, newer_file_name)`` if a newer file is already COMPLETED.
+
+    Used under ORDERING_MODE=skip_blocked before retrying an older FAILED file so
+    that stale older data cannot silently overwrite newer COMPLETED records.
+    """
+    cur.execute(
+        f"SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1) AS FILE_NAME, "
+        "REMOTE_MTIME, FOUND_AT "
+        f"FROM {TAB_FTP_FILES} WHERE FILE_ID = %s",
+        (file_id,),
+    )
+    cand_row = cur.fetchone()
+    if cand_row is None:
+        return None
+    cand_fid, cand_name, cand_mtime, cand_found = cand_row
+    cand_key = file_ordering_key(
+        str(cand_name),
+        cand_mtime,
+        cand_found,
+        file_id=int(cand_fid),
+        key_mode=key_mode,
+    )
+
+    cur.execute(
+        f"SELECT FILE_ID, SUBSTRING_INDEX(FILE_PATH, '/', -1) AS FILE_NAME, "
+        "REMOTE_MTIME, FOUND_AT "
+        f"FROM {TAB_FTP_FILES} "
+        "WHERE STATUS = 'COMPLETED' AND FILE_ID <> %s",
+        (file_id,),
+    )
+    for row in cur.fetchall():
+        other_fid, other_name, other_mtime, other_found = row
+        other_key = file_ordering_key(
+            str(other_name),
+            other_mtime,
+            other_found,
+            file_id=int(other_fid),
+            key_mode=key_mode,
+        )
+        if other_key > cand_key:
+            return (int(other_fid), str(other_name))
+    return None
