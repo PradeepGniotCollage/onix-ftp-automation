@@ -23,14 +23,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from pyftpdlib.handlers import FTPHandler
-from scripts.dummy_ftp_server import build_ftp_server
-from scripts.generate_dummy_files import generate_dummy_files
 
 from onix_automation.config import (
     AppConfig,
     ComponentConfig,
     DbConfig,
-    DummyFtpConfig,
     EmailConfig,
     FtpConfig,
     OperationalConfig,
@@ -54,13 +51,16 @@ from onix_automation.scheduler import ScheduledFtpScanner
 from onix_automation.steps import StepContext
 from onix_automation.steps.download import run_download
 from onix_automation.worker import Worker
-from tests.helpers import cleanup_db as _cleanup_db
-from tests.helpers import free_port as _free_port
-from tests.helpers import ftp_cfg as _local_ftp_cfg
 from tests.helpers import (
+    DummyFtpConfig,
+    build_ftp_server,
+    generate_dummy_files,
     make_pipeline_cfg,
     make_scheduler_cfg,
 )
+from tests.helpers import cleanup_db as _cleanup_db
+from tests.helpers import free_port as _free_port
+from tests.helpers import ftp_cfg as _local_ftp_cfg
 from tests.helpers import write_zip_entries as _write_zip
 
 
@@ -439,10 +439,6 @@ def test_mysql_scheduler_with_real_ftp_concurrency_and_restart(tmp_path: Any) ->
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
 
-    from scripts.dummy_ftp_server import build_ftp_server
-
-    from onix_automation.config import DummyFtpConfig
-
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         ftp_port = int(s.getsockname()[1])
@@ -581,8 +577,6 @@ def test_mysql_e2e_sequential_onix_validation_cli_adapter_and_archival(
 ) -> None:
     if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
         pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
-
-    from scripts.dummy_ftp_server import build_ftp_server
 
     # External CLI parser script simulating real ONIX extraction + business DB confirmation
     parser_script = tmp_path / "ext_onix_cli.py"
