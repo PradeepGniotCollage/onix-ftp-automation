@@ -30,6 +30,7 @@ services:
     container_name: onix-automation-app
     restart: unless-stopped
     stop_grace_period: ${STOP_GRACE_PERIOD:-120s}
+    mem_limit: ${APP_MEM_LIMIT:-2g}
     depends_on:
       mysql:
         condition: service_healthy
@@ -37,6 +38,7 @@ services:
       - ${APP_ENV_FILE:-.env}
     environment:
       PYTHONPATH: /app/src
+      DB_HOST: ${DOCKER_DB_HOST:-mysql}
     volumes:
       # Named volume avoids root-owned bind mount PermissionError for uid 10001.
       # Optional bind mount (run `chown -R 10001:10001 ./storage` first):

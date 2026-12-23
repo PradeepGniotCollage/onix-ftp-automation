@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from onix_automation.alerts import cleanup_alert_dedupe_records
 from onix_automation.config import AppConfig
 from onix_automation.db import DatabaseManager
 from onix_automation.events import record_event
@@ -25,6 +26,7 @@ class CleanupReport:
     dry_run: bool
     deleted_paths: list[str] = field(default_factory=list)
     events_pruned: int = 0
+    alert_dedupe_pruned: int = 0
 
 
 _APP_ARCHIVE_NAME_RE = re.compile(r"^\d+_.+$")
@@ -176,6 +178,18 @@ def run_cleanup(
                 cur.close()
 
         report.events_pruned = db.run_with_retry(_prune_events, operation_name="cleanup_events")
+
+    raw_dedupe_days = getattr(app_cfg.ops, "alert_dedupe_retention_days", 0)
+    if (
+        isinstance(raw_dedupe_days, int)
+        and not isinstance(raw_dedupe_days, bool)
+        and raw_dedupe_days > 0
+    ):
+        report.alert_dedupe_pruned = cleanup_alert_dedupe_records(
+            db,
+            retention_days=raw_dedupe_days,
+            dry_run=dry_run,
+        )
 
     if not dry_run:
         recover_failed_local_housekeeping(app_cfg, db)

@@ -846,3 +846,50 @@ def test_retry_pending_notifications_includes_failed_status_and_rebuilds(
 
     crit_payload = sched._rebuild_payload_for_run(run_id=77, notif_type="CRITICAL_ERROR")
     assert crit_payload is not None and crit_payload.notification_type == "CRITICAL_ERROR"
+
+
+def test_scan_empty_suspect_email_alert_sent_and_deduped() -> None:
+    """M6: SCAN_EMPTY_SUSPECT is allowed by send_event_alert_email and respects dedupe."""
+    from onix_automation.alerts import _ALERT_DEDUPE_CACHE, send_event_alert_email
+    from onix_automation.config import EmailConfig
+
+    _ALERT_DEDUPE_CACHE.clear()
+    email_cfg = EmailConfig(
+        enabled=True,
+        test_mode=True,
+        internal_smtp_server="mail.example.com",
+        internal_smtp_port=587,
+        internal_email_user="sender@example.com",
+        internal_email_pass="StrongPass!1234",
+        email_from="sender@example.com",
+        email_to=("ops@example.com",),
+        email_cc=(),
+        email_bcc=(),
+        smtp_timeout=10,
+        smtp_use_tls=True,
+    )
+    captured: list[dict[str, Any]] = []
+    sent_first = send_event_alert_email(
+        email_cfg,
+        event_type="SCAN_EMPTY_SUSPECT",
+        file_id=0,
+        file_name="/incoming",
+        error_summary="Zero files returned after previous non-empty scan",
+        dedupe_key="empty-suspect-test",
+        dedupe_ttl_seconds=300.0,
+        captured_sink=captured,
+    )
+    sent_dup = send_event_alert_email(
+        email_cfg,
+        event_type="SCAN_EMPTY_SUSPECT",
+        file_id=0,
+        file_name="/incoming",
+        error_summary="Zero files returned after previous non-empty scan",
+        dedupe_key="empty-suspect-test",
+        dedupe_ttl_seconds=300.0,
+        captured_sink=captured,
+    )
+    assert sent_first is True
+    assert sent_dup is False
+    assert len(captured) == 1
+    assert "SCAN_EMPTY_SUSPECT" in captured[0]["subject"]

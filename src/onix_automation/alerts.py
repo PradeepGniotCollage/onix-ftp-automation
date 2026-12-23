@@ -85,6 +85,44 @@ def _record_db_alert_sent(db: Any, *, dedupe_hash: str) -> None:
         logger.warning("Failed to record persistent alert dedupe state: %s", exc)
 
 
+def cleanup_alert_dedupe_records(
+    db: Any,
+    *,
+    retention_days: int,
+    batch_size: int = 1000,
+    dry_run: bool = False,
+) -> int:
+    """Safely prune expired ALERT_DEDUPE rows from TAB_SCAN in bounded UTC batches."""
+    if db is None or retention_days <= 0:
+        return 0
+    safe_batch = max(1, min(int(batch_size), 5000))
+
+    def _op(conn: Any) -> int:
+        cur = conn.cursor()
+        try:
+            if dry_run:
+                cur.execute(
+                    f"SELECT COUNT(*) FROM {TAB_SCAN} "
+                    "WHERE NOTIF_TYPE = 'ALERT_DEDUPE' "
+                    "AND STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY)",
+                    (int(retention_days),),
+                )
+                return int(cur.fetchone()[0] or 0)
+            cur.execute(
+                f"DELETE FROM {TAB_SCAN} "
+                "WHERE NOTIF_TYPE = 'ALERT_DEDUPE' "
+                "AND STARTED_AT < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s DAY) "
+                "LIMIT %s",
+                (int(retention_days), safe_batch),
+            )
+            return int(cur.rowcount or 0)
+        finally:
+            cur.close()
+
+    res = db.run_with_retry(_op, operation_name="cleanup_alert_dedupe_records")
+    return res if isinstance(res, int) and not isinstance(res, bool) else 0
+
+
 # POST a small JSON alert if webhook_url is set. Never raises or logs secrets.
 def send_alert_webhook(
     webhook_url: str | None,
@@ -207,6 +245,7 @@ def send_event_alert_email(
         "WORKER_LOST",
         "UNEXPECTED_SKIPPED",
         "REMOTE_ACTION_SKIPPED_CHANGED",
+        "SCAN_EMPTY_SUSPECT",
         "FTP_CLOCK_SKEW",
         "FTP_UNEXPECTED_ENTRY",
         "FTP_LISTING_ENTRY_INVALID",

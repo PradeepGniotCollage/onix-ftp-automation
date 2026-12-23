@@ -367,3 +367,44 @@ def test_cleanup_expired_archives_logs_events_and_housekeeping_recovery(
     db_err = MagicMock()
     db_err.run_with_retry.side_effect = RuntimeError("db down")
     assert recover_failed_local_housekeeping(app_cfg, db_err) == 0
+
+
+def test_cleanup_alert_dedupe_records_bounded_utc_and_retention() -> None:
+    """L2: cleanup_alert_dedupe_records deletes only expired ALERT_DEDUPE rows in UTC batches."""
+    from typing import Any
+
+    from onix_automation.alerts import cleanup_alert_dedupe_records
+
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _Cur:
+        rowcount = 4
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            executed.append((sql, params))
+
+        def fetchone(self) -> tuple[int]:
+            return (4,)
+
+        def close(self) -> None:
+            pass
+
+    class _Conn:
+        def cursor(self) -> _Cur:
+            return _Cur()
+
+    class _Db:
+        def run_with_retry(self, fn: Any, operation_name: str = "") -> Any:
+            assert operation_name == "cleanup_alert_dedupe_records"
+            return fn(_Conn())
+
+    assert cleanup_alert_dedupe_records(_Db(), retention_days=0) == 0
+    assert executed == []
+
+    pruned = cleanup_alert_dedupe_records(_Db(), retention_days=7, batch_size=500)
+    assert pruned == 4
+    sql, params = executed[0]
+    assert "NOTIF_TYPE = 'ALERT_DEDUPE'" in sql
+    assert "UTC_TIMESTAMP()" in sql
+    assert "LIMIT %s" in sql
+    assert params == (7, 500)
