@@ -210,3 +210,14 @@ def test_idempotency_key_stability() -> None:
         component_name="CODE_UPDATER",
     )
     assert k1 == k2 and len(k1) == 64 and k1 != k_other
+
+
+def test_sequence_1990_to_2100_allowed_when_filename_already_has_date() -> None:
+    """L3: trailing 1990..2100 is a valid sequence when filename already carries a date."""
+    assert extract_filename_sequence("ONIX_20261208_1999.zip") == 1999
+    assert extract_filename_sequence("ONIX_20261208_2000.zip") == 2000
+    assert extract_filename_sequence("ONIX_20261208_2026.zip") == 2026
+    assert extract_filename_sequence("ONIX_20261208_2100.zip") == 2100
+    # Standalone year without another date stays ignored as a year token
+    assert extract_filename_sequence("update_2026.zip") is None
+    assert extract_filename_sequence("ONIX_2000.zip") is None

@@ -73,7 +73,10 @@ def extract_filename_sequence(filename: str) -> int | None:
         ONIX_Daily_010.zip -> 10
         BOOK_001.zip -> 1
         ONIX_20261208_002.zip -> 2
+        ONIX_20261208_2000.zip -> 2000 (allowed because filename already has a date)
         ONIX_20261208.zip -> None (date, not sequence)
+        update_2026.zip -> None (standalone 1990..2100 year-like token ignored)
+        file_2000.zip -> None (same rule as update_2026.zip; no separate date present)
         corrupt_bad.zip -> None (no sequence)
     """
     base = posixpath.basename(filename.strip())
@@ -110,7 +113,7 @@ def extract_filename_sequence(filename: str) -> int | None:
         )
         return None
 
-    if _looks_like_year(digits):
+    if _looks_like_year(digits) and extract_filename_date(base) is None:
         logger.warning(
             "Ignoring 4-digit year-like token %r in filename %r; not a sequence",
             digits,
