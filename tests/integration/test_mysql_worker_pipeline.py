@@ -3703,3 +3703,126 @@ def test_mysql_tsv_skip_del_zip_exclusion_alerts_and_scan_timing(tmp_path: Path)
         server.close_all()
         thread.join(timeout=2)
         _cleanup_db(db)
+
+
+@pytest.mark.mysql_integration
+def test_mysql_reprocess_completed_file_and_older_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """MySQL integration: reprocess resets COMPLETED items, uses archive, guards older files."""
+    if os.getenv("RUN_MYSQL_INTEGRATION") != "1":
+        pytest.skip("MySQL 8 instance not available (set RUN_MYSQL_INTEGRATION=1 to run)")
+
+    from onix_automation.main import reprocess_completed_file
+    from onix_automation.tables import TAB_FILE_HISTORY, TAB_FTP_FILES
+
+    ftp_root = tmp_path / "ftp_root"
+    incoming = ftp_root / "incoming"
+    incoming.mkdir(parents=True)
+    older_name = "760725_20261201_00001.upd.zip"
+    newer_name = "760725_20261202_00001.upd.zip"
+    _write_zip(incoming / older_name, {"old.upd": _VALID_ONIX_21_SHORT})
+    _write_zip(incoming / newer_name, {"new.upd": _VALID_ONIX_21_SHORT})
+    old_ts = time.time() - 120
+    os.utime(incoming / older_name, (old_ts, old_ts))
+    os.utime(incoming / newer_name, (old_ts, old_ts))
+
+    ftp_port = _free_port()
+    server = build_ftp_server(
+        DummyFtpConfig(
+            host="127.0.0.1",
+            port=ftp_port,
+            user="onix",
+            password="onix_secret",
+            root_dir=ftp_root,
+            remote_dir="/incoming",
+            passive_ports=(31721, 31740),
+            use_ftps=False,
+            cert_file=tmp_path / "c.pem",
+            key_file=tmp_path / "k.pem",
+        )
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cfg = make_env_cfg(tmp_path, ftp_port=ftp_port, monkeypatch=monkeypatch)
+    db = DatabaseManager(cfg.db)
+    _cleanup_db(db)
+    try:
+        from onix_automation.scanner import create_automation_run
+
+        worker = Worker(cfg, db)
+        run_id, run_ref = create_automation_run(db)
+        summary = worker.run_once(run_id=run_id, run_reference=run_ref)
+        assert summary.files_completed == 2
+
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT FILE_ID, FILE_PATH, STATUS FROM {TAB_FTP_FILES} ORDER BY FILE_ID")
+            frows = cur.fetchall()
+            older_id = next(int(r[0]) for r in frows if older_name in str(r[1]))
+            assert all(str(r[2]) == "COMPLETED" for r in frows)
+            cur.close()
+
+        # 1. Reprocessing older file while newer file is COMPLETED is REFUSED by default
+        assert (
+            reprocess_completed_file(cfg, db, file_id=older_id, reason="Test older block") is False
+        )
+
+        # 2. Explicit allow_older=True schedules full reprocess & restores archive ZIP
+        arch_zip = cfg.storage.archive_dir / f"{older_id}_{older_name}"
+        assert arch_zip.is_file()
+        for stale in cfg.storage.download_dir.glob(f"{older_id}_*"):
+            stale.unlink(missing_ok=True)
+
+        assert (
+            reprocess_completed_file(
+                cfg,
+                db,
+                file_id=older_id,
+                reason="Approved historical reload",
+                allow_older=True,
+            )
+            is True
+        )
+        assert (cfg.storage.download_dir / f"{older_id}_{older_name}").is_file()
+
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT STATUS, CHECKSUM FROM {TAB_FTP_FILES} WHERE FILE_ID = %s",
+                (older_id,),
+            )
+            assert cur.fetchone() == ("SCHEDULED", None)
+            cur.execute(
+                f"SELECT COUNT(*) FROM {TAB_FILE_HISTORY} "
+                "WHERE FILE_ID = %s AND KIND = 'EVENT' AND NAME = 'REQUEUED' "
+                "AND MESSAGE LIKE 'Reprocessed by operator:%'",
+                (older_id,),
+            )
+            assert int(cur.fetchone()[0]) == 1
+            cur.close()
+
+        # 3. Worker picks up & re-completes all items without stale-retry guard blocking it
+        with FtpClient(cfg.ftp) as ftp:
+            re_processed, _ = worker.process_queued_files(run_id=None, ftp_client=ftp)
+            assert re_processed == 1
+
+        with db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT STATUS FROM {TAB_FTP_FILES} WHERE FILE_ID = %s",
+                (older_id,),
+            )
+            assert str(cur.fetchone()[0]) == "COMPLETED"
+            cur.execute(
+                f"SELECT COUNT(*) FROM {TAB_FILE_HISTORY} "
+                "WHERE FILE_ID = %s AND KIND = 'EVENT' AND NAME = 'COMPLETED'",
+                (older_id,),
+            )
+            assert int(cur.fetchone()[0]) == 2
+            cur.close()
+    finally:
+        server.close_all()
+        thread.join(timeout=2)
+        _cleanup_db(db)

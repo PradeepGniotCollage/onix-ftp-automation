@@ -3655,3 +3655,109 @@ def test_hold_alert_systemic_error_dedupe_suppresses_flood_and_keeps_per_file(
     assert "file_id=136" in sent_subjects[1]
     assert "file_id=137" in sent_subjects[2]
     assert "file_id=138" in sent_subjects[3]
+
+
+def test_reprocess_completed_file_and_stale_retry_guard(tmp_path: Path) -> None:
+    """Issues #17 and #18: reprocess COMPLETED from archive; block stale older FAILED retry."""
+    from datetime import UTC, datetime
+
+    from onix_automation.file_scheduler import find_newer_completed_file
+    from onix_automation.main import reprocess_completed_file
+
+    # --- Issue #18: older FAILED file sees newer COMPLETED file ---
+    class _StaleCur:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def execute(self, sql: str, _params: tuple[Any, ...] = ()) -> None:
+            self._sql = sql
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return (
+                10,
+                "760725_20261201_00001.upd.zip",
+                datetime(2026, 12, 1, 10, 0, tzinfo=UTC),
+                datetime(2026, 12, 1, 10, 1, tzinfo=UTC),
+            )
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return [
+                (
+                    11,
+                    "760725_20261202_00001.upd.zip",
+                    datetime(2026, 12, 2, 10, 0, tzinfo=UTC),
+                    datetime(2026, 12, 2, 10, 1, tzinfo=UTC),
+                )
+            ]
+
+    newer = find_newer_completed_file(_StaleCur(), 10, key_mode="date_seq")
+    assert newer == (11, "760725_20261202_00001.upd.zip")
+
+    # --- Issue #17: reprocess COMPLETED file restores archived ZIP & resets items ---
+    arch_dir = tmp_path / "archive"
+    dl_dir = tmp_path / "downloads"
+    arch_dir.mkdir()
+    dl_dir.mkdir()
+    (arch_dir / "42_760725_20261201_00001.upd.zip").write_bytes(b"archived-zip")
+
+    executed_sql: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _ReprocCur:
+        rowcount = 1
+
+        def __init__(self) -> None:
+            self._last = ""
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            self._last = sql
+            executed_sql.append((sql, params))
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            if "TAB_APP_LOCKS" in self._last or "tab_app_locks" in self._last:
+                return ("RELEASED", None)
+            if "REMOTE_MTIME" in self._last:
+                return (
+                    42,
+                    "760725_20261201_00001.upd.zip",
+                    datetime(2026, 12, 1, 10, 0, tzinfo=UTC),
+                    datetime(2026, 12, 1, 10, 1, tzinfo=UTC),
+                )
+            return ("COMPLETED", "760725_20261201_00001.upd.zip")
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return []
+
+        def close(self) -> None:
+            pass
+
+    class _ReprocConn:
+        def cursor(self) -> _ReprocCur:
+            return _ReprocCur()
+
+    class _ReprocDb:
+        def run_with_retry(self, fn: Any, operation_name: str = "") -> Any:
+            assert operation_name == "reprocess_completed_file"
+            return fn(_ReprocConn())
+
+    class _FakeStorage:
+        archive_dir = arch_dir
+        download_dir = dl_dir
+
+    class _FakeCfg:
+        storage = _FakeStorage()
+
+    with pytest.raises(ValueError, match="non-empty"):
+        reprocess_completed_file(_FakeCfg(), _ReprocDb(), file_id=42, reason="   ")  # type: ignore[arg-type]
+
+    ok = reprocess_completed_file(
+        _FakeCfg(),  # type: ignore[arg-type]
+        _ReprocDb(),  # type: ignore[arg-type]
+        file_id=42,
+        reason="Reload after schema fix",
+    )
+    assert ok is True
+    assert (dl_dir / "42_760725_20261201_00001.upd.zip").read_bytes() == b"archived-zip"
+    joined = "\n".join(s for s, _ in executed_sql)
+    assert "DELETE FROM tab_file_items" in joined
+    assert "CHECKSUM = NULL" in joined
+    assert "Reprocessed by operator" in str(executed_sql)

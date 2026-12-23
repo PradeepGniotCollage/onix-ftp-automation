@@ -23,11 +23,18 @@ from onix_automation.db import DatabaseManager
 from onix_automation.email_notifier import validate_internal_sender_config
 from onix_automation.errors import ConfigError, NetworkRetryableError, RetryableError
 from onix_automation.events import LogContextFilter, record_event
+from onix_automation.file_scheduler import find_newer_completed_file
 from onix_automation.ftp_client import FtpClient
 from onix_automation.init_db import SchemaInitError, init_database
 from onix_automation.scanner import create_automation_run
 from onix_automation.scheduler import ScheduledFtpScanner
-from onix_automation.tables import TAB_APP_LOCKS, TAB_FILE_HISTORY, TAB_FTP_FILES, TAB_SCAN
+from onix_automation.tables import (
+    TAB_APP_LOCKS,
+    TAB_FILE_HISTORY,
+    TAB_FILE_ITEMS,
+    TAB_FTP_FILES,
+    TAB_SCAN,
+)
 from onix_automation.worker import (
     NetworkCircuitBreaker,
     Worker,
@@ -115,13 +122,6 @@ def requeue_hold_file(
             if row is None or str(row[0]) != "HOLD":
                 return False
 
-            if from_download:
-                for p in app_cfg.storage.download_dir.glob(f"{file_id}_*"):
-                    p.unlink(missing_ok=True)
-                ext_dir = app_cfg.storage.extracted_dir / str(file_id)
-                if ext_dir.exists():
-                    shutil.rmtree(ext_dir, ignore_errors=True)
-
             cur.execute(
                 f"UPDATE {TAB_FTP_FILES} "
                 "SET STATUS = 'SCHEDULED', RETRIES = 0, NETWORK_RETRIES = 0, "
@@ -151,7 +151,132 @@ def requeue_hold_file(
         finally:
             cur.close()
 
-    return db.run_with_retry(_op, operation_name="requeue_hold_file")
+    updated = db.run_with_retry(_op, operation_name="requeue_hold_file")
+    if updated and from_download:
+        # Delete local artifacts ONLY after the DB transaction commits so a failed
+        # commit can never leave the DB pointing at missing local files.
+        for p in app_cfg.storage.download_dir.glob(f"{file_id}_*"):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Requeue local cleanup failed removing %s: %s", p, exc)
+        ext_dir = app_cfg.storage.extracted_dir / str(file_id)
+        if ext_dir.exists():
+            try:
+                shutil.rmtree(ext_dir)
+            except OSError as exc:
+                logger.warning("Requeue local cleanup failed removing %s: %s", ext_dir, exc)
+    return updated
+
+
+def reprocess_completed_file(
+    app_cfg: AppConfig,
+    db: DatabaseManager,
+    *,
+    file_id: int,
+    reason: str,
+    allow_older: bool = False,
+) -> bool:
+    """Safely schedule an already COMPLETED file for full reprocessing.
+
+    - Requires non-empty reason and records a REPROCESSED audit event.
+    - Refuses to proceed if ONIX_GLOBAL_LOCK is currently held for this file_id.
+    - Clears CHECKSUM (keeping NOT NULL UNIQUE DEDUPE_KEY) so all steps re-run cleanly.
+    - Resets non-LOG/SOURCE_ZIP item rows so all steps and items run fresh.
+    - Restores archived ZIP into download_dir after DB commit when present.
+    """
+    clean_reason = reason.strip()
+    if not clean_reason:
+        raise ValueError("reprocess requires a non-empty --reason")
+
+    restored_archive_name: str | None = None
+
+    def _op(conn: Any) -> bool:
+        nonlocal restored_archive_name
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                f"SELECT STATUS, FILE_ID FROM {TAB_APP_LOCKS} WHERE LOCK_NAME = %s FOR UPDATE",
+                ("ONIX_GLOBAL_LOCK",),
+            )
+            lock_row = cur.fetchone()
+            if (
+                lock_row is not None
+                and str(lock_row[0]) == "LOCKED"
+                and lock_row[1] is not None
+                and int(lock_row[1]) == file_id
+            ):
+                return False
+
+            cur.execute(
+                f"SELECT STATUS, SUBSTRING_INDEX(FILE_PATH, '/', -1) "
+                f"FROM {TAB_FTP_FILES} WHERE FILE_ID = %s FOR UPDATE",
+                (file_id,),
+            )
+            row = cur.fetchone()
+            if row is None or str(row[0]) != "COMPLETED":
+                return False
+
+            if not allow_older:
+                key_mode = getattr(getattr(app_cfg, "orch", None), "ordering_key_mode", "date_seq")
+                newer = find_newer_completed_file(cur, file_id, key_mode=key_mode)
+                if newer is not None:
+                    newer_fid, newer_name = newer
+                    logger.warning(
+                        "Refusing to reprocess older file_id=%s because newer file_id=%s (%s) "
+                        "is already COMPLETED; pass --allow-older to override",
+                        file_id,
+                        newer_fid,
+                        newer_name,
+                    )
+                    return False
+
+            file_name = str(row[1])
+            archive_path = app_cfg.storage.archive_dir / f"{file_id}_{file_name}"
+            if archive_path.is_file():
+                restored_archive_name = archive_path.name
+
+            # Remove prior extracted/item/report rows so every item is re-extracted
+            # and re-processed fresh (including items previously marked COMPLETED).
+            cur.execute(
+                f"DELETE FROM {TAB_FILE_ITEMS} "
+                "WHERE FILE_ID = %s AND KIND NOT IN ('SOURCE_ZIP', 'LOG')",
+                (file_id,),
+            )
+
+            cur.execute(
+                f"UPDATE {TAB_FTP_FILES} "
+                "SET STATUS = 'SCHEDULED', FILE_STATUS = 'SCHEDULED', STEP = NULL, "
+                "RETRIES = 0, NETWORK_RETRIES = 0, RETRY_AT = NULL, ERROR_MSG = NULL, "
+                "CHECKSUM = NULL, COMPLETED_AT = NULL "
+                "WHERE FILE_ID = %s AND STATUS = 'COMPLETED'",
+                (file_id,),
+            )
+            if cur.rowcount != 1:
+                return False
+
+            record_event(
+                cur,
+                file_id=file_id,
+                process_id=file_id,
+                event_type="REQUEUED",
+                event_message=f"Reprocessed by operator: {clean_reason}",
+            )
+            return True
+        finally:
+            cur.close()
+
+    updated = db.run_with_retry(_op, operation_name="reprocess_completed_file")
+    if updated and restored_archive_name is not None:
+        src = app_cfg.storage.archive_dir / restored_archive_name
+        dst = app_cfg.storage.download_dir / restored_archive_name
+        try:
+            app_cfg.storage.download_dir.mkdir(parents=True, exist_ok=True)
+            if src.is_file() and not dst.exists():
+                shutil.copy2(str(src), str(dst))
+        except OSError as exc:
+            logger.warning("Could not restore archived ZIP %s to %s: %s", src, dst, exc)
+    return updated
 
 
 # Skip a HOLD file permanently ONLY if process_status='HOLD'.HOLD file ko permanently skip karna
@@ -896,6 +1021,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_skip.add_argument("--file-id", type=int, required=True)
     p_skip.add_argument("--reason", type=str, required=True)
 
+    p_reproc = sub.add_parser("reprocess")
+    p_reproc.add_argument("--file-id", type=int, required=True)
+    p_reproc.add_argument("--reason", type=str, required=True)
+    p_reproc.add_argument(
+        "--allow-older",
+        action="store_true",
+        help="Allow reprocessing even if a newer file is already COMPLETED.",
+    )
+
     p_status = sub.add_parser("status")
     p_status.add_argument("--json", action="store_true")
 
@@ -1255,6 +1389,38 @@ def main(argv: list[str] | None = None) -> int:
             logger.exception("skip command failed")
             return 1
         print("Skipped" if ok else "Not skipped (file not in HOLD status)")
+        return 0 if ok else 1
+
+    if args.command == "reprocess":
+        try:
+            ok = reprocess_completed_file(app_cfg, db, file_id=args.file_id, reason=args.reason)
+        except Exception:
+            logger.exception("reprocess command failed")
+            return 1
+        print(
+            "Reprocess scheduled"
+            if ok
+            else "Not reprocessed (file not COMPLETED or currently locked)"
+        )
+        return 0 if ok else 1
+
+    if args.command == "reprocess":
+        try:
+            ok = reprocess_completed_file(
+                app_cfg,
+                db,
+                file_id=args.file_id,
+                reason=args.reason,
+                allow_older=bool(args.allow_older),
+            )
+        except Exception:
+            logger.exception("reprocess command failed")
+            return 1
+        print(
+            "Reprocess scheduled"
+            if ok
+            else "Not reprocessed (file not COMPLETED or currently locked)"
+        )
         return 0 if ok else 1
 
     if args.command == "cleanup":
