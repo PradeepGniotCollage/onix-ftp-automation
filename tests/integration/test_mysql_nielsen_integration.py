@@ -244,11 +244,12 @@ def _init_sqlite_nelson_schema(db_path: Path) -> None:
             CREATE TABLE IF NOT EXISTS tab_isbn_history_nielsen (
                 ID INTEGER PRIMARY KEY AUTOINCREMENT,
                 ISBN13 TEXT NOT NULL,
+                FILE_KEY TEXT NOT NULL,
                 FILE_NAME TEXT NOT NULL,
                 EVENT_DATE TEXT NOT NULL,
                 COUNT_IN_FILE INTEGER NOT NULL DEFAULT 1,
                 CREATED_AT TEXT DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (ISBN13, FILE_NAME)
+                UNIQUE (ISBN13, FILE_KEY)
             );
             CREATE VIEW IF NOT EXISTS vw_isbn_overall_nielsen AS
             SELECT
@@ -282,7 +283,7 @@ def _translate_mysql_to_sqlite(sql: str) -> str:
     if "tab_product_supply_nielsen" in prefix:
         conflict_cols = "(ISBN13, MarketCountries)"
     elif "tab_isbn_history_nielsen" in prefix:
-        conflict_cols = "(ISBN13, FILE_NAME)"
+        conflict_cols = "(ISBN13, FILE_KEY)"
     else:
         conflict_cols = "(ISBN13)"
 
@@ -314,17 +315,29 @@ class _SqliteMysqlCompatCursor:
         self._conn = conn
         self._cur = conn._raw.cursor()
         self.rowcount = 0
+        self._override_rows: list[tuple[Any, ...]] | None = None
 
     def execute(self, sql: str, params: Any = ()) -> None:
+        self._override_rows = None
         if self._conn.inject_errno is not None and self._conn.inject_table in sql:
             errno_to_raise = self._conn.inject_errno
             self._conn.inject_errno = None
             raise mysql.connector.Error(msg="injected transient error", errno=errno_to_raise)
+        if "information_schema.COLUMNS" in sql:
+            rows: list[tuple[Any, ...]] = []
+            for tbl in params:
+                self._cur.execute(f"PRAGMA table_info({tbl})")
+                for col_info in self._cur.fetchall():
+                    rows.append((tbl, col_info[1]))
+            self._override_rows = rows
+            self.rowcount = len(rows)
+            return
         sqlite_sql = _translate_mysql_to_sqlite(sql)
         self._cur.execute(sqlite_sql, _adapt_sqlite_params(params))
         self.rowcount = int(self._cur.rowcount or 0)
 
     def executemany(self, sql: str, seq_params: list[Any]) -> None:
+        self._override_rows = None
         if self._conn.inject_errno is not None and self._conn.inject_table in sql:
             errno_to_raise = self._conn.inject_errno
             self._conn.inject_errno = None
@@ -334,6 +347,8 @@ class _SqliteMysqlCompatCursor:
         self.rowcount = int(self._cur.rowcount or 0)
 
     def fetchall(self) -> list[tuple[Any, ...]]:
+        if self._override_rows is not None:
+            return list(self._override_rows)
         return self._cur.fetchall()
 
     def fetchone(self) -> tuple[Any, ...] | None:

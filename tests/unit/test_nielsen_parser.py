@@ -217,7 +217,14 @@ class _RecordingCursor:
         if self.closed:
             raise AssertionError("Cursor already closed")
         self.conn.executed.append(("execute", sql, params))
-        if "SELECT ISBN13, Product_ID FROM tab_product_category_nielsen" in sql:
+        if "information_schema.COLUMNS" in sql:
+            self._fetch_rows = [
+                (tbl, col)
+                for tbl, cols in nielsen_onix._REQUIRED_BUSINESS_TABLES.items()
+                for col in cols
+            ]
+            self.rowcount = len(self._fetch_rows)
+        elif "SELECT ISBN13, Product_ID FROM tab_product_category_nielsen" in sql:
             self._fetch_rows = [(isbn, idx + 100) for idx, isbn in enumerate(params)]
             self.rowcount = len(self._fetch_rows)
         else:
@@ -881,8 +888,8 @@ def test_insert_isbn_history_counts_idempotency_and_cursor_cleanup() -> None:
     assert "ON DUPLICATE KEY UPDATE" in sql
     assert "COUNT_IN_FILE = VALUES(COUNT_IN_FILE)" in sql
     assert sorted(params) == [
-        ("9781111111111", "760725_001.upd", "2026-12-22", 2),
-        ("9782222222222", "760725_001.upd", "2026-12-22", 1),
+        ("9781111111111", params[0][1], "760725_001.upd", "2026-12-22", 2),
+        ("9782222222222", params[1][1], "760725_001.upd", "2026-12-22", 1),
     ]
 
     # Empty / blank-only input returns 0 without executing SQL
@@ -924,3 +931,92 @@ def test_store_upsert_and_ignore_stats_exact_math() -> None:
     bad: dict[str, int | None] = {}
     nielsen_onix._store_upsert_stats(bad, values, (0,), existing, rowcount=2)
     assert bad == {"inserted": None, "updated": None, "skipped": None}
+
+
+def test_preflight_blocks_all_writes_when_history_table_missing(tmp_path: Path) -> None:
+    """M5: missing tab_isbn_history_nielsen fails preflight with 1146 and zero writes."""
+    add_path = _build_fixture_xml(tmp_path, "760725_preflight.add")
+
+    class _MissingHistoryCursor(_RecordingCursor):
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            super().execute(sql, params)
+            if "information_schema.COLUMNS" in sql:
+                self._fetch_rows = [
+                    (tbl, col)
+                    for tbl, cols in nielsen_onix._REQUIRED_BUSINESS_TABLES.items()
+                    if tbl != "tab_isbn_history_nielsen"
+                    for col in cols
+                ]
+
+    class _MissingHistoryConn(_RecordingConnection):
+        def cursor(self) -> _MissingHistoryCursor:
+            cur = _MissingHistoryCursor(self)
+            self.cursors.append(cur)
+            return cur
+
+    conn = _MissingHistoryConn()
+    res = nielsen_onix.process_nielsen_onix_file(
+        str(add_path),
+        item_type="XML",
+        idempotency_key="p" * 64,
+        fencing_token=1,
+        db_conn_factory=lambda: conn,
+    )
+    assert res.status == "FAILED"
+    assert res.retryable is False
+    assert "tab_isbn_history_nielsen" in (res.error_message or "")
+    assert "1146" in (res.error_message or "")
+    # Zero INSERT/UPDATE/executemany statements executed before failure
+    assert not any("INSERT" in sql.upper() for _, sql, _ in conn.executed)
+    assert conn.closed is True
+
+
+def test_product_level_isbn_counting_with_multiple_subjects_and_file_key(
+    tmp_path: Path,
+) -> None:
+    """M7 + COUNT_IN_FILE: multiple Subjects in 1 Product count as 1; same filename distinct."""
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+<ONIXMessage>
+  <Header><Sender><SenderName>Nielsen</SenderName></Sender></Header>
+  <Product>
+    <ProductIdentifier><ProductIDType>15</ProductIDType><IDValue>9781234567111</IDValue></ProductIdentifier>
+    <ProductForm>BC</ProductForm>
+    <Subject><SubjectSchemeIdentifier>10</SubjectSchemeIdentifier><SubjectCode>FIC000000</SubjectCode><SubjectHeadingText>Fiction</SubjectHeadingText></Subject>
+    <Subject><SubjectSchemeIdentifier>10</SubjectSchemeIdentifier><SubjectCode>FIC019000</SubjectCode><SubjectHeadingText>Literary</SubjectHeadingText></Subject>
+    <Subject><SubjectSchemeIdentifier>93</SubjectSchemeIdentifier><SubjectCode>FBA</SubjectCode><SubjectHeadingText>Modern</SubjectHeadingText></Subject>
+  </Product>
+  <Product>
+    <ProductIdentifier><ProductIDType>15</ProductIDType><IDValue>9781234567222</IDValue></ProductIdentifier>
+    <ProductForm>BC</ProductForm>
+    <Subject><SubjectSchemeIdentifier>10</SubjectSchemeIdentifier><SubjectCode>BUS000000</SubjectCode><SubjectHeadingText>Business</SubjectHeadingText></Subject>
+  </Product>
+  <Product>
+    <ProductIdentifier><ProductIDType>15</ProductIDType><IDValue>9781234567222</IDValue></ProductIdentifier>
+    <ProductForm>BC</ProductForm>
+    <Subject><SubjectSchemeIdentifier>10</SubjectSchemeIdentifier><SubjectCode>BUS010000</SubjectCode><SubjectHeadingText>Management</SubjectHeadingText></Subject>
+  </Product>
+</ONIXMessage>
+"""
+    xml_path = tmp_path / "same_name.upd"
+    xml_path.write_text(xml_text, encoding="utf-8")
+
+    extracted = nielsen_onix.parse_xml(str(xml_path))
+    categories = nielsen_onix.parse_xml_1(str(xml_path))
+    # Verify Subject rows are still preserved in parse_xml_1()
+    by_isbn_cat = {r["ISBN13"]: r for r in categories}
+    assert len(by_isbn_cat["9781234567111"]["BISAC_Subjects"]) == 2
+
+    # Distinct physical files with identical filename get distinct FILE_KEY values
+    c1 = _RecordingConnection()
+    nielsen_onix.insert_isbn_history(extracted, "same_name.upd", c1, file_key="a" * 64)
+    c2 = _RecordingConnection()
+    nielsen_onix.insert_isbn_history(extracted, "same_name.upd", c2, file_key="b" * 64)
+    rows1 = [e[2] for e in c1.executed if e[0] == "executemany"][0]
+    rows2 = [e[2] for e in c2.executed if e[0] == "executemany"][0]
+    map1 = {r[0]: (r[1], r[2], r[4]) for r in rows1}
+    map2 = {r[0]: (r[1], r[2], r[4]) for r in rows2}
+    # 1 Product with 3 Subjects -> COUNT_IN_FILE=1; 2 Products with same ISBN -> COUNT_IN_FILE=2
+    assert map1["9781234567111"] == ("a" * 64, "same_name.upd", 1)
+    assert map1["9781234567222"] == ("a" * 64, "same_name.upd", 2)
+    assert map2["9781234567111"] == ("b" * 64, "same_name.upd", 1)
+    assert map1["9781234567111"][0] != map2["9781234567111"][0]

@@ -10,6 +10,7 @@ are adapted for automation lifecycle integration.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import os
 import xml.etree.ElementTree as ET
@@ -2348,22 +2349,119 @@ def insert_or_update_data_tab_salerights(
 _ISBN_HISTORY_BATCH_SIZE = 1000
 
 
+_REQUIRED_BUSINESS_TABLES: dict[str, tuple[str, ...]] = {
+    "tab_metadata_nielsen": ("ISBN13", "Weight", "Publisher", "Title"),
+    "tab_metadata_extra_nielsen": ("ISBN13",),
+    "tab_metadata_extra_non_physical_books_nielsen": ("ISBN13",),
+    "tab_product_supply_nielsen": ("ISBN13", "MarketCountries"),
+    "tab_product_category_nielsen": ("Product_ID", "ISBN13"),
+    "tab_product_category_bisac_nielsen": (
+        "Product_ID",
+        "SubjectSchemeIdentifier",
+        "SubjectCode",
+        "Product_Category",
+    ),
+    "tab_product_category_thema_nielsen": (
+        "Product_ID",
+        "SubjectSchemeIdentifier",
+        "SubjectCode",
+        "Product_Category",
+    ),
+    "tab_salerights_nielsen": (
+        "ISBN13",
+        "UK_ALLOWED",
+        "UK_TITLE_CONFLICT",
+        "FILENAME",
+    ),
+    "tab_isbn_history_nielsen": (
+        "ISBN13",
+        "FILE_KEY",
+        "FILE_NAME",
+        "EVENT_DATE",
+        "COUNT_IN_FILE",
+    ),
+}
+
+
+def preflight_verify_business_schema(conn: Any) -> None:
+    """Verify all required business tables and key columns exist before any writes.
+
+    Raises mysql.connector.ProgrammingError with errno 1146 (missing table) or
+    1054 (missing column) so permanent failure handling routes cleanly to HOLD
+    with zero partial business commits.
+    """
+    table_names = tuple(_REQUIRED_BUSINESS_TABLES.keys())
+    placeholders = ",".join(["%s"] * len(table_names))
+    sql = (
+        "SELECT TABLE_NAME, COLUMN_NAME "
+        "FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() "
+        f"AND TABLE_NAME IN ({placeholders})"
+    )
+    cursor = conn.cursor()
+    try:
+        cursor.execute(sql, table_names)
+        found: dict[str, set[str]] = {}
+        for row in cursor.fetchall():
+            tbl_name = str(row[0])
+            col_name = str(row[1])
+            found.setdefault(tbl_name.lower(), set()).add(col_name.lower())
+    finally:
+        cursor.close()
+
+    missing_tables = [t for t in table_names if t.lower() not in found]
+    if missing_tables:
+        raise mysql.connector.ProgrammingError(
+            msg=(
+                "Business DB preflight failed: missing required table(s): "
+                + ", ".join(missing_tables)
+            ),
+            errno=1146,
+        )
+
+    missing_cols: list[str] = []
+    for tbl, req_cols in _REQUIRED_BUSINESS_TABLES.items():
+        present = found.get(tbl.lower(), set())
+        for col in req_cols:
+            if col.lower() not in present:
+                missing_cols.append(f"{tbl}.{col}")
+    if missing_cols:
+        raise mysql.connector.ProgrammingError(
+            msg=(
+                "Business DB preflight failed: missing required column(s): "
+                + ", ".join(missing_cols)
+            ),
+            errno=1054,
+        )
+
+
 def insert_isbn_history(
     extracted_data: list[dict[str, Any]],
     file_name: str,
     conn: Any,
     *,
+    file_key: str | None = None,
     event_date: date | None = None,
     stats_out: dict[str, int | None] | None = None,
 ) -> int:
-    """Record per-file ISBN13 occurrence counts in tab_isbn_history_nielsen.
+    """Record per-file ISBN13 Product-block counts in tab_isbn_history_nielsen.
 
     Uses only non-empty ISBN13_0 rows from parse_xml() so counts reflect actual
-    ONIX <Product> blocks in the file (not physical/non-physical/supply fan-out).
-    Idempotent on retries via UNIQUE KEY (ISBN13, FILE_NAME).
+    ONIX <Product> blocks in the file (not physical/non-physical/supply fan-out
+    or multiple <Subject> elements handled separately by parse_xml_1()).
+    Idempotent on retries via UNIQUE KEY (ISBN13, FILE_KEY), while keeping
+    separate physical files with identical filenames distinct.
     """
     counts: Counter[str] = Counter()
+    seen_row_ids: set[int] = set()
     for row in extracted_data:
+        row_obj_id = id(row)
+        if row_obj_id in seen_row_ids:
+            # parse_xml() intentionally appends the same row dict twice for physical books;
+            # deduplicate by object identity so 1 <Product> counts as 1 while 2 separate
+            # <Product> blocks with the same ISBN still count as 2.
+            continue
+        seen_row_ids.add(row_obj_id)
         raw_isbn = _row_val(row, "ISBN13_0")
         if raw_isbn is None:
             continue
@@ -2376,12 +2474,21 @@ def insert_isbn_history(
 
     date_str = (event_date or date.today()).isoformat()
     safe_file_name = os.path.basename(file_name)
-    rows = [(isbn, safe_file_name, date_str, cnt) for isbn, cnt in counts.items()]
+    resolved_file_key = (
+        str(file_key).strip()[:64]
+        if file_key and str(file_key).strip()
+        else hashlib.sha256(safe_file_name.encode("utf-8")).hexdigest()
+    )
+    rows = [
+        (isbn, resolved_file_key, safe_file_name, date_str, cnt) for isbn, cnt in counts.items()
+    ]
 
     sql = (
-        "INSERT INTO tab_isbn_history_nielsen (ISBN13, FILE_NAME, EVENT_DATE, COUNT_IN_FILE) "
-        "VALUES (%s, %s, %s, %s) "
+        "INSERT INTO tab_isbn_history_nielsen "
+        "(ISBN13, FILE_KEY, FILE_NAME, EVENT_DATE, COUNT_IN_FILE) "
+        "VALUES (%s, %s, %s, %s, %s) "
         "ON DUPLICATE KEY UPDATE "
+        "FILE_NAME = VALUES(FILE_NAME), "
         "COUNT_IN_FILE = VALUES(COUNT_IN_FILE), "
         "EVENT_DATE = VALUES(EVENT_DATE)"
     )
@@ -2392,7 +2499,7 @@ def insert_isbn_history(
             _fetch_existing_keys(
                 cursor,
                 "tab_isbn_history_nielsen",
-                ("ISBN13", "FILE_NAME"),
+                ("ISBN13", "FILE_KEY"),
                 rows,
                 (0, 1),
             )
@@ -2464,6 +2571,7 @@ def process_nielsen_onix_file(
     conn: Any = None
     try:
         conn = db_conn_factory()
+        preflight_verify_business_schema(conn)
         if extracted_data:
             st: dict[str, int | None] = {}
             insert_or_update_data_tab_metadata(extracted_data, conn, stats_out=st)
@@ -2516,7 +2624,11 @@ def process_nielsen_onix_file(
         if extracted_data:
             st = {}
             history_count = insert_isbn_history(
-                extracted_data, os.path.basename(item_path), conn, stats_out=st
+                extracted_data,
+                os.path.basename(item_path),
+                conn,
+                file_key=idempotency_key,
+                stats_out=st,
             )
             if history_count > 0:
                 executed_tables.append("tab_isbn_history_nielsen")
