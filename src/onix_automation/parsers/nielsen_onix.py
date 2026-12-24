@@ -976,11 +976,13 @@ def parse_xml(xml_file):
     for product in root.findall("Product"):
         row = {}
 
-        # ISBN13
-        product_identifiers = product.findall(".//ProductIdentifier")
+        # ISBN13 (direct Main Product identifiers only; excludes RelatedProduct/RelatedMaterial)
+        product_identifiers = product.findall("./ProductIdentifier")
         for pid in product_identifiers:
-            product_id_type = pid.find("ProductIDType").text
-            id_value = pid.find("IDValue").text
+            product_id_type = (pid.findtext("ProductIDType") or "").strip()
+            id_value = (pid.findtext("IDValue") or "").strip()
+            if not product_id_type or not id_value:
+                continue
             if product_id_type == "15":
                 row["ISBN13_0"] = id_value
                 break
@@ -1091,8 +1093,8 @@ def parse_xml(xml_file):
         row["ProductForm_1"] = PRODUCT_FORM_MAPPING.get(product_form.text, "")
 
         for pid in product_identifiers:
-            product_id_type = pid.findtext("ProductIDType", "").strip()
-            id_value = pid.findtext("IDValue", "").strip()
+            product_id_type = (pid.findtext("ProductIDType") or "").strip()
+            id_value = (pid.findtext("IDValue") or "").strip()
 
             if not product_id_type or not id_value:
                 continue
@@ -1104,8 +1106,11 @@ def parse_xml(xml_file):
                 row["ISBN13_1"] = id_value
 
         for pid in product_identifiers:
-            product_id_type = pid.findtext("ProductIDType", "").strip()
-            id_value = pid.findtext("IDValue", "").strip()
+            product_id_type = (pid.findtext("ProductIDType") or "").strip()
+            id_value = (pid.findtext("IDValue") or "").strip()
+
+            if not product_id_type or not id_value:
+                continue
 
             if product_id_type == "02":
                 row["ISBN10_1"] = id_value
@@ -1297,7 +1302,7 @@ def parse_xml(xml_file):
 
         row["ProductForm_2"] = PRODUCT_FORM_MAPPING_2.get(product_form.text, "")
 
-        product_identifiers = product.findall(".//ProductIdentifier")
+        product_identifiers = product.findall("./ProductIdentifier")
 
         for pid in product_identifiers:
             product_id_type_elem = pid.find("ProductIDType")
@@ -1511,14 +1516,16 @@ def parse_xml(xml_file):
     for product in root.findall("Product"):
         row = {}
 
-        for pid in product.findall(".//ProductIdentifier"):
-            product_id_type = pid.find("ProductIDType").text
-            id_value = pid.find("IDValue").text
+        for pid in product.findall("./ProductIdentifier"):
+            product_id_type = (pid.findtext("ProductIDType") or "").strip()
+            id_value = (pid.findtext("IDValue") or "").strip()
+            if not product_id_type or not id_value:
+                continue
             if product_id_type == "15":
-                row["ISBN13_3"] = id_value.strip()
+                row["ISBN13_3"] = id_value
                 break
             elif product_id_type == "03":
-                row["ISBN13_3"] = id_value.strip()
+                row["ISBN13_3"] = id_value
 
         for supply in product.findall(".//ProductSupply"):
             temp_row = row.copy()
@@ -1599,7 +1606,7 @@ def parse_xml_1(xml_file):
         row = {}
         subjects = product.findall(".//Subject")
 
-        for pid in product.findall(".//ProductIdentifier"):
+        for pid in product.findall("./ProductIdentifier"):
             pid_type = pid.find("ProductIDType")
             id_value = pid.find("IDValue")
             if pid_type is not None and id_value is not None and pid_type.text == "15":
@@ -2194,10 +2201,13 @@ def insert_or_update_data_tab_salerights(
             isbn13_6 = None
             product_form = product.findtext(".//ProductForm")
 
-            for identifier in product.findall(".//ProductIdentifier"):
+            for identifier in product.findall("./ProductIdentifier"):
                 if identifier.findtext("ProductIDType") == "15":
                     isbn13_6 = identifier.findtext("IDValue")
                     break
+
+            if not isbn13_6:
+                continue
 
             product_form = product.findtext(".//ProductForm")
             if product_form not in [
